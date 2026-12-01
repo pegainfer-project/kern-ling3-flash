@@ -1,0 +1,39 @@
+{
+  "benchmark": "gsm8k",
+  "task": "gsm8k_local",
+  "model": "ling-3.0-flash-fp4",
+  "timestamp_utc": "2026-12-01T22:06:35.507584+00:00",
+  "elapsed_seconds": 3934.53,
+  "config": {
+    "dataset_source": "local_parquet",
+    "num_fewshot": 0,
+    "limit": "full",
+    "concurrent": 16,
+    "enable_thinking": true,
+    "think_end_token": "</think>",
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "max_gen_toks": 8192,
+    "seed": 42
+  },
+  "n_samples": {
+    "original": 1319,
+    "effective": 1319
+  },
+  "metrics": {
+    "exact_match_strict": 0.9431387414708112,
+    "exact_match_strict_stderr": 0.006378790242099626,
+    "exact_match_flexible": 0.9423805913570887,
+    "exact_match_flexible_stderr": 0.006418593319822863
+  },
+  "raw_task_results": {
+    "name": "gsm8k_local",
+    "alias": "gsm8k_local",
+    "sample_len": 1319,
+    "exact_match,strict-match": 0.9431387414708112,
+    "exact_match_stderr,strict-match": 0.006378790242099626,
+    "exact_match,flexible-extract": 0.9423805913570887,
+    "exact_match_stderr,flexible-extract": 0.006418593319822863
+  }
+}
