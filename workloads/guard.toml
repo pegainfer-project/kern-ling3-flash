@@ -5,7 +5,7 @@ seed = 24301
 
 [[sweep]]
 groups = [1, 2, 16]
-rows = [1]
+rows = [1, 2]
 context = [512, 8192]
 weight = 1
 

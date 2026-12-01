@@ -5,8 +5,8 @@ samples = 16
 seed = 24301
 
 [[sweep]]
-groups = [1, 4, 8]
-rows = [1]
+groups = [1, 4, 8, 16]
+rows = [1, 2]
 context = [1024, 4096]
 weight = 4
 

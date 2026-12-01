@@ -1,20 +1,20 @@
-# Storage and compute precision policy for this model package.
-# Model identity, checkpoint, and target arches live in model.toml.
+# Storage and compute precision policy for Ling-3.0-flash-fp4.
+# Checkpoint weights are preserved without extra re-quantization.
 
 [weights]
 embedding = "bf16"
 norms = "bf16"
-attention_proj = "bf16"
-mlp_or_moe = "bf16"
+attention_proj = "fp8_e4m3_block128_ue8m0+bf16"
+mlp_or_moe = "fp8_e4m3_block128_ue8m0+mxfp4_group32_ue8m0"
 lm_head = "bf16"
-exclude_prefixes = []         # e.g. ["model.visual."] for text-only bringup
+exclude_prefixes = []
 
 [kv_cache]
-storage = "bf16"              # bf16 | fp8_e4m3
+storage = "fp8_e4m3"          # MLA c_kv in fp8_e4m3 (4x128-group f32 scales), k_rope in bf16 (672 B/tok/layer)
 scale_dtype = "fp32"
 
 [state]
-recurrent_storage = "bf16"    # Only for hybrid SSM / linear-attention models
+recurrent_storage = "fp32"    # KDA recurrent state [H=32, K=128, V=128] in fp32; conv1d history in bf16
 recurrent_accumulation = "fp32"
 
 [compute]
