@@ -1,10 +1,18 @@
 [project]
-name = "kern-template"
+name = "kern-ling3-flash"
 version = "0.1.0"
-description = "Template repository for kern model packages"
+description = "Ling-3.0-flash inference bundle and kernels for kern"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest>=8.0"]
-eval = ["lm-eval>=0.4"]
+test = [
+    "numpy",
+    "pyarrow",
+    "pytest>=8.0",
+    "safetensors",
+    "torch",
+]
+eval = [
+    "lm-eval[api]>=0.4",
+]
