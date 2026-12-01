@@ -1,0 +1,17 @@
+# Primary `kern bench` workload sweep.
+# Replace with traffic-weighted shapes matching your deployment target
+# (or generate directly from a server trace via `kern workload`).
+samples = 16
+seed = 24301
+
+[[sweep]]
+groups = [1, 4, 8]
+rows = [1]
+context = [1024, 4096]
+weight = 4
+
+[[sweep]]
+groups = [1]
+chunk = [512, 2048]
+context = [0, 4096]
+weight = 1

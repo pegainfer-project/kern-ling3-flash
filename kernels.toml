@@ -1,0 +1,44 @@
+# Declarative AOT kernel build specification consumed by scripts/build.py.
+# `kern` runtime never reads this file; it reads SHA-256 hashes from generated manifests.
+# Default target architecture is defined in model.toml ([targets].default_arch).
+
+[toolchain]
+nvcc = ""                     # Optional: pin exact nvcc release string (e.g. "13.1.115")
+# triton = "3.8.0"            # Uncomment when using [dsl.*] Triton AOT kernels
+
+[upstreams]
+# Example pinned git submodule:
+# [upstreams.flashinfer]
+# path = "third_party/flashinfer"
+# revision = "<40-char-sha>"
+# license = "Apache-2.0"
+
+[flags]
+plain = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
+strict_fp32 = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo", "--fmad=false"]
+
+[includes]
+# flashinfer = ["third_party/flashinfer/include"]
+
+[kernels.example_rms_norm]
+source = "source/example_rms_norm.cu"
+flags = "plain"
+includes = []
+# defines = ["HEAD_DIM=128"]
+# probe = "source/example_abi.cu"   # Optional host ABI probe binary emitting JSON
+# sha256 = { sm_120a = "" }         # Per-arch pin (or scalar string); updated via `build.py --pin`
+
+# Optional Triton AOT kernels (CPU-only via triton.compile(ASTSource(...))):
+# [dsl.my_triton_op]
+# module = "source/my_triton_op.py"
+# spec_fn = "triton_specs"
+
+# Optional CuTe DSL build scripts (emit standalone cubin via cute.compile / CUTE_DSL_KEEP_CUBIN):
+# [cute_dsl.my_cute_op]
+# script = "source/my_cute_op/build.py"
+# output = "my_cute_op.cubin"
+
+# Optional closed-recipe prebuilt cubins (must pin sha256 and document provenance):
+# [prebuilt.vendor_op]
+# path = "prebuilt/vendor_op.cubin"
+# sha256 = "<64-hex>"

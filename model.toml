@@ -1,0 +1,21 @@
+# Declarative model package specification.
+# Update these fields during Stage 1 (kern-bringup).
+
+[model]
+name = "example-model"
+model_type = "example"
+checkpoint = "org/model-id"
+architecture_reference = ""   # Optional: HF modeling_*.py URL or vLLM/SGLang PR URL (structure reference)
+
+[targets]
+default_arch = "sm_120a"
+supported_arches = ["sm_120a"]
+
+[profiles.serve]
+description = "Single-GPU continuous-batching serving profile"
+topology = { }                # e.g. { tp = 1 } or { ep = 4 }
+max_seqs = 32
+max_chunk = 2048
+max_context = 32768
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"

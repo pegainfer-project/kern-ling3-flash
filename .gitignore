@@ -1,0 +1,20 @@
+# Workflow runtime state (kern-bringup, kern-optimize, etc.)
+.kern/
+
+# Generated build outputs and shipped artifacts
+build/
+artifacts/
+out/
+
+# Machine-local kern CLI config (contains local weight/tokenizer paths)
+kern.toml
+
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# GPU profiler reports
+*.ncu-rep
+*.nsys-rep
+*.sqlite

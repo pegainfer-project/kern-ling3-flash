@@ -1,0 +1,10 @@
+[project]
+name = "kern-template"
+version = "0.1.0"
+description = "Template repository for kern model packages"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+eval = ["lm-eval>=0.4"]

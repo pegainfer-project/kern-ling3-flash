@@ -1,0 +1,25 @@
+# Storage and compute precision policy for this model package.
+# Model identity, checkpoint, and target arches live in model.toml.
+
+[weights]
+embedding = "bf16"
+norms = "bf16"
+attention_proj = "bf16"
+mlp_or_moe = "bf16"
+lm_head = "bf16"
+exclude_prefixes = []         # e.g. ["model.visual."] for text-only bringup
+
+[kv_cache]
+storage = "bf16"              # bf16 | fp8_e4m3
+scale_dtype = "fp32"
+
+[state]
+recurrent_storage = "bf16"    # Only for hybrid SSM / linear-attention models
+recurrent_accumulation = "fp32"
+
+[compute]
+residual = "bf16"
+normalization_accumulation = "fp32"
+softmax_accumulation = "fp32"
+gemm_accumulation = "fp32"
+unembed_accumulation = "fp32"

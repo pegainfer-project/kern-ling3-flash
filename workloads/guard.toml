@@ -1,0 +1,16 @@
+# Guard sweep covering non-primary batch sizes, chunk sizes, and contexts.
+# Used during optimization to catch regressions outside the primary workload.
+samples = 12
+seed = 24301
+
+[[sweep]]
+groups = [1, 2, 16]
+rows = [1]
+context = [512, 8192]
+weight = 1
+
+[[sweep]]
+groups = [1]
+chunk = [64, 1024]
+context = [0, 8192]
+weight = 1
