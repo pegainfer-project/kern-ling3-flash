@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Self-contained kern schema v7 manifest generator skeleton.
+"""Self-contained kern schema v7 manifest generator for Ling-3.0-flash-fp4.
 
-Reads:
-  - model.toml
-  - precision.toml
-  - build/<arch>/build_index.json (produced by scripts/build.py)
-  - optional checkpoint config.json
+Emits a complete single-GPU serving manifest with:
+  - 42 main layers: 35 KDA (FP32 state, safe_gate=-5) + 7 Gated MLA (FP8 E4M3 paged KV)
+  - 2 dense MLP layers + 40 MoE layers (512 MXFP4 routed experts, top-8 noaux_tc, 1 FP8 shared expert,
+    per-layer Bailing V3 SwiGLU clamping)
+  - 1 MTP layer (layer 42, Gated MLA + MoE) wired into:
+      * `prefill` (`groups=1, rows=tokens`): target forward + last-row sample + MTP KV populate
+      * `decode`  (`groups=max_seqs, rows=1`, graph): target forward + sample + MTP KV catch-up
+      * `round`   (`groups=max_seqs, rows=2`, graph): MTP k=1 draft -> target verify (rows=2) ->
+                  exact sampling & prefix accept -> KDA/conv/MTP state commit
 
-Writes:
-  - artifacts/manifests/<arch>/<profile>.json
-  - optional local kern.toml pointing at artifacts/
-
-Replace `build_manifest()` with your model's actual buffers, states, ops, and
-programs during Stage 1 (kern-bringup).
+Self-contained: stdlib only, no import of `$KERN/tools`.
 """
 
 from __future__ import annotations
@@ -27,6 +26,49 @@ import tomllib
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Fixed architectural constants (validated against checkpoint config.json when supplied).
+PAGE_SIZE = 16
+MLA_SLOT_BYTES = 672
+NUM_MLA_LAYERS = 8               # 7 main + 1 MTP
+KV_BYTES_PER_TOKEN = NUM_MLA_LAYERS * MLA_SLOT_BYTES  # 5376
+NUM_KDA_LAYERS = 35
+KDA_LINE_BYTES = 2170880         # 32*128*128*4 (FP32 S) + 3*12288*2 (BF16 conv)
+KDA_BYTES_PER_SEQ = NUM_KDA_LAYERS * KDA_LINE_BYTES   # 75,980,800
+MTP_CARRY_BYTES = 2560 * 2       # 5120
+MLA_SPLITS = 8
+
+
+def _ceil_div(expr: Any, divisor: int) -> dict[str, Any]:
+    return {"ceil_div": [expr, divisor]}
+
+
+def _mul(expr: Any, factor: int) -> dict[str, Any]:
+    return {"mul": [expr, factor]}
+
+
+def _clamp(expr: Any, start: int, length: int) -> dict[str, Any]:
+    return {"clamp": [expr, start, length]}
+
+
+def _b(name: str, offset: int | None = None) -> dict[str, Any]:
+    return {"buf": name} if offset is None else {"buf": name, "offset": offset}
+
+
+def _s(name: str) -> dict[str, Any]:
+    return {"state": name}
+
+
+def _v(name: str) -> dict[str, Any]:
+    return {"var": name}
+
+
+def _i32(val: int) -> dict[str, Any]:
+    return {"i32": val}
+
+
+def _f32(val: float) -> dict[str, Any]:
+    return {"f32": val}
 
 
 class ManifestBuilder:
@@ -70,7 +112,14 @@ class ManifestBuilder:
             "sha256": rec["sha256"],
         }
 
-    def op(self, name: str, params: list[str], launches: list[dict[str, Any]], *, scratch: dict[str, Any] | None = None) -> None:
+    def op(
+        self,
+        name: str,
+        params: list[str],
+        launches: list[dict[str, Any]],
+        *,
+        scratch: dict[str, Any] | None = None,
+    ) -> None:
         imp: dict[str, Any] = {"launches": launches}
         if scratch:
             imp["scratch"] = scratch
@@ -92,75 +141,914 @@ def build_manifest(
     profile: str,
     checkpoint_cfg: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Assemble a valid schema v7 serving manifest for (model, arch, profile).
-
-    TODO (kern-bringup): replace the stub ops below with the target model's real
-    once/derive, prefill, decode, and optional speculative round programs.
-    """
     prof = model_cfg["profiles"][profile]
-    hidden_size = (checkpoint_cfg or {}).get("hidden_size", 4096)
-    vocab_size = (checkpoint_cfg or {}).get("vocab_size", 32000)
-    max_chunk = int(prof.get("max_chunk", 2048))
-    max_seqs = int(prof.get("max_seqs", 32))
-    max_context = int(prof.get("max_context", 32768))
-    page_size = 16
-    max_blocks = (max_context + page_size - 1) // page_size
-    act_dtype = precision_cfg["compute"].get("residual", "bf16")
-    norm_dtype = precision_cfg["weights"].get("norms", "bf16")
+    cfg = checkpoint_cfg or {}
 
-    mb = ManifestBuilder(model_cfg["model"]["name"], topology=prof.get("topology") or None)
+    H = int(cfg.get("hidden_size", 2560))
+    V = int(cfg.get("vocab_size", 157184))
+    num_layers = int(cfg.get("num_hidden_layers", 42))
+    num_mtp = int(cfg.get("num_nextn_predict_layers", 1))
+    layer_group_size = int(cfg.get("layer_group_size", 6))
+    first_k_dense = int(cfg.get("first_k_dense_replace", 2))
+    dense_inter = int(cfg.get("intermediate_size", 6144))
+    moe_inter = int(cfg.get("moe_intermediate_size", 768))
+    shared_inter = int(cfg.get("moe_shared_expert_intermediate_size", 768))
+    num_experts = int(cfg.get("num_experts", 512))
+    top_k = int(cfg.get("num_experts_per_tok", 8))
+    num_heads = int(cfg.get("num_attention_heads", 32))
+    eps = float(cfg.get("rms_norm_eps", 1e-6))
+
+    expert_swiglu_limits = list(cfg.get("expert_swiglu_limit_list", [0] * 35 + [4] * 7))
+    share_swiglu_limits = list(cfg.get("share_expert_swiglu_limit_list", [0] * 34 + [5] * 6 + [7] * 2))
+
+    assert H == 2560 and num_layers == 42 and num_mtp == 1
+    assert num_experts == 512 and top_k == 8 and num_heads == 32
+    assert moe_inter == 768 and shared_inter == 768 and dense_inter == 6144
+
+    max_seqs = int(prof.get("max_seqs", 16))
+    max_chunk = int(prof.get("max_chunk", 2048))
+    max_context = int(prof.get("max_context", 32768))
+    max_blocks = (max_context + PAGE_SIZE - 1) // PAGE_SIZE
+    max_round_rows = max_seqs * 2
+
+    mb = ManifestBuilder(
+        model_cfg["model"]["name"],
+        topology=prof.get("topology") or None,
+    )
+
+    # ------------------------------------------------------------------------
+    # 1. Vars & States
+    # ------------------------------------------------------------------------
     mb.var("tokens", max_chunk, axis="rows")
     mb.var("seqs", max_seqs, axis="groups")
-    mb.state("kv", bytes_per_token=256)
 
-    # Canonical kern serving-protocol buffers.
-    mb.buffer("token_ids", "i64", ["tokens"], "input", fill="token", domain={"min": 0, "max": vocab_size - 1})
+    mb.state("kv", bytes_per_token=KV_BYTES_PER_TOKEN)
+    mb.state("kda", bytes_per_seq=KDA_BYTES_PER_SEQ)
+    mb.state("mtp_carry", bytes_per_seq=MTP_CARRY_BYTES)
+
+    # ------------------------------------------------------------------------
+    # 2. Protocol Input & Output Buffers
+    # ------------------------------------------------------------------------
+    mb.buffer("token_ids", "i64", ["tokens"], "input", fill="token", domain={"min": 0, "max": V - 1})
     mb.buffer("positions", "i64", ["tokens"], "input", fill="position", domain={"min": 0, "max": max_context - 1})
     mb.buffer("slot_mapping", "i64", ["tokens"], "input", fill="slot", domain={"index_into": "kv"})
-    mb.buffer("block_table", "i32", ["seqs", max_blocks], "input", domain={"index_into": "kv", "stride": page_size})
+    mb.buffer("block_table", "i32", ["seqs", max_blocks], "input", domain={"index_into": "kv", "stride": PAGE_SIZE})
     mb.buffer("seq_lens", "i32", ["seqs"], "input", fill="seq_len", domain={"min": 1, "max": max_context})
-    mb.buffer("next_token", "i64", ["seqs"], "output", fill="tokens", domain={"min": 0, "max": vocab_size - 1})
+    mb.buffer("kda_lines", "i32", [NUM_KDA_LAYERS, "seqs"], "input", domain={"index_into": "kda", "stride": KDA_LINE_BYTES})
+    mb.buffer("mtp_lines", "i32", [1, "seqs"], "input", domain={"index_into": "mtp_carry", "stride": MTP_CARRY_BYTES})
 
-    # Example model workspace & weight buffers.
-    mb.buffer("hidden", act_dtype, ["tokens", hidden_size], "workspace")
-    mb.buffer("hidden_norm", act_dtype, ["tokens", hidden_size], "workspace")
-    mb.buffer("norm_weight", norm_dtype, [hidden_size], "weight", bind=[{"tensor": "model.norm.weight"}])
+    # Sampling fills (all 5 required by kern serving protocol for stochastic sampling)
+    mb.buffer("temperature", "f32", ["seqs"], "input", fill="temperature", domain={"min": 0.0})
+    mb.buffer("top_k", "i32", ["seqs"], "input", fill="top_k", domain={"min": 0})
+    mb.buffer("top_p", "f32", ["seqs"], "input", fill="top_p", domain={"min": 0.0, "max": 1.0})
+    mb.buffer("min_p", "f32", ["seqs"], "input", fill="min_p", domain={"min": 0.0, "max": 1.0})
+    mb.buffer("seed", "i64", ["seqs"], "input", fill="seed")
 
-    if "example_rms_norm" in build_index.get("modules", {}):
-        mb.module_from_index("example_rms_norm", build_index)
+    # Outputs
+    mb.buffer("next_token", "i64", ["seqs"], "output", fill="tokens", domain={"min": 0, "max": V - 1})
+    mb.buffer("round_tokens", "i64", ["seqs", 2], "output", fill="tokens", domain={"min": 0, "max": V - 1})
+    mb.buffer("round_count", "i32", ["seqs"], "output", fill="count", domain={"min": 1, "max": 2})
+
+    # ------------------------------------------------------------------------
+    # 3. Workspaces
+    # ------------------------------------------------------------------------
+    mb.buffer("hidden", "bf16", ["tokens", H], "workspace")
+    mb.buffer("h_norm", "bf16", ["tokens", H], "workspace")
+    mb.buffer("h_final", "bf16", ["tokens", H], "workspace")
+    mb.buffer("last_h", "bf16", ["seqs", H], "workspace")
+    mb.buffer("attn_out", "bf16", ["tokens", H], "workspace")
+    mb.buffer("mlp_out", "bf16", ["tokens", H], "workspace")
+
+    # KDA workspaces
+    mb.buffer("kda_qkvfg", "bf16", ["tokens", 20480], "workspace")
+    mb.buffer("kda_b", "bf16", ["tokens", 32], "workspace")
+    mb.buffer("kda_qkv_conv", "bf16", ["tokens", 12288], "workspace")
+    mb.buffer("kda_o_raw", "bf16", ["tokens", 4096], "workspace")
+    mb.buffer("kda_o_normed", "bf16", ["tokens", 4096], "workspace")
+    mb.buffer("kda_conv_raw_step", "bf16", [NUM_KDA_LAYERS, max_seqs, 2, 12288], "workspace")
+    mb.buffer("kda_state_step1", "f32", [NUM_KDA_LAYERS, max_seqs, 32, 128, 128], "workspace")
+
+    # MLA workspaces
+    mb.buffer("mla_q_proj", "bf16", ["tokens", 6144], "workspace")
+    mb.buffer("mla_kv_a", "bf16", ["tokens", 576], "workspace")
+    mb.buffer("mla_g_raw", "bf16", ["tokens", 32], "workspace")
+    mb.buffer("mla_q_abs", "bf16", ["tokens", 32, 576], "workspace")
+    mb.buffer("mla_o_lat", "bf16", ["tokens", 32, 512], "workspace")
+    mb.buffer("mla_attn_h", "bf16", ["tokens", 4096], "workspace")
+    mb.buffer("mla_partial_o", "f32", [max_round_rows, 32, MLA_SPLITS, 512], "workspace")
+    mb.buffer("mla_partial_m", "f32", [max_round_rows, 32, MLA_SPLITS], "workspace")
+    mb.buffer("mla_partial_l", "f32", [max_round_rows, 32, MLA_SPLITS], "workspace")
+
+    # Dense MLP & Shared Expert & MoE workspaces
+    mb.buffer("dense_gu", "bf16", ["tokens", 2 * dense_inter], "workspace")
+    mb.buffer("dense_act", "bf16", ["tokens", dense_inter], "workspace")
+    mb.buffer("shared_gu", "bf16", ["tokens", 2 * shared_inter], "workspace")
+    mb.buffer("shared_act", "bf16", ["tokens", shared_inter], "workspace")
+    mb.buffer("router_scores", "f32", ["tokens", num_experts], "workspace")
+    mb.buffer("topk_ids", "i32", ["tokens", top_k], "workspace")
+    mb.buffer("topk_weights", "f32", ["tokens", top_k], "workspace")
+    mb.buffer("expert_offsets", "i32", [num_experts + 1], "workspace")
+    mb.buffer("expert_write_pos", "i32", [num_experts], "workspace")
+    mb.buffer("active_experts", "i32", [num_experts], "workspace")
+    mb.buffer("sorted_tok_idx", "i32", ["tokens", top_k], "workspace")
+    mb.buffer("sorted_orig_slot", "i32", ["tokens", top_k], "workspace")
+    mb.buffer("moe_inter", "bf16", ["tokens", top_k, moe_inter], "workspace")
+    mb.buffer("moe_expert_out", "bf16", ["tokens", top_k, H], "workspace")
+
+    # FP8 activation quant scratch (for Triton W8A8 prefill GEMMs; max K across all FP8 linears = 6144)
+    mb.buffer("fp8_aq", "fp8e4m3", ["tokens", 6144], "workspace")
+    mb.buffer("fp8_sa", "f32", ["tokens", 48], "workspace")
+
+    # MTP workspaces
+    mb.buffer("mtp_tok", "i64", ["tokens"], "workspace")
+    mb.buffer("mtp_pos", "i64", ["tokens"], "workspace")
+    mb.buffer("mtp_slot", "i64", ["tokens"], "workspace")
+    mb.buffer("mtp_h_in", "bf16", ["tokens", H], "workspace")
+    mb.buffer("mtp_emb", "bf16", ["tokens", H], "workspace")
+    mb.buffer("mtp_eh_cat", "bf16", ["tokens", 2 * H], "workspace")
+    mb.buffer("mtp_hidden", "bf16", ["tokens", H], "workspace")
+    mb.buffer("mtp_h_norm", "bf16", ["tokens", H], "workspace")
+    mb.buffer("mtp_final", "bf16", ["seqs", H], "workspace")
+    mb.buffer("mtp_draft_tok", "i64", ["seqs"], "workspace")
+    mb.buffer("verify_ids", "i64", ["tokens"], "workspace")
+
+    # Round expanded sampling params (size = max_round_rows = 32)
+    mb.buffer("row_temperature", "f32", [max_round_rows], "workspace")
+    mb.buffer("row_top_k", "i32", [max_round_rows], "workspace")
+    mb.buffer("row_top_p", "f32", [max_round_rows], "workspace")
+    mb.buffer("row_min_p", "f32", [max_round_rows], "workspace")
+    mb.buffer("row_seed", "i64", [max_round_rows], "workspace")
+    mb.buffer("row_seq_lens", "i32", [max_round_rows], "workspace")
+
+    # Logits / Scores buffers:
+    # ONLY `logits` ends in `logits*` so `kern test e2e-logits` unambiguously binds to it!
+    mb.buffer("logits", "f32", ["seqs", V], "workspace")
+    mb.buffer("verify_scores", "f32", [max_round_rows, V], "workspace")
+    mb.buffer("mtp_scores", "f32", ["seqs", V], "workspace")
+
+    # ------------------------------------------------------------------------
+    # 4. Weights (direct safetensors bind, zero load-time duplication!)
+    # ------------------------------------------------------------------------
+    mb.buffer("word_embeddings", "bf16", [V, H], "weight", bind=[{"tensor": "model.word_embeddings.weight"}])
+    mb.buffer("model_norm", "bf16", [H], "weight", bind=[{"tensor": "model.norm.weight"}])
+    mb.buffer("lm_head", "bf16", [V, H], "weight", bind=[{"tensor": "lm_head.weight"}])
+
+    kda_idx_map: dict[int, int] = {}
+    mla_idx_map: dict[int, int] = {}
+    kda_counter = 0
+    mla_counter = 0
+
+    for L in range(num_layers + num_mtp):
+        p = f"model.layers.{L}"
+        mb.buffer(f"l{L}.in_norm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.input_layernorm.weight"}])
+        mb.buffer(f"l{L}.post_norm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.post_attention_layernorm.weight"}])
+
+        is_mla = (L == num_layers) or ((L + 1) % layer_group_size == 0)
+        if not is_mla:
+            kda_idx_map[L] = kda_counter
+            kda_counter += 1
+            mb.buffer(
+                f"l{L}.kda.qkvfg_w", "fp8e4m3", [20480, H], "weight",
+                bind=[
+                    {"tensor": f"{p}.attention.q_proj.weight"},
+                    {"tensor": f"{p}.attention.k_proj.weight"},
+                    {"tensor": f"{p}.attention.v_proj.weight"},
+                    {"tensor": f"{p}.attention.f_proj.weight"},
+                    {"tensor": f"{p}.attention.g_proj.weight"},
+                ],
+            )
+            mb.buffer(
+                f"l{L}.kda.qkvfg_s", "fp8e8m0", [160, H // 128], "weight",
+                bind=[
+                    {"tensor": f"{p}.attention.q_proj.weight_scale_inv"},
+                    {"tensor": f"{p}.attention.k_proj.weight_scale_inv"},
+                    {"tensor": f"{p}.attention.v_proj.weight_scale_inv"},
+                    {"tensor": f"{p}.attention.f_proj.weight_scale_inv"},
+                    {"tensor": f"{p}.attention.g_proj.weight_scale_inv"},
+                ],
+            )
+            mb.buffer(f"l{L}.kda.b_w", "bf16", [32, H], "weight", bind=[{"tensor": f"{p}.attention.b_proj.weight"}])
+            mb.buffer(
+                f"l{L}.kda.conv_w", "bf16", [12288, 1, 4], "weight",
+                bind=[
+                    {"tensor": f"{p}.attention.q_conv1d.weight"},
+                    {"tensor": f"{p}.attention.k_conv1d.weight"},
+                    {"tensor": f"{p}.attention.v_conv1d.weight"},
+                ],
+            )
+            mb.buffer(f"l{L}.kda.A_log", "f32", [32], "weight", bind=[{"tensor": f"{p}.attention.A_log"}])
+            mb.buffer(f"l{L}.kda.dt_bias", "f32", [4096], "weight", bind=[{"tensor": f"{p}.attention.dt_bias"}])
+            mb.buffer(f"l{L}.kda.o_norm_w", "bf16", [128], "weight", bind=[{"tensor": f"{p}.attention.o_norm.weight"}])
+            mb.buffer(f"l{L}.kda.o_w", "fp8e4m3", [H, 4096], "weight", bind=[{"tensor": f"{p}.attention.o_proj.weight"}])
+            mb.buffer(f"l{L}.kda.o_s", "fp8e8m0", [H // 128, 32], "weight", bind=[{"tensor": f"{p}.attention.o_proj.weight_scale_inv"}])
+        else:
+            mla_idx_map[L] = mla_counter
+            mla_counter += 1
+            mb.buffer(f"l{L}.mla.q_w", "fp8e4m3", [6144, H], "weight", bind=[{"tensor": f"{p}.attention.q_proj.weight"}])
+            mb.buffer(f"l{L}.mla.q_s", "fp8e8m0", [48, H // 128], "weight", bind=[{"tensor": f"{p}.attention.q_proj.weight_scale_inv"}])
+            mb.buffer(f"l{L}.mla.kv_a_w", "bf16", [576, H], "weight", bind=[{"tensor": f"{p}.attention.kv_a_proj_with_mqa.weight"}])
+            mb.buffer(f"l{L}.mla.kv_norm_w", "bf16", [512], "weight", bind=[{"tensor": f"{p}.attention.kv_a_layernorm.weight"}])
+            mb.buffer(f"l{L}.mla.kv_b_w", "bf16", [8192, 512], "weight", bind=[{"tensor": f"{p}.attention.kv_b_proj.weight"}])
+            mb.buffer(f"l{L}.mla.g_w", "bf16", [32, H], "weight", bind=[{"tensor": f"{p}.attention.g_proj.weight"}])
+            mb.buffer(f"l{L}.mla.o_w", "fp8e4m3", [H, 4096], "weight", bind=[{"tensor": f"{p}.attention.dense.weight"}])
+            mb.buffer(f"l{L}.mla.o_s", "fp8e8m0", [H // 128, 32], "weight", bind=[{"tensor": f"{p}.attention.dense.weight_scale_inv"}])
+
+        if L < first_k_dense:
+            mb.buffer(
+                f"l{L}.mlp.gu_w", "fp8e4m3", [2 * dense_inter, H], "weight",
+                bind=[
+                    {"tensor": f"{p}.mlp.gate_proj.weight"},
+                    {"tensor": f"{p}.mlp.up_proj.weight"},
+                ],
+            )
+            mb.buffer(
+                f"l{L}.mlp.gu_s", "fp8e8m0", [2 * dense_inter // 128, H // 128], "weight",
+                bind=[
+                    {"tensor": f"{p}.mlp.gate_proj.weight_scale_inv"},
+                    {"tensor": f"{p}.mlp.up_proj.weight_scale_inv"},
+                ],
+            )
+            mb.buffer(f"l{L}.mlp.down_w", "fp8e4m3", [H, dense_inter], "weight", bind=[{"tensor": f"{p}.mlp.down_proj.weight"}])
+            mb.buffer(f"l{L}.mlp.down_s", "fp8e8m0", [H // 128, dense_inter // 128], "weight", bind=[{"tensor": f"{p}.mlp.down_proj.weight_scale_inv"}])
+        else:
+            mb.buffer(f"l{L}.moe.gate_w", "bf16", [num_experts, H], "weight", bind=[{"tensor": f"{p}.mlp.gate.weight"}])
+            mb.buffer(f"l{L}.moe.gate_bias", "f32", [num_experts], "weight", bind=[{"tensor": f"{p}.mlp.gate.expert_bias"}])
+            mb.buffer(
+                f"l{L}.moe.sh_gu_w", "fp8e4m3", [2 * shared_inter, H], "weight",
+                bind=[
+                    {"tensor": f"{p}.mlp.shared_experts.gate_proj.weight"},
+                    {"tensor": f"{p}.mlp.shared_experts.up_proj.weight"},
+                ],
+            )
+            mb.buffer(
+                f"l{L}.moe.sh_gu_s", "fp8e8m0", [2 * shared_inter // 128, H // 128], "weight",
+                bind=[
+                    {"tensor": f"{p}.mlp.shared_experts.gate_proj.weight_scale_inv"},
+                    {"tensor": f"{p}.mlp.shared_experts.up_proj.weight_scale_inv"},
+                ],
+            )
+            mb.buffer(f"l{L}.moe.sh_down_w", "fp8e4m3", [H, shared_inter], "weight", bind=[{"tensor": f"{p}.mlp.shared_experts.down_proj.weight"}])
+            mb.buffer(f"l{L}.moe.sh_down_s", "fp8e8m0", [H // 128, shared_inter // 128], "weight", bind=[{"tensor": f"{p}.mlp.shared_experts.down_proj.weight_scale_inv"}])
+
+            w13_bind, s13_bind, w2_bind, s2_bind = [], [], [], []
+            for e in range(num_experts):
+                ep = f"{p}.mlp.experts.{e}"
+                w13_bind.append({"tensor": f"{ep}.gate_proj.weight"})
+                w13_bind.append({"tensor": f"{ep}.up_proj.weight"})
+                s13_bind.append({"tensor": f"{ep}.gate_proj.weight_scale_inv"})
+                s13_bind.append({"tensor": f"{ep}.up_proj.weight_scale_inv"})
+                w2_bind.append({"tensor": f"{ep}.down_proj.weight"})
+                s2_bind.append({"tensor": f"{ep}.down_proj.weight_scale_inv"})
+            mb.buffer(f"l{L}.moe.w13", "i8", [num_experts, 2 * moe_inter, H // 2], "weight", bind=w13_bind)
+            mb.buffer(f"l{L}.moe.s13", "fp8e8m0", [num_experts, 2 * moe_inter, H // 32], "weight", bind=s13_bind)
+            mb.buffer(f"l{L}.moe.w2", "i8", [num_experts, H, moe_inter // 2], "weight", bind=w2_bind)
+            mb.buffer(f"l{L}.moe.s2", "fp8e8m0", [num_experts, H, moe_inter // 32], "weight", bind=s2_bind)
+
+        if L == num_layers:
+            mb.buffer("l42.enorm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.enorm.weight"}])
+            mb.buffer("l42.hnorm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.hnorm.weight"}])
+            mb.buffer("l42.eh_w", "fp8e4m3", [H, 2 * H], "weight", bind=[{"tensor": f"{p}.eh_proj.weight"}])
+            mb.buffer("l42.eh_s", "fp8e8m0", [H // 128, (2 * H) // 128], "weight", bind=[{"tensor": f"{p}.eh_proj.weight_scale_inv"}])
+            mb.buffer("l42.final_norm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.final_layernorm.weight"}])
+
+    assert kda_counter == NUM_KDA_LAYERS and mla_counter == NUM_MLA_LAYERS
+
+    # ------------------------------------------------------------------------
+    # 5. Modules (pinned by SHA-256 from build_index.json)
+    # ------------------------------------------------------------------------
+    for mod in (
+        "ops_basic",
+        "fp8_gemv",
+        "fp8_act_quant_128",
+        "fp8_w8a8_block128_gemm",
+        "kda_ops",
+        "mla_ops",
+        "moe_mxfp4",
+        "sampling",
+        "spec_mtp",
+    ):
+        mb.module_from_index(mod, build_index)
+
+    triton_quant_smem = int(build_index["modules"]["fp8_act_quant_128"].get("shared_mem", 128))
+    triton_gemm_smem = int(build_index["modules"]["fp8_w8a8_block128_gemm"].get("shared_mem", 16384))
+
+    # ------------------------------------------------------------------------
+    # 6. Ops
+    # ------------------------------------------------------------------------
+    # Extern cuBLASLt GEMMs
+    mb.op(
+        "gemm_bf16",
+        ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"entry": "extern:cublaslt_bf16_tn"}],
+    )
+    mb.op(
+        "gemm_bf16_f32",
+        ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
+        [{"entry": "extern:cublas_bf16_tn_f32"}],
+    )
+
+    # Basic BF16 ops parameterized by row_var ("tokens" or "seqs")
+    for rv in ("tokens", "seqs"):
         mb.op(
-            "prefill_stub",
-            ["in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "inout state", f"out buffer<{act_dtype}>"],
-            [{"module": "example_rms_norm", "entry": "template_prefill_stub", "grid": ["tokens", 1, 1], "block": [64, 1, 1]}],
+            f"embed_{rv}",
+            ["in buffer<i64>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32"],
+            [{"module": "ops_basic", "entry": "embed_bf16", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
         )
         mb.op(
-            "rms_norm",
-            [f"in buffer<{act_dtype}>", f"in buffer<{norm_dtype}>", f"out buffer<{act_dtype}>", "i32", "f32"],
-            [{"module": "example_rms_norm", "entry": "rms_norm_bf16", "grid": ["tokens", 1, 1], "block": [256, 1, 1]}],
+            f"rms_norm_{rv}",
+            ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+            [{"module": "ops_basic", "entry": "rms_norm_bf16", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
         )
         mb.op(
-            "decode_stub",
-            ["in buffer<i32>", "in buffer<i32>", "in state", f"in buffer<{act_dtype}>", "out buffer<i64>"],
-            [{"module": "example_rms_norm", "entry": "template_decode_stub", "grid": ["seqs", 1, 1], "block": [64, 1, 1]}],
+            f"add_rms_norm_{rv}",
+            ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+            [{"module": "ops_basic", "entry": "add_rms_norm_bf16", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"eh_cat_norm_{rv}",
+            ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+            [{"module": "ops_basic", "entry": "eh_cat_norm_bf16", "grid": [rv, 2, 1], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"silu_mul_shared_{rv}",
+            ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+            [{"module": "ops_basic", "entry": "silu_mul_bf16", "grid": [rv, (shared_inter + 255) // 256, 1], "block": [256, 1, 1]}],
         )
 
-        prefill_call = {
-            "label": "prefill_stub",
-            "op": "prefill_stub",
-            "args": [{"buf": "token_ids"}, {"buf": "positions"}, {"buf": "slot_mapping"}, {"state": "kv"}, {"buf": "hidden"}],
-        }
-        norm_call = {
-            "label": "rms_norm",
-            "op": "rms_norm",
-            "args": [{"buf": "hidden"}, {"buf": "norm_weight"}, {"buf": "hidden_norm"}, {"i32": hidden_size}, {"f32": 1e-6}],
-        }
-        decode_call = {
-            "label": "decode_stub",
-            "op": "decode_stub",
-            "args": [{"buf": "seq_lens"}, {"buf": "block_table"}, {"state": "kv"}, {"buf": "hidden_norm"}, {"buf": "next_token"}],
-        }
-        mb.program("prefill", [prefill_call, norm_call], batch={"groups": 1, "rows": "tokens"})
-        mb.program("decode", [prefill_call, norm_call, decode_call], batch={"groups": max_seqs, "rows": 1}, graph=True)
+    mb.op(
+        "add_h_tokens",
+        ["inout buffer<bf16>", "in buffer<bf16>", "i32", "i32"],
+        [{"module": "ops_basic", "entry": "add_bf16", "grid": [_ceil_div(_mul("tokens", H), 256), 1, 1], "block": [256, 1, 1]}],
+    )
+
+    mb.op(
+        "silu_mul_dense_tokens",
+        ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+        [{"module": "ops_basic", "entry": "silu_mul_bf16", "grid": ["tokens", (dense_inter + 255) // 256, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "copy_last_row",
+        ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32"],
+        [{"module": "ops_basic", "entry": "copy_last_row_bf16", "grid": [1, 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "kda_o_norm_tokens",
+        ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32", "i32", "f32"],
+        [{"module": "ops_basic", "entry": "kda_o_norm_bf16", "grid": ["tokens", 32, 1], "block": [128, 1, 1]}],
+    )
+
+    # FP8 block128 UE8M0 linear ops:
+    # - row_var="tokens": W8A16 CUDA GEMV when tokens <= 32, Triton W8A8 GEMM when tokens >= 33
+    # - row_var="seqs"  : W8A16 CUDA GEMV (always seqs <= 16)
+    fp8_shapes_tokens = [
+        (20480, 2560),
+        (2560, 4096),
+        (6144, 2560),
+        (12288, 2560),
+        (2560, 6144),
+        (1536, 2560),
+        (2560, 768),
+        (2560, 5120),
+    ]
+    for N_out, K_in in fp8_shapes_tokens:
+        mb.op(
+            f"fp8_mm_{N_out}x{K_in}_tokens",
+            [
+                "in buffer<bf16>",      # 0: A
+                "in buffer<fp8e4m3>",   # 1: W
+                "in buffer<fp8e8m0>",   # 2: S
+                "out buffer<bf16>",     # 3: C
+                "out buffer<fp8e4m3>",  # 4: AQ scratch
+                "out buffer<f32>",      # 5: SA scratch
+                "i32",                  # 6: M
+                "i32",                  # 7: N
+                "i32",                  # 8: K
+            ],
+            [
+                {
+                    "module": "fp8_gemv",
+                    "entry": "fp8_block128_gemv_bf16",
+                    "grid": [(N_out + 7) // 8, _ceil_div("tokens", 8), 1],
+                    "block": [256, 1, 1],
+                    "when": {"var": "tokens", "max": 32},
+                    "params": ["in buffer<bf16>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32"],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}],
+                },
+                {
+                    "module": "fp8_act_quant_128",
+                    "entry": "fp8_act_quant_128",
+                    "grid": [_ceil_div("tokens", 16), K_in // 128, 1],
+                    "block": [128, 1, 1],
+                    "shared_mem": triton_quant_smem,
+                    "when": {"var": "tokens", "min": 33},
+                    "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
+                    "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 8}, {"i64": 0}, {"i64": 0}],
+                },
+                {
+                    "module": "fp8_w8a8_block128_gemm",
+                    "entry": "fp8_w8a8_block128_gemm",
+                    "grid": [_ceil_div("tokens", 64), (N_out + 63) // 64, 1],
+                    "block": [256, 1, 1],
+                    "shared_mem": triton_gemm_smem,
+                    "when": {"var": "tokens", "min": 33},
+                    "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
+                    "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
+                },
+            ],
+        )
+
+    fp8_shapes_seqs = [
+        (2560, 5120),
+        (6144, 2560),
+        (2560, 4096),
+        (1536, 2560),
+        (2560, 768),
+    ]
+    for N_out, K_in in fp8_shapes_seqs:
+        mb.op(
+            f"fp8_mm_{N_out}x{K_in}_seqs",
+            ["in buffer<bf16>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32"],
+            [
+                {
+                    "module": "fp8_gemv",
+                    "entry": "fp8_block128_gemv_bf16",
+                    "grid": [(N_out + 7) // 8, _ceil_div("seqs", 8), 1],
+                    "block": [256, 1, 1],
+                }
+            ],
+        )
+
+    # KDA ops
+    mb.op(
+        "kda_conv1d_prefill",
+        ["in buffer<bf16>", "in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_conv1d_prefill", "grid": [48, 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "kda_conv1d_decode",
+        ["in buffer<bf16>", "in buffer<bf16>", "inout state", "in buffer<i32>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_conv1d_decode", "grid": [48, "seqs", 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "kda_conv1d_verify",
+        ["in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_conv1d_verify", "grid": [48, "seqs", 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "kda_conv1d_commit",
+        ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_conv1d_commit", "grid": [48, "seqs", NUM_KDA_LAYERS], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "kda_recurrent_prefill",
+        ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "inout state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_recurrent_prefill", "grid": [32, 16, 1], "block": [128, 1, 1]}],
+    )
+    mb.op(
+        "kda_decode_step",
+        ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "inout state", "in buffer<i32>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_decode_step", "grid": [32, "seqs", 1], "block": [128, 1, 1]}],
+    )
+    mb.op(
+        "kda_verify_step",
+        ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "inout state", "in buffer<i32>", "out buffer<f32>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_verify_step", "grid": [32, "seqs", 1], "block": [128, 1, 1]}],
+    )
+    mb.op(
+        "kda_state_commit",
+        ["in buffer<f32>", "inout state", "in buffer<i32>", "in buffer<i32>", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_state_commit", "grid": [32, "seqs", NUM_KDA_LAYERS], "block": [256, 1, 1]}],
+    )
+
+    # MLA ops (parameterized by row_var)
+    for rv in ("tokens", "seqs"):
+        mb.op(
+            f"mla_kv_cache_{rv}",
+            ["in buffer<bf16>", "in buffer<bf16>", "in buffer<i64>", "in buffer<i64>", "inout state", "i32", "i32", "f32"],
+            [{"module": "mla_ops", "entry": "mla_kv_norm_rope_cache_fp8", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"mla_q_absorb_{rv}",
+            ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32"],
+            [{"module": "mla_ops", "entry": "mla_q_absorb_bf16", "grid": [32, 16, _ceil_div(rv, 8)], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"mla_q_rope_{rv}",
+            ["in buffer<bf16>", "in buffer<i64>", "inout buffer<bf16>", "i32"],
+            [{"module": "mla_ops", "entry": "mla_q_rope_bf16", "grid": [rv, 32, 1], "block": [32, 1, 1]}],
+        )
+        mb.op(
+            f"mla_v_up_gate_{rv}",
+            ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32"],
+            [{"module": "mla_ops", "entry": "mla_v_up_gate_bf16", "grid": [32, 16, _ceil_div(rv, 8)], "block": [256, 1, 1]}],
+        )
+
+    mb.op(
+        "mla_attn_prefill",
+        ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill", "grid": ["tokens", 2, 1], "block": [256, 1, 1]}],
+    )
+    for rv in ("tokens", "seqs"):
+        mb.op(
+            f"mla_attn_split_{rv}",
+            ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<f32>", "out buffer<f32>", "out buffer<f32>", "i32", "i32", "i32", "i32", "i32"],
+            [{"module": "mla_ops", "entry": "mla_attn_fp8_split", "grid": [rv, 2, MLA_SPLITS], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"mla_attn_reduce_{rv}",
+            ["in buffer<f32>", "in buffer<f32>", "in buffer<f32>", "out buffer<bf16>", "i32", "i32"],
+            [{"module": "mla_ops", "entry": "mla_attn_fp8_reduce", "grid": [rv, 32, 1], "block": [256, 1, 1]}],
+        )
+
+    # MoE ops (parameterized by row_var)
+    for rv in ("tokens", "seqs"):
+        grid_y = _clamp(_mul(rv, top_k), 0, num_experts)
+        mb.op(
+            f"moe_route_{rv}",
+            ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "i32"],
+            [{"module": "moe_mxfp4", "entry": "moe_route_noaux_tc", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"moe_bucket_scan_{rv}",
+            ["in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+            [{"module": "moe_mxfp4", "entry": "moe_bucket_scan", "grid": [1, 1, 1], "block": [512, 1, 1]}],
+        )
+        mb.op(
+            f"moe_bucket_scatter_{rv}",
+            ["in buffer<i32>", "inout buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+            [{"module": "moe_mxfp4", "entry": "moe_bucket_scatter", "grid": [_ceil_div(_mul(rv, top_k), 256), 1, 1], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"moe_gate_up_swiglu_{rv}",
+            ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "f32"],
+            [{"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu", "grid": [moe_inter // 8, grid_y, 1], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"moe_down_{rv}",
+            ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>"],
+            [{"module": "moe_mxfp4", "entry": "moe_mxfp4_down", "grid": [H // 8, grid_y, 1], "block": [256, 1, 1]}],
+        )
+        mb.op(
+            f"moe_combine_add_{rv}",
+            ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<bf16>", "i32"],
+            [{"module": "moe_mxfp4", "entry": "moe_combine_add_residual", "grid": [rv, H // 256, 1], "block": [256, 1, 1]}],
+        )
+
+    # Sampling ops
+    for rv in ("seqs", "tokens"):
+        mb.op(
+            f"sample_{rv}",
+            ["in buffer<f32>", "in buffer<f32>", "in buffer<i32>", "in buffer<f32>", "in buffer<f32>", "in buffer<i64>", "in buffer<i32>", "out buffer<i64>", "i32", "i32"],
+            [{"module": "sampling", "entry": "sample_f32", "grid": [rv, 1, 1], "block": [512, 1, 1]}],
+        )
+    mb.op(
+        "argmax_seqs",
+        ["in buffer<f32>", "out buffer<i64>", "i32", "i32"],
+        [{"module": "sampling", "entry": "argmax_f32", "grid": ["seqs", 1, 1], "block": [512, 1, 1]}],
+    )
+
+    # MTP glue ops
+    mb.op(
+        "mtp_prefill_build",
+        ["in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<i32>", "in buffer<bf16>", "in state", "in buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_prefill_build_inputs", "grid": ["tokens", 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_prefill_save_carry",
+        ["in buffer<bf16>", "inout state", "in buffer<i32>", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_prefill_save_carry", "grid": [1, 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_decode_prep",
+        ["in buffer<i64>", "in buffer<i64>", "in buffer<i32>", "in state", "in buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_decode_prep", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_decode_save_carry",
+        ["in buffer<bf16>", "inout state", "in buffer<i32>", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_decode_save_carry", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_round_draft_prep",
+        ["in buffer<i64>", "in buffer<i64>", "in buffer<i32>", "in state", "in buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_round_draft_prep", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_splice_verify",
+        ["in buffer<i64>", "in buffer<i64>", "out buffer<i64>", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_splice_verify", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
+    )
+    mb.op(
+        "mtp_expand_sampling",
+        ["in buffer<f32>", "in buffer<i32>", "in buffer<f32>", "in buffer<f32>", "in buffer<i64>", "in buffer<i32>", "out buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<f32>", "out buffer<i64>", "out buffer<i32>", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_expand_sampling", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
+    )
+    mb.op(
+        "mtp_spec_count_and_commit",
+        ["in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<bf16>", "inout state", "in buffer<i32>", "out buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_spec_count_and_commit", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
+    )
+
+    # ------------------------------------------------------------------------
+    # 7. Helper call emitters for main backbone (42 layers) & MTP layer (42)
+    # ------------------------------------------------------------------------
+    def call(calls: list[dict[str, Any]], label: str, op: str, args: list[dict[str, Any]]) -> None:
+        calls.append({"label": label, "op": op, "args": args})
+
+    def emit_fp8_mm(
+        calls: list[dict[str, Any]],
+        label: str,
+        rv: str,
+        a_buf: str,
+        w_buf: str,
+        s_buf: str,
+        c_buf: str,
+        N_out: int,
+        K_in: int,
+    ) -> None:
+        if rv == "tokens":
+            call(
+                calls,
+                label,
+                f"fp8_mm_{N_out}x{K_in}_tokens",
+                [_b(a_buf), _b(w_buf), _b(s_buf), _b(c_buf), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(N_out), _i32(K_in)],
+            )
+        else:
+            call(
+                calls,
+                label,
+                f"fp8_mm_{N_out}x{K_in}_seqs",
+                [_b(a_buf), _b(w_buf), _b(s_buf), _b(c_buf), _v("seqs"), _i32(N_out), _i32(K_in)],
+            )
+
+    def emit_moe_block(
+        calls: list[dict[str, Any]],
+        prefix: str,
+        L: int,
+        rv: str,
+        res_buf: str,
+        norm_buf: str,
+    ) -> None:
+        exp_lim = float(expert_swiglu_limits[L]) if L < len(expert_swiglu_limits) else 0.0
+        sh_lim = float(share_swiglu_limits[L]) if L < len(share_swiglu_limits) else 0.0
+
+        # Router (FP32) + noaux_tc + bucket prep
+        call(calls, f"{prefix}.router_mm", "gemm_bf16_f32",
+             [_b(norm_buf), _b(f"l{L}.moe.gate_w"), _b("router_scores"), _v(rv), _i32(num_experts), _i32(H)])
+        call(calls, f"{prefix}.route", f"moe_route_{rv}",
+             [_b("router_scores"), _b(f"l{L}.moe.gate_bias"), _b("topk_ids"), _b("topk_weights"), _v(rv)])
+        call(calls, f"{prefix}.bscan", f"moe_bucket_scan_{rv}",
+             [_b("topk_ids"), _b("expert_offsets"), _b("expert_write_pos"), _b("active_experts"), _v(rv)])
+        call(calls, f"{prefix}.bscatter", f"moe_bucket_scatter_{rv}",
+             [_b("topk_ids"), _b("expert_write_pos"), _b("sorted_tok_idx"), _b("sorted_orig_slot"), _v(rv)])
+
+        # Routed MXFP4 experts (GEMM1+SwiGLU -> GEMM2)
+        call(calls, f"{prefix}.mxfp4_gu", f"moe_gate_up_swiglu_{rv}",
+             [_b(norm_buf), _b(f"l{L}.moe.w13"), _b(f"l{L}.moe.s13"), _b("active_experts"),
+              _b("expert_offsets"), _b("sorted_tok_idx"), _b("moe_inter"), _f32(exp_lim)])
+        call(calls, f"{prefix}.mxfp4_down", f"moe_down_{rv}",
+             [_b("moe_inter"), _b(f"l{L}.moe.w2"), _b(f"l{L}.moe.s2"), _b("active_experts"),
+              _b("expert_offsets"), _b("sorted_orig_slot"), _b("moe_expert_out")])
+
+        # Shared FP8 expert
+        emit_fp8_mm(calls, f"{prefix}.sh_gu", rv, norm_buf, f"l{L}.moe.sh_gu_w", f"l{L}.moe.sh_gu_s", "shared_gu", 2 * shared_inter, H)
+        call(calls, f"{prefix}.sh_act", f"silu_mul_shared_{rv}",
+             [_b("shared_gu"), _b("shared_act"), _v(rv), _i32(shared_inter), _f32(sh_lim)])
+        emit_fp8_mm(calls, f"{prefix}.sh_down", rv, "shared_act", f"l{L}.moe.sh_down_w", f"l{L}.moe.sh_down_s", "mlp_out", H, shared_inter)
+
+        # Deterministic combine + shared + residual add
+        call(calls, f"{prefix}.combine", f"moe_combine_add_{rv}",
+             [_b(res_buf), _b("moe_expert_out"), _b("topk_weights"), _b("mlp_out"), _v(rv)])
+
+    def emit_target_backbone(calls: list[dict[str, Any]], mode: str, ids_buf: str) -> None:
+        """Emit all 42 main layers + final norm for mode in ('prefill', 'decode', 'verify')."""
+        call(calls, "embed", "embed_tokens", [_b(ids_buf), _b("word_embeddings"), _b("hidden"), _v("tokens"), _i32(H)])
+
+        for L in range(num_layers):
+            lp = f"l{L}"
+            call(calls, f"{lp}.in_norm", "rms_norm_tokens",
+                 [_b("hidden"), _b(f"{lp}.in_norm"), _b("h_norm"), _v("tokens"), _i32(H), _f32(eps)])
+
+            is_mla = (L + 1) % layer_group_size == 0
+            if not is_mla:
+                lk = kda_idx_map[L]
+                emit_fp8_mm(calls, f"{lp}.kda.qkvfg", "tokens", "h_norm", f"{lp}.kda.qkvfg_w", f"{lp}.kda.qkvfg_s", "kda_qkvfg", 20480, H)
+                call(calls, f"{lp}.kda.b", "gemm_bf16",
+                     [_b("h_norm"), _b(f"{lp}.kda.b_w"), _b("kda_b"), _v("tokens"), _i32(32), _i32(H)])
+
+                if mode == "prefill":
+                    call(calls, f"{lp}.kda.conv", "kda_conv1d_prefill",
+                         [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _s("kda"), _b("kda_lines"), _b("positions"),
+                          _b("kda_qkv_conv"), _v("tokens"), _i32(lk), _i32(max_seqs)])
+                    call(calls, f"{lp}.kda.core", "kda_recurrent_prefill",
+                         [_b("kda_qkv_conv"), _b("kda_qkvfg"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
+                          _s("kda"), _b("kda_lines"), _b("positions"), _b("kda_o_raw"), _v("tokens"), _i32(lk), _i32(max_seqs)])
+                elif mode == "decode":
+                    call(calls, f"{lp}.kda.conv", "kda_conv1d_decode",
+                         [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _s("kda"), _b("kda_lines"),
+                          _b("kda_qkv_conv"), _v("seqs"), _i32(lk), _i32(max_seqs)])
+                    call(calls, f"{lp}.kda.core", "kda_decode_step",
+                         [_b("kda_qkv_conv"), _b("kda_qkvfg"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
+                          _s("kda"), _b("kda_lines"), _b("kda_o_raw"), _v("seqs"), _i32(lk), _i32(max_seqs)])
+                else:  # verify (rows = 2 per seq)
+                    call(calls, f"{lp}.kda.conv", "kda_conv1d_verify",
+                         [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _s("kda"), _b("kda_lines"),
+                          _b("kda_qkv_conv"), _b("kda_conv_raw_step"), _v("seqs"), _i32(lk), _i32(max_seqs)])
+                    call(calls, f"{lp}.kda.core", "kda_verify_step",
+                         [_b("kda_qkv_conv"), _b("kda_qkvfg"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
+                          _s("kda"), _b("kda_lines"), _b("kda_state_step1"), _b("kda_o_raw"), _v("seqs"), _i32(lk), _i32(max_seqs)])
+
+                call(calls, f"{lp}.kda.o_norm", "kda_o_norm_tokens",
+                     [_b("kda_o_raw"), _b("kda_qkvfg"), _b(f"{lp}.kda.o_norm_w"), _b("kda_o_normed"),
+                      _v("tokens"), _i32(32), _i32(20480), _i32(16384), _f32(eps)])
+                emit_fp8_mm(calls, f"{lp}.kda.o_proj", "tokens", "kda_o_normed", f"{lp}.kda.o_w", f"{lp}.kda.o_s", "attn_out", H, 4096)
+            else:
+                lm = mla_idx_map[L]
+                emit_fp8_mm(calls, f"{lp}.mla.q_proj", "tokens", "h_norm", f"{lp}.mla.q_w", f"{lp}.mla.q_s", "mla_q_proj", 6144, H)
+                call(calls, f"{lp}.mla.kv_a", "gemm_bf16",
+                     [_b("h_norm"), _b(f"{lp}.mla.kv_a_w"), _b("mla_kv_a"), _v("tokens"), _i32(576), _i32(H)])
+                call(calls, f"{lp}.mla.g_proj", "gemm_bf16",
+                     [_b("h_norm"), _b(f"{lp}.mla.g_w"), _b("mla_g_raw"), _v("tokens"), _i32(32), _i32(H)])
+                call(calls, f"{lp}.mla.kv_cache", "mla_kv_cache_tokens",
+                     [_b("mla_kv_a"), _b(f"{lp}.mla.kv_norm_w"), _b("positions"), _b("slot_mapping"), _s("kv"),
+                      _v("tokens"), _i32(lm), _f32(eps)])
+                call(calls, f"{lp}.mla.q_abs", "mla_q_absorb_tokens",
+                     [_b("mla_q_proj"), _b(f"{lp}.mla.kv_b_w"), _b("mla_q_abs"), _v("tokens")])
+                call(calls, f"{lp}.mla.q_rope", "mla_q_rope_tokens",
+                     [_b("mla_q_proj"), _b("positions"), _b("mla_q_abs"), _v("tokens")])
+
+                if mode == "prefill":
+                    call(calls, f"{lp}.mla.attn", "mla_attn_prefill",
+                         [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"), _b("mla_o_lat"),
+                          _v("tokens"), _i32(lm), _i32(max_blocks)])
+                else:
+                    rps = 1 if mode == "decode" else 2
+                    call(calls, f"{lp}.mla.attn_sp", "mla_attn_split_tokens",
+                         [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"),
+                          _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
+                          _v("seqs"), _i32(rps), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
+                    call(calls, f"{lp}.mla.attn_red", "mla_attn_reduce_tokens",
+                         [_b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"), _b("mla_o_lat"),
+                          _v("tokens"), _i32(MLA_SPLITS)])
+
+                call(calls, f"{lp}.mla.v_up_gate", "mla_v_up_gate_tokens",
+                     [_b("mla_o_lat"), _b(f"{lp}.mla.kv_b_w"), _b("mla_g_raw"), _b("mla_attn_h"), _v("tokens")])
+                emit_fp8_mm(calls, f"{lp}.mla.dense", "tokens", "mla_attn_h", f"{lp}.mla.o_w", f"{lp}.mla.o_s", "attn_out", H, 4096)
+
+            # Residual add + post_attention_layernorm
+            call(calls, f"{lp}.post_norm", "add_rms_norm_tokens",
+                 [_b("hidden"), _b("attn_out"), _b(f"{lp}.post_norm"), _b("h_norm"), _v("tokens"), _i32(H), _f32(eps)])
+
+            # Dense MLP (L < 2) or MoE (L >= 2)
+            if L < first_k_dense:
+                emit_fp8_mm(calls, f"{lp}.mlp.gu", "tokens", "h_norm", f"{lp}.mlp.gu_w", f"{lp}.mlp.gu_s", "dense_gu", 2 * dense_inter, H)
+                call(calls, f"{lp}.mlp.act", "silu_mul_dense_tokens",
+                     [_b("dense_gu"), _b("dense_act"), _v("tokens"), _i32(dense_inter), _f32(0.0)])
+                emit_fp8_mm(calls, f"{lp}.mlp.down", "tokens", "dense_act", f"{lp}.mlp.down_w", f"{lp}.mlp.down_s", "mlp_out", H, dense_inter)
+                call(calls, f"{lp}.mlp.res", "add_h_tokens", [_b("hidden"), _b("mlp_out"), _v("tokens"), _i32(H)])
+            else:
+                emit_moe_block(calls, f"{lp}.moe", L, "tokens", "hidden", "h_norm")
+
+        # Final norm -> h_final
+        call(calls, "final_norm", "rms_norm_tokens",
+             [_b("hidden"), _b("model_norm"), _b("h_final"), _v("tokens"), _i32(H), _f32(eps)])
+
+    def emit_mtp_kv_only(calls: list[dict[str, Any]], label_prefix: str, rv: str) -> None:
+        """Populate MTP layer 42's FP8 MLA KV cache (mla_idx = 7) from (mtp_tok, mtp_h_in, mtp_pos, mtp_slot)."""
+        lm = mla_idx_map[num_layers]
+        call(calls, f"{label_prefix}.emb", f"embed_{rv}", [_b("mtp_tok"), _b("word_embeddings"), _b("mtp_emb"), _v(rv), _i32(H)])
+        call(calls, f"{label_prefix}.eh_cat", f"eh_cat_norm_{rv}",
+             [_b("mtp_emb"), _b("mtp_h_in"), _b("l42.enorm"), _b("l42.hnorm"), _b("mtp_eh_cat"), _v(rv), _i32(H), _f32(eps)])
+        emit_fp8_mm(calls, f"{label_prefix}.eh_proj", rv, "mtp_eh_cat", "l42.eh_w", "l42.eh_s", "mtp_hidden", H, 2 * H)
+        call(calls, f"{label_prefix}.in_norm", f"rms_norm_{rv}",
+             [_b("mtp_hidden"), _b("l42.in_norm"), _b("mtp_h_norm"), _v(rv), _i32(H), _f32(eps)])
+        call(calls, f"{label_prefix}.kv_a", "gemm_bf16",
+             [_b("mtp_h_norm"), _b("l42.mla.kv_a_w"), _b("mla_kv_a"), _v(rv), _i32(576), _i32(H)])
+        call(calls, f"{label_prefix}.kv_cache", f"mla_kv_cache_{rv}",
+             [_b("mla_kv_a"), _b("l42.mla.kv_norm_w"), _b("mtp_pos"), _b("mtp_slot"), _s("kv"),
+              _v(rv), _i32(lm), _f32(eps)])
+
+    def emit_mtp_full_draft(calls: list[dict[str, Any]]) -> None:
+        """Full MTP layer 42 forward over `seqs` rows -> mtp_draft_tok [seqs]."""
+        L = num_layers
+        lm = mla_idx_map[L]
+        call(calls, "mtp.draft.emb", "embed_seqs", [_b("mtp_tok"), _b("word_embeddings"), _b("mtp_emb"), _v("seqs"), _i32(H)])
+        call(calls, "mtp.draft.eh_cat", "eh_cat_norm_seqs",
+             [_b("mtp_emb"), _b("mtp_h_in"), _b("l42.enorm"), _b("l42.hnorm"), _b("mtp_eh_cat"), _v("seqs"), _i32(H), _f32(eps)])
+        emit_fp8_mm(calls, "mtp.draft.eh_proj", "seqs", "mtp_eh_cat", "l42.eh_w", "l42.eh_s", "mtp_hidden", H, 2 * H)
+        call(calls, "mtp.draft.in_norm", "rms_norm_seqs",
+             [_b("mtp_hidden"), _b("l42.in_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
+
+        # Gated MLA (mla_idx = 7, rows_per_seq = 1)
+        emit_fp8_mm(calls, "mtp.draft.q_proj", "seqs", "mtp_h_norm", "l42.mla.q_w", "l42.mla.q_s", "mla_q_proj", 6144, H)
+        call(calls, "mtp.draft.kv_a", "gemm_bf16",
+             [_b("mtp_h_norm"), _b("l42.mla.kv_a_w"), _b("mla_kv_a"), _v("seqs"), _i32(576), _i32(H)])
+        call(calls, "mtp.draft.g_proj", "gemm_bf16",
+             [_b("mtp_h_norm"), _b("l42.mla.g_w"), _b("mla_g_raw"), _v("seqs"), _i32(32), _i32(H)])
+        call(calls, "mtp.draft.kv_cache", "mla_kv_cache_seqs",
+             [_b("mla_kv_a"), _b("l42.mla.kv_norm_w"), _b("mtp_pos"), _b("mtp_slot"), _s("kv"),
+              _v("seqs"), _i32(lm), _f32(eps)])
+        call(calls, "mtp.draft.q_abs", "mla_q_absorb_seqs",
+             [_b("mla_q_proj"), _b("l42.mla.kv_b_w"), _b("mla_q_abs"), _v("seqs")])
+        call(calls, "mtp.draft.q_rope", "mla_q_rope_seqs",
+             [_b("mla_q_proj"), _b("mtp_pos"), _b("mla_q_abs"), _v("seqs")])
+        call(calls, "mtp.draft.attn_sp", "mla_attn_split_seqs",
+             [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("mtp_pos"),
+              _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
+              _v("seqs"), _i32(1), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
+        call(calls, "mtp.draft.attn_red", "mla_attn_reduce_seqs",
+             [_b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"), _b("mla_o_lat"),
+              _v("seqs"), _i32(MLA_SPLITS)])
+        call(calls, "mtp.draft.v_up_gate", "mla_v_up_gate_seqs",
+             [_b("mla_o_lat"), _b("l42.mla.kv_b_w"), _b("mla_g_raw"), _b("mla_attn_h"), _v("seqs")])
+        emit_fp8_mm(calls, "mtp.draft.dense", "seqs", "mla_attn_h", "l42.mla.o_w", "l42.mla.o_s", "attn_out", H, 4096)
+
+        # Residual + post_norm + MoE (layer 42, no swiglu clamp)
+        call(calls, "mtp.draft.post_norm", "add_rms_norm_seqs",
+             [_b("mtp_hidden"), _b("attn_out"), _b("l42.post_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
+        emit_moe_block(calls, "mtp.draft.moe", L, "seqs", "mtp_hidden", "mtp_h_norm")
+
+        # Final MTP layernorm + shared lm_head (FP32) + greedy draft argmax
+        call(calls, "mtp.draft.final_norm", "rms_norm_seqs",
+             [_b("mtp_hidden"), _b("l42.final_norm"), _b("mtp_final"), _v("seqs"), _i32(H), _f32(eps)])
+        call(calls, "mtp.draft.lm_head", "gemm_bf16_f32",
+             [_b("mtp_final"), _b("lm_head"), _b("mtp_scores"), _v("seqs"), _i32(V), _i32(H)])
+        call(calls, "mtp.draft.argmax", "argmax_seqs",
+             [_b("mtp_scores"), _b("mtp_draft_tok"), _v("seqs"), _i32(V)])
+
+    # ------------------------------------------------------------------------
+    # 8. Programs: prefill, decode, round
+    # ------------------------------------------------------------------------
+    # Program 1: prefill (groups = 1, rows = tokens)
+    prefill_calls: list[dict[str, Any]] = []
+    emit_target_backbone(prefill_calls, "prefill", "token_ids")
+    call(prefill_calls, "last_row", "copy_last_row", [_b("h_final"), _b("last_h"), _v("tokens"), _i32(H)])
+    call(prefill_calls, "lm_head", "gemm_bf16_f32", [_b("last_h"), _b("lm_head"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
+    call(prefill_calls, "sample", "sample_seqs",
+         [_b("logits"), _b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
+          _b("next_token"), _v("seqs"), _i32(V)])
+    # Populate MTP KV cache for positions [0..T-2] (or [start-1..start+T-2]) and save carry h_{end-1}
+    call(prefill_calls, "mtp.pre_build", "mtp_prefill_build",
+         [_b("token_ids"), _b("positions"), _b("slot_mapping"), _b("block_table"), _b("h_final"),
+          _s("mtp_carry"), _b("mtp_lines"), _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("tokens")])
+    call(prefill_calls, "mtp.pre_save", "mtp_prefill_save_carry",
+         [_b("h_final"), _s("mtp_carry"), _b("mtp_lines"), _v("tokens")])
+    emit_mtp_kv_only(prefill_calls, "mtp.pre_kv", "tokens")
+    mb.program("prefill", prefill_calls, batch={"groups": 1, "rows": "tokens"})
+
+    # Program 2: decode (groups = max_seqs, rows = 1, CUDA Graph)
+    decode_calls: list[dict[str, Any]] = []
+    emit_target_backbone(decode_calls, "decode", "token_ids")
+    call(decode_calls, "lm_head", "gemm_bf16_f32", [_b("h_final"), _b("lm_head"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
+    call(decode_calls, "sample", "sample_seqs",
+         [_b("logits"), _b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
+          _b("next_token"), _v("seqs"), _i32(V)])
+    # Maintain MTP KV + carry even across plain decode steps
+    call(decode_calls, "mtp.dec_prep", "mtp_decode_prep",
+         [_b("token_ids"), _b("positions"), _b("block_table"), _s("mtp_carry"), _b("mtp_lines"),
+          _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs"), _i32(max_blocks)])
+    call(decode_calls, "mtp.dec_save", "mtp_decode_save_carry",
+         [_b("h_final"), _s("mtp_carry"), _b("mtp_lines"), _v("seqs")])
+    emit_mtp_kv_only(decode_calls, "mtp.dec_kv", "seqs")
+    mb.program("decode", decode_calls, batch={"groups": max_seqs, "rows": 1}, graph=True)
+
+    # Program 3: round (MTP k=1 speculative round: groups = max_seqs, rows = 2, CUDA Graph)
+    round_calls: list[dict[str, Any]] = []
+    # Step A: MTP draft at pos = P - 1 from (anchor = tok_P, mtp_carry = h_{P-1})
+    call(round_calls, "mtp.draft_prep", "mtp_round_draft_prep",
+         [_b("token_ids"), _b("positions"), _b("block_table"), _s("mtp_carry"), _b("mtp_lines"),
+          _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs"), _i32(max_blocks)])
+    emit_mtp_full_draft(round_calls)
+
+    # Step B: Splice verify_ids = [anchor, draft_tok] and run 42-layer target verify (rows = 2)
+    call(round_calls, "mtp.splice", "mtp_splice_verify",
+         [_b("token_ids"), _b("mtp_draft_tok"), _b("verify_ids"), _v("seqs")])
+    emit_target_backbone(round_calls, "verify", "verify_ids")
+
+    # Step C: Exact target sampling on all 2 * seqs verify rows -> round_tokens [seqs, 2]
+    call(round_calls, "verify.lm_head", "gemm_bf16_f32",
+         [_b("h_final"), _b("lm_head"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
+    call(round_calls, "verify.expand_samp", "mtp_expand_sampling",
+         [_b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
+          _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"), _b("row_seed"), _b("row_seq_lens"),
+          _v("seqs")])
+    call(round_calls, "verify.sample", "sample_tokens",
+         [_b("verify_scores"), _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"),
+          _b("row_seed"), _b("row_seq_lens"), _b("round_tokens"), _v("tokens"), _i32(V)])
+
+    # Step D: Accept count + KDA/conv/MTP state commit + MTP KV catch-up at pos P
+    call(round_calls, "mtp.count_commit", "mtp_spec_count_and_commit",
+         [_b("mtp_draft_tok"), _b("round_tokens"), _b("positions"), _b("slot_mapping"), _b("h_final"),
+          _s("mtp_carry"), _b("mtp_lines"), _b("round_count"),
+          _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs")])
+    call(round_calls, "kda.conv_commit", "kda_conv1d_commit",
+         [_b("kda_conv_raw_step"), _s("kda"), _b("kda_lines"), _b("round_count"), _v("seqs"), _i32(max_seqs)])
+    call(round_calls, "kda.state_commit", "kda_state_commit",
+         [_b("kda_state_step1"), _s("kda"), _b("kda_lines"), _b("round_count"), _v("seqs"), _i32(max_seqs)])
+    emit_mtp_kv_only(round_calls, "mtp.catchup_kv", "seqs")
+
+    mb.program("round", round_calls, batch={"groups": max_seqs, "rows": 2}, graph=True)
+
     return mb.to_dict()
 
 
@@ -172,7 +1060,7 @@ def write_kern_toml(
 ) -> None:
     lines = [
         "gpu = 0",
-        "capacity = 4096",
+        "capacity = 65536",
         "",
         f"[targets.{profile}]",
         f"manifest = {json.dumps(manifest_rel)}",
@@ -206,9 +1094,10 @@ def main() -> None:
         raise SystemExit(f"missing {index_path.relative_to(ROOT)}; run scripts/build.py --arch {arch} first")
     build_index = json.loads(index_path.read_text())
 
+    ckpt_path = args.checkpoint or model_cfg["model"].get("checkpoint", "")
     checkpoint_cfg = None
-    if args.checkpoint:
-        cfg_file = Path(args.checkpoint) / "config.json"
+    if ckpt_path:
+        cfg_file = Path(ckpt_path) / "config.json"
         if cfg_file.is_file():
             checkpoint_cfg = json.loads(cfg_file.read_text())
 
@@ -221,12 +1110,12 @@ def main() -> None:
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"wrote {out_path}")
+    print(f"wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB)")
 
     if args.write_kern_toml:
         rel_manifest = os.path.relpath(out_path, ROOT)
         rel_kernels = os.path.relpath(ROOT / "artifacts" / "kernels" / arch, ROOT)
-        write_kern_toml(rel_manifest, rel_kernels, args.checkpoint or None, args.profile)
+        write_kern_toml(rel_manifest, rel_kernels, ckpt_path or None, args.profile)
 
     if not args.no_verify:
         if shutil.which(args.kern_bin):
