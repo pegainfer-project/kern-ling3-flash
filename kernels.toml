@@ -1,44 +1,58 @@
-# Declarative AOT kernel build specification consumed by scripts/build.py.
-# `kern` runtime never reads this file; it reads SHA-256 hashes from generated manifests.
-# Default target architecture is defined in model.toml ([targets].default_arch).
+# Declarative AOT kernel build specification for Ling-3.0-flash-fp4 on sm_121a.
 
 [toolchain]
-nvcc = ""                     # Optional: pin exact nvcc release string (e.g. "13.1.115")
-# triton = "3.8.0"            # Uncomment when using [dsl.*] Triton AOT kernels
+nvcc = "13.5.37"
+triton = "3.9.0"
 
 [upstreams]
-# Example pinned git submodule:
-# [upstreams.flashinfer]
-# path = "third_party/flashinfer"
-# revision = "<40-char-sha>"
-# license = "Apache-2.0"
 
 [flags]
 plain = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
-strict_fp32 = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo", "--fmad=false"]
 
 [includes]
-# flashinfer = ["third_party/flashinfer/include"]
 
-[kernels.example_rms_norm]
-source = "source/example_rms_norm.cu"
+[kernels.ops_basic]
+sha256 = { sm_121a = "616f02e2643270c5cc0f92eff7f5fba3a2b59a37e2513e8f5d60619eff7d2918" }
+source = "source/ops_basic.cu"
 flags = "plain"
 includes = []
-# defines = ["HEAD_DIM=128"]
-# probe = "source/example_abi.cu"   # Optional host ABI probe binary emitting JSON
-# sha256 = { sm_120a = "" }         # Per-arch pin (or scalar string); updated via `build.py --pin`
 
-# Optional Triton AOT kernels (CPU-only via triton.compile(ASTSource(...))):
-# [dsl.my_triton_op]
-# module = "source/my_triton_op.py"
-# spec_fn = "triton_specs"
+[kernels.fp8_gemv]
+sha256 = { sm_121a = "9034db135b91141bdf40ce69eac02675569704ee7fedba819445295d8f6c8b30" }
+source = "source/fp8_gemv.cu"
+flags = "plain"
+includes = []
 
-# Optional CuTe DSL build scripts (emit standalone cubin via cute.compile / CUTE_DSL_KEEP_CUBIN):
-# [cute_dsl.my_cute_op]
-# script = "source/my_cute_op/build.py"
-# output = "my_cute_op.cubin"
+[kernels.kda_ops]
+sha256 = { sm_121a = "d4708aa0341eae2339e5ffca7e0ac3c879c207383fe353c70864e5bf093b24f9" }
+source = "source/kda_ops.cu"
+flags = "plain"
+includes = []
 
-# Optional closed-recipe prebuilt cubins (must pin sha256 and document provenance):
-# [prebuilt.vendor_op]
-# path = "prebuilt/vendor_op.cubin"
-# sha256 = "<64-hex>"
+[kernels.mla_ops]
+sha256 = { sm_121a = "738dce2f1e42b15244d15f4fcceda43f47de6576b027e23a936fa37de95872e5" }
+source = "source/mla_ops.cu"
+flags = "plain"
+includes = []
+
+[kernels.moe_mxfp4]
+sha256 = { sm_121a = "c07edfea5715a0eb5e60463a03e997834b0696eb4d833ff4999e06cc1c17fec8" }
+source = "source/moe_mxfp4.cu"
+flags = "plain"
+includes = []
+
+[kernels.sampling]
+sha256 = { sm_121a = "331382f404d556df2e3f769756d19063ef63163071186c34077bdb5bf0695109" }
+source = "source/sampling.cu"
+flags = "plain"
+includes = []
+
+[kernels.spec_mtp]
+sha256 = { sm_121a = "b2bcb761103b2786cf19352d6cac9a94f519310e9708334f78a0ecb41fa1883b" }
+source = "source/spec_mtp.cu"
+flags = "plain"
+includes = []
+
+[dsl.fp8_gemm]
+module = "source/fp8_gemm.py"
+spec_fn = "triton_specs"

@@ -1,1 +1,8 @@
-{}
+{
+  "source/fp8_gemm.py": {
+    "upstream": "kern-qwen38/source/fp8_gemm.py",
+    "license": "Apache-2.0",
+    "original_sha256": "e3890ba5e4095eedbfa4cdebe458f874954c876fa54c9f7b077bd1eef6351cf6",
+    "adaptation": "Decode native F8_E8M0 weight_scale_inv bytes via (u32 << 23) bitcast to f32 and expose triton_specs() for build.py AOT."
+  }
+}

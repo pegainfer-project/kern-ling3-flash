@@ -1,0 +1,702 @@
+"""Level 0 operator mathematical unit tests for all Ling-3.0-flash-fp4 cubins.
+
+Directly loads the compiled standalone `.cubin` artifacts via CUDA Driver API
+(`libcuda.so`) and verifies every kernel against pure FP32/FP64 PyTorch math.
+Also suitable for running under `compute-sanitizer --tool memcheck`.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[2]
+ARCH = "sm_121a"
+BUILD_INDEX = ROOT / "build" / ARCH / "build_index.json"
+
+_CUDA = None
+_MOD_CACHE: dict[str, ctypes.c_void_p] = {}
+_FUNC_CACHE: dict[tuple[str, str], ctypes.c_void_p] = {}
+
+
+def _cuda():
+    global _CUDA
+    if _CUDA is None:
+        torch.cuda.init()
+        _ = torch.empty(1, device="cuda")  # ensure primary context active
+        lib = ctypes.CDLL("libcuda.so.1")
+        lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        lib.cuModuleLoadData.restype = ctypes.c_int
+        lib.cuModuleGetFunction.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+        ]
+        lib.cuModuleGetFunction.restype = ctypes.c_int
+        lib.cuLaunchKernel.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+            ctypes.c_uint, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ]
+        lib.cuLaunchKernel.restype = ctypes.c_int
+        _CUDA = lib
+    return _CUDA
+
+
+def _get_func(mod_name: str, entry: str) -> tuple[ctypes.c_void_p, dict]:
+    idx = json.loads(BUILD_INDEX.read_text())["modules"]
+    rec = idx[mod_name]
+    key = (mod_name, entry)
+    if key not in _FUNC_CACHE:
+        lib = _cuda()
+        if mod_name not in _MOD_CACHE:
+            data = (ROOT / rec["artifact"]).read_bytes()
+            mod = ctypes.c_void_p()
+            rc = lib.cuModuleLoadData(ctypes.byref(mod), ctypes.c_char_p(data))
+            assert rc == 0, f"cuModuleLoadData({mod_name}) failed: {rc}"
+            _MOD_CACHE[mod_name] = mod
+        fn = ctypes.c_void_p()
+        rc = lib.cuModuleGetFunction(ctypes.byref(fn), _MOD_CACHE[mod_name], entry.encode())
+        assert rc == 0, f"cuModuleGetFunction({mod_name}:{entry}) failed: {rc}"
+        _FUNC_CACHE[key] = fn
+    return _FUNC_CACHE[key], rec
+
+
+def launch(mod_name: str, entry: str, grid: tuple[int, int, int], block: tuple[int, int, int],
+           args: list, smem: int = 0) -> None:
+    fn, rec = _get_func(mod_name, entry)
+    c_args = []
+    for a in args:
+        if isinstance(a, torch.Tensor):
+            c_args.append(ctypes.c_uint64(a.data_ptr()))
+        elif isinstance(a, tuple) and len(a) == 2:
+            ty, val = a
+            if ty == "i32":
+                c_args.append(ctypes.c_int32(val))
+            elif ty == "i64":
+                c_args.append(ctypes.c_int64(val))
+            elif ty == "f32":
+                c_args.append(ctypes.c_float(val))
+            else:
+                raise ValueError(f"unknown scalar type {ty}")
+        else:
+            raise TypeError(f"unsupported arg {a!r}")
+    if rec.get("kind") == "triton_aot":
+        # Triton 3.9 appends 2 trailing scratch pointers (i64 = 0)
+        c_args.append(ctypes.c_int64(0))
+        c_args.append(ctypes.c_int64(0))
+        if smem == 0:
+            smem = int(rec.get("shared_mem", 0))
+    ptrs = (ctypes.c_void_p * len(c_args))(*[ctypes.cast(ctypes.byref(x), ctypes.c_void_p) for x in c_args])
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    rc = _cuda().cuLaunchKernel(
+        fn,
+        grid[0], grid[1], grid[2],
+        block[0], block[1], block[2],
+        smem, stream, ptrs, None,
+    )
+    assert rc == 0, f"cuLaunchKernel({mod_name}:{entry}) failed: {rc}"
+    torch.cuda.synchronize()
+
+
+def _cdiv(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+# ============================================================================
+# 1. ops_basic.cu
+# ============================================================================
+
+def test_ops_basic_all():
+    torch.manual_seed(0)
+    rows, H = 7, 2560
+    # embed_bf16
+    w_emb = torch.randn(1024, H, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(0, 1024, (rows,), device="cuda", dtype=torch.int64)
+    out = torch.empty(rows, H, device="cuda", dtype=torch.bfloat16)
+    launch("ops_basic", "embed_bf16", (rows, 1, 1), (256, 1, 1), [ids, w_emb, out, ("i32", rows), ("i32", H)])
+    assert torch.equal(out, w_emb[ids])
+
+    # rms_norm_bf16 & add_rms_norm_bf16
+    x = torch.randn(rows, H, device="cuda", dtype=torch.bfloat16)
+    delta = torch.randn(rows, H, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(H, device="cuda", dtype=torch.bfloat16)
+    eps = 1e-6
+    launch("ops_basic", "rms_norm_bf16", (rows, 1, 1), (256, 1, 1),
+           [x, w, out, ("i32", rows), ("i32", H), ("f32", eps)])
+    xf = x.float()
+    ref = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w.float()).to(torch.bfloat16)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+    res = x.clone()
+    launch("ops_basic", "add_rms_norm_bf16", (rows, 1, 1), (256, 1, 1),
+           [res, delta, w, out, ("i32", rows), ("i32", H), ("f32", eps)])
+    res_ref = (x.float() + delta.float()).to(torch.bfloat16)
+    rf = res_ref.float()
+    norm_ref = (rf * torch.rsqrt(rf.pow(2).mean(-1, keepdim=True) + eps) * w.float()).to(torch.bfloat16)
+    assert torch.equal(res, res_ref)
+    torch.testing.assert_close(out, norm_ref, atol=2e-2, rtol=2e-2)
+
+    # silu_mul_bf16 (unclamped & Bailing clamped)
+    inter = 768
+    gu = torch.randn(rows, 2 * inter, device="cuda", dtype=torch.bfloat16) * 5.0
+    act_out = torch.empty(rows, inter, device="cuda", dtype=torch.bfloat16)
+    for limit in (0.0, 4.0, 5.0, 7.0):
+        launch("ops_basic", "silu_mul_bf16", (rows, _cdiv(inter, 256), 1), (256, 1, 1),
+               [gu, act_out, ("i32", rows), ("i32", inter), ("f32", limit)])
+        g = F.silu(gu[:, :inter].float())
+        u = gu[:, inter:].float()
+        if limit > 0:
+            g = g.clamp(max=limit)
+            u = u.clamp(min=-limit, max=limit)
+        ref_act = (g * u).to(torch.bfloat16)
+        torch.testing.assert_close(act_out, ref_act, atol=3e-2, rtol=2e-2)
+
+    # eh_cat_norm_bf16
+    emb = torch.randn(rows, H, device="cuda", dtype=torch.bfloat16)
+    hid = torch.randn(rows, H, device="cuda", dtype=torch.bfloat16)
+    ew = torch.randn(H, device="cuda", dtype=torch.bfloat16)
+    hw = torch.randn(H, device="cuda", dtype=torch.bfloat16)
+    eh_out = torch.empty(rows, 2 * H, device="cuda", dtype=torch.bfloat16)
+    launch("ops_basic", "eh_cat_norm_bf16", (rows, 2, 1), (256, 1, 1),
+           [emb, hid, ew, hw, eh_out, ("i32", rows), ("i32", H), ("f32", eps)])
+    ef = emb.float()
+    hf = hid.float()
+    ref_eh = torch.cat([
+        (ef * torch.rsqrt(ef.pow(2).mean(-1, keepdim=True) + eps) * ew.float()),
+        (hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + eps) * hw.float()),
+    ], dim=-1).to(torch.bfloat16)
+    torch.testing.assert_close(eh_out, ref_eh, atol=2e-2, rtol=2e-2)
+
+    # kda_o_norm_bf16 (with sliced g from fused qkvfg)
+    o = torch.randn(rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+    qkvfg = torch.randn(rows, 20480, device="cuda", dtype=torch.bfloat16)
+    ow = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+    o_out = torch.empty_like(o)
+    launch("ops_basic", "kda_o_norm_bf16", (rows, 32, 1), (128, 1, 1),
+           [o, qkvfg, ow, o_out, ("i32", rows), ("i32", 32), ("i32", 20480), ("i32", 16384), ("f32", eps)])
+    of = o.float()
+    gf = qkvfg[:, 16384:].view(rows, 32, 128).float()
+    ref_o = (of * torch.rsqrt(of.pow(2).mean(-1, keepdim=True) + eps) * ow.float() * torch.sigmoid(gf)).to(torch.bfloat16)
+    torch.testing.assert_close(o_out, ref_o, atol=2e-2, rtol=2e-2)
+
+
+# ============================================================================
+# 2. fp8_gemv.cu & fp8_gemm.py (Triton AOT)
+# ============================================================================
+
+@pytest.mark.parametrize("M,N,K", [(1, 768, 2560), (5, 2560, 768), (16, 4096, 2560), (67, 2560, 4096), (130, 1536, 2560)])
+def test_fp8_block128_gemv_and_gemm(M: int, N: int, K: int):
+    torch.manual_seed(42 + M)
+    A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.5
+    W_fp8 = (torch.randn(N, K, device="cuda") * 10.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    S_u8 = torch.randint(115, 124, (N // 128, K // 128), device="cuda", dtype=torch.uint8)
+
+    # Exact FP32 reference
+    S_f32 = (2.0 ** (S_u8.float() - 127.0)).repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+    W_ref = W_fp8.float() * S_f32
+    ref = (A.float() @ W_ref.T).to(torch.bfloat16)
+
+    # Test CUDA W8A16 GEMV
+    C_gemv = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    launch("fp8_gemv", "fp8_block128_gemv_bf16",
+           (_cdiv(N, 8), _cdiv(M, 8), 1), (256, 1, 1),
+           [A, W_fp8, S_u8, C_gemv, ("i32", M), ("i32", N), ("i32", K)])
+    cos_gemv = F.cosine_similarity(C_gemv.float().flatten(), ref.float().flatten(), dim=0).item()
+    assert cos_gemv > 0.9999, f"fp8_gemv cosine too low: {cos_gemv}"
+    torch.testing.assert_close(C_gemv.float(), ref.float(), atol=5e-2, rtol=2e-2)
+
+    # Test Triton AOT W8A8 GEMM
+    AQ = torch.empty(M, K, device="cuda", dtype=torch.float8_e4m3fn)
+    SA = torch.empty(M, K // 128, device="cuda", dtype=torch.float32)
+    C_gemm = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    launch("fp8_act_quant_128", "fp8_act_quant_128",
+           (_cdiv(M, 16), K // 128, 1), (128, 1, 1),
+           [A, AQ, SA, ("i32", M), ("i32", K)])
+    launch("fp8_w8a8_block128_gemm", "fp8_w8a8_block128_gemm",
+           (_cdiv(M, 64), _cdiv(N, 64), 1), (256, 1, 1),
+           [AQ, SA, W_fp8, S_u8, C_gemm, ("i32", M), ("i32", N), ("i32", K)])
+    cos_gemm = F.cosine_similarity(C_gemm.float().flatten(), ref.float().flatten(), dim=0).item()
+    assert cos_gemm > 0.998, f"fp8_w8a8_gemm cosine too low: {cos_gemm}"
+
+
+# ============================================================================
+# 3. kda_ops.cu: Conv1d + Safe-Gate KDA (Prefill vs Decode vs Verify + Commit)
+# ============================================================================
+
+def _ref_kda_sequence(qkvfg, b_raw, conv_w, A_log, dt_bias):
+    """Pure FP64/FP32 reference for Ling-3.0-flash KDA (conv1d W=4 silu + safe_gate -5)."""
+    T = qkvfg.shape[0]
+    H, D = 32, 128
+    # Causal depthwise conv1d W=4 + silu
+    x_qkv = qkvfg[:, :12288].float()
+    w = conv_w.float()  # [12288, 4]
+    pad = torch.zeros(3, 12288, device=qkvfg.device, dtype=torch.float32)
+    xp = torch.cat([pad, x_qkv], dim=0)
+    y_qkv = torch.zeros_like(x_qkv)
+    for t in range(T):
+        acc = w[:, 0] * xp[t] + w[:, 1] * xp[t + 1] + w[:, 2] * xp[t + 2] + w[:, 3] * xp[t + 3]
+        y_qkv[t] = F.silu(acc)
+    y_qkv_bf = y_qkv.to(torch.bfloat16).float()
+
+    q = y_qkv_bf[:, :4096].view(T, H, D)
+    k = y_qkv_bf[:, 4096:8192].view(T, H, D)
+    v = y_qkv_bf[:, 8192:12288].view(T, H, D)
+    f = qkvfg[:, 12288:16384].float().view(T, H, D)
+    beta = torch.sigmoid(b_raw.float())  # [T, H]
+
+    S = torch.zeros(H, D, D, device=qkvfg.device, dtype=torch.float32)  # [H, V, K]
+    outs = []
+    scale = D ** -0.5
+    for t in range(T):
+        qt = q[t] * torch.rsqrt((q[t] ** 2).sum(-1, keepdim=True) + 1e-6) * scale
+        kt = k[t] * torch.rsqrt((k[t] ** 2).sum(-1, keepdim=True) + 1e-6)
+        vt = v[t]
+        gt = -5.0 * torch.sigmoid(torch.exp(A_log[:, None]) * (f[t] + dt_bias.view(H, D)))
+        S = S * torch.exp(gt)[:, None, :]
+        pred = (S * kt[:, None, :]).sum(-1)  # [H, V]
+        delta = beta[t, :, None] * (vt - pred)
+        S = S + delta[:, :, None] * kt[:, None, :]
+        ot = (S * qt[:, None, :]).sum(-1)
+        outs.append(ot.to(torch.bfloat16))
+    return torch.stack(outs, dim=0), S
+
+
+def test_kda_prefill_decode_verify_commit():
+    torch.manual_seed(123)
+    T = 19
+    max_seqs = 4
+    line_bytes = 2170880
+
+    qkvfg = torch.randn(T, 20480, device="cuda", dtype=torch.bfloat16) * 0.4
+    b_raw = torch.randn(T, 32, device="cuda", dtype=torch.bfloat16) * 0.4
+    conv_w = torch.randn(12288, 4, device="cuda", dtype=torch.bfloat16) * 0.2
+    A_log = torch.randn(32, device="cuda", dtype=torch.float32) * 0.2
+    dt_bias = torch.randn(4096, device="cuda", dtype=torch.float32) * 0.5
+
+    ref_o, ref_S = _ref_kda_sequence(qkvfg, b_raw, conv_w, A_log, dt_bias)
+
+    # Path A: single-chunk prefill (0..18) with garbage initial state (must reset on pos==0!)
+    state_a = torch.full((4 * line_bytes,), 0x3F, device="cuda", dtype=torch.uint8)
+    lines = torch.zeros(35, max_seqs, device="cuda", dtype=torch.int32)
+    lines[0, 0] = 1
+    lines[0, 1] = 2
+    pos_all = torch.arange(T, device="cuda", dtype=torch.int64)
+    qkv_a = torch.empty(T, 12288, device="cuda", dtype=torch.bfloat16)
+    out_a = torch.empty(T, 4096, device="cuda", dtype=torch.bfloat16)
+
+    launch("kda_ops", "kda_conv1d_prefill", (48, 1, 1), (256, 1, 1),
+           [qkvfg, conv_w, state_a, lines, pos_all, qkv_a, ("i32", T), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_recurrent_prefill", (32, 16, 1), (128, 1, 1),
+           [qkv_a, qkvfg, b_raw, A_log, dt_bias, state_a, lines, pos_all, out_a,
+            ("i32", T), ("i32", 0), ("i32", max_seqs)])
+    torch.testing.assert_close(out_a.view(T, 32, 128).float(), ref_o.float(), atol=1e-2, rtol=1e-2)
+
+    # Path B: prefill(0..14) + decode(15) + verify(16, 17) with reject(nacc=1) + verify(17, 18) with accept(nacc=2)!
+    state_b = torch.zeros(4 * line_bytes, device="cuda", dtype=torch.uint8)
+    conv_raw = torch.empty(35, max_seqs, 2, 12288, device="cuda", dtype=torch.bfloat16)
+    s_step1 = torch.empty(35, max_seqs, 32, 128, 128, device="cuda", dtype=torch.float32)
+
+    # Prefill 0..14 (15 tokens)
+    T0 = 15
+    qkv_b = torch.empty(T0, 12288, device="cuda", dtype=torch.bfloat16)
+    out_b0 = torch.empty(T0, 4096, device="cuda", dtype=torch.bfloat16)
+    launch("kda_ops", "kda_conv1d_prefill", (48, 1, 1), (256, 1, 1),
+           [qkvfg[:T0].contiguous(), conv_w, state_b, lines, pos_all[:T0].contiguous(), qkv_b,
+            ("i32", T0), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_recurrent_prefill", (32, 16, 1), (128, 1, 1),
+           [qkv_b, qkvfg[:T0].contiguous(), b_raw[:T0].contiguous(), A_log, dt_bias, state_b, lines,
+            pos_all[:T0].contiguous(), out_b0, ("i32", T0), ("i32", 0), ("i32", max_seqs)])
+
+    # Decode token 15
+    qkv_d = torch.empty(1, 12288, device="cuda", dtype=torch.bfloat16)
+    out_d = torch.empty(1, 4096, device="cuda", dtype=torch.bfloat16)
+    launch("kda_ops", "kda_conv1d_decode", (48, 1, 1), (256, 1, 1),
+           [qkvfg[15:16].contiguous(), conv_w, state_b, lines, qkv_d, ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_decode_step", (32, 1, 1), (128, 1, 1),
+           [qkv_d, qkvfg[15:16].contiguous(), b_raw[15:16].contiguous(), A_log, dt_bias,
+            state_b, lines, out_d, ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+    torch.testing.assert_close(out_d[0].float(), out_a[15].float(), atol=1e-4, rtol=1e-4)
+
+    # Verify token 16 + WRONG draft token (garbage!) -> commit nacc=1 (must roll back draft cleanly!)
+    v_in = torch.cat([qkvfg[16:17], torch.randn_like(qkvfg[16:17]) * 3.0], dim=0).contiguous()
+    b_in = torch.cat([b_raw[16:17], torch.randn_like(b_raw[16:17]) * 3.0], dim=0).contiguous()
+    qkv_v = torch.empty(2, 12288, device="cuda", dtype=torch.bfloat16)
+    out_v = torch.empty(2, 4096, device="cuda", dtype=torch.bfloat16)
+    nacc = torch.tensor([1], device="cuda", dtype=torch.int32)
+    launch("kda_ops", "kda_conv1d_verify", (48, 1, 1), (256, 1, 1),
+           [v_in, conv_w, state_b, lines, qkv_v, conv_raw, ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_verify_step", (32, 1, 1), (128, 1, 1),
+           [qkv_v, v_in, b_in, A_log, dt_bias, state_b, lines, s_step1, out_v,
+            ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_conv1d_commit", (48, 1, 1), (256, 1, 1),
+           [conv_raw, state_b, lines, nacc, ("i32", 1), ("i32", max_seqs)])
+    launch("kda_ops", "kda_state_commit", (32, 1, 1), (256, 1, 1),
+           [s_step1, state_b, lines, nacc, ("i32", 1), ("i32", max_seqs)])
+    torch.testing.assert_close(out_v[0].float(), out_a[16].float(), atol=1e-4, rtol=1e-4)
+
+    # Now verify tokens 17, 18 with accept (nacc=2) -> must match out_a[17] and out_a[18] AND final state!
+    v_in2 = qkvfg[17:19].contiguous()
+    b_in2 = b_raw[17:19].contiguous()
+    nacc2 = torch.tensor([2], device="cuda", dtype=torch.int32)
+    launch("kda_ops", "kda_conv1d_verify", (48, 1, 1), (256, 1, 1),
+           [v_in2, conv_w, state_b, lines, qkv_v, conv_raw, ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_verify_step", (32, 1, 1), (128, 1, 1),
+           [qkv_v, v_in2, b_in2, A_log, dt_bias, state_b, lines, s_step1, out_v,
+            ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_conv1d_commit", (48, 1, 1), (256, 1, 1),
+           [conv_raw, state_b, lines, nacc2, ("i32", 1), ("i32", max_seqs)])
+    launch("kda_ops", "kda_state_commit", (32, 1, 1), (256, 1, 1),
+           [s_step1, state_b, lines, nacc2, ("i32", 1), ("i32", max_seqs)])
+    torch.testing.assert_close(out_v[0].float(), out_a[17].float(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(out_v[1].float(), out_a[18].float(), atol=1e-4, rtol=1e-4)
+    # Final KDA FP32 state must match Path A bit-close!
+    sa_f = state_a[line_bytes:line_bytes + 2097152].view(torch.float32)
+    sb_f = state_b[line_bytes:line_bytes + 2097152].view(torch.float32)
+    torch.testing.assert_close(sb_f, sa_f, atol=1e-5, rtol=1e-5)
+
+
+# ============================================================================
+# 4. mla_ops.cu: Interleaved RoPE + FP8 Paged KV + Absorbed Prefill/Split-KV + V-up Gate
+# ============================================================================
+
+def _ref_mla(q_proj, kv_a, kv_norm_w, kv_b_w, g_raw, positions):
+    """Pure FP32 unabsorbed BailingMoeV3MultiLatentAttention reference."""
+    T = q_proj.shape[0]
+    H, d_nope, d_rope, d_v, lat = 32, 128, 64, 128, 512
+    q = q_proj.float().view(T, H, 192)
+    q_nope, q_rope = q[..., :d_nope], q[..., d_nope:]
+    c_raw, k_rope = kv_a.float()[..., :lat], kv_a.float()[..., lat:]
+    c_kv = c_raw * torch.rsqrt(c_raw.pow(2).mean(-1, keepdim=True) + 1e-6) * kv_norm_w.float()
+
+    # Expand k_nope & v via kv_b_w [32, 256, 512]
+    wb = kv_b_w.float().view(H, 256, lat)
+    w_uk = wb[:, :d_nope, :]  # [H, 128, 512]
+    w_uv = wb[:, d_nope:, :]  # [H, 128, 512]
+    k_nope = torch.einsum("tl,hdl->thd", c_kv, w_uk)
+    v = torch.einsum("tl,hdl->thd", c_kv, w_uv)
+
+    # Interleaved RoPE (modeling_bailing_moe_v3.py lines 568-576)
+    freqs = 1.0 / (6000000.0 ** (torch.arange(0, d_rope, 2, device=q.device, dtype=torch.float64) / d_rope))
+    angles = positions.double()[:, None] * freqs[None, :]
+    cos = torch.cos(angles).float()
+    sin = torch.sin(angles).float()
+
+    def rope_interleave(x):
+        even = x[..., 0::2]
+        odd = x[..., 1::2]
+        c = cos[:, None, :] if x.ndim == 3 else cos
+        s = sin[:, None, :] if x.ndim == 3 else sin
+        return torch.cat([even * c - odd * s, odd * c + even * s], dim=-1)
+
+    qr = rope_interleave(q_rope)
+    kr = rope_interleave(k_rope)[:, None, :].expand(T, H, d_rope)
+    Q = torch.cat([q_nope, qr], dim=-1).transpose(0, 1)  # [H, T, 192]
+    K = torch.cat([k_nope, kr], dim=-1).transpose(0, 1)  # [H, T, 192]
+    V = v.transpose(0, 1)                                # [H, T, 128]
+
+    scores = torch.matmul(Q, K.transpose(-1, -2)) * (192.0 ** -0.5)
+    mask = torch.triu(torch.full((T, T), float("-inf"), device=q.device), diagonal=1)
+    probs = torch.softmax(scores + mask[None, :, :], dim=-1)
+    out = torch.matmul(probs, V).transpose(0, 1)  # [T, H, 128]
+    gate = torch.sigmoid(g_raw.float())[:, :, None]
+    return (out * gate).to(torch.bfloat16)
+
+
+def test_mla_prefill_and_split_decode():
+    torch.manual_seed(77)
+    T = 37  # non-multiple of page size 16!
+    mla_idx = 3
+    max_blocks = 8
+    kv_cache = torch.zeros(16 * 16 * 5376, device="cuda", dtype=torch.uint8)
+    # Non-trivial page table permutation!
+    pages = [5, 2, 9]
+    block_table = torch.zeros(1, max_blocks, device="cuda", dtype=torch.int32)
+    for i, p in enumerate(pages):
+        block_table[0, i] = p
+    positions = torch.arange(T, device="cuda", dtype=torch.int64)
+    slots = torch.tensor([pages[i // 16] * 16 + (i % 16) for i in range(T)], device="cuda", dtype=torch.int64)
+
+    q_proj = torch.randn(T, 32 * 192, device="cuda", dtype=torch.bfloat16) * 0.5
+    kv_a = torch.randn(T, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+    kv_norm_w = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+    kv_b_w = torch.randn(32 * 256, 512, device="cuda", dtype=torch.bfloat16) * 0.08
+    g_raw = torch.randn(T, 32, device="cuda", dtype=torch.bfloat16)
+
+    ref = _ref_mla(q_proj, kv_a, kv_norm_w, kv_b_w, g_raw, positions)
+
+    # Write FP8 paged KV cache
+    launch("mla_ops", "mla_kv_norm_rope_cache_fp8", (T, 1, 1), (256, 1, 1),
+           [kv_a, kv_norm_w, positions, slots, kv_cache, ("i32", T), ("i32", mla_idx), ("f32", 1e-6)])
+    # Q absorb + Q RoPE
+    q_abs = torch.empty(T, 32, 576, device="cuda", dtype=torch.bfloat16)
+    launch("mla_ops", "mla_q_absorb_bf16", (32, 16, _cdiv(T, 8)), (256, 1, 1),
+           [q_proj, kv_b_w, q_abs, ("i32", T)])
+    launch("mla_ops", "mla_q_rope_bf16", (T, 32, 1), (32, 1, 1),
+           [q_proj, positions, q_abs, ("i32", T)])
+
+    # Prefill attention
+    o_lat = torch.empty(T, 32, 512, device="cuda", dtype=torch.bfloat16)
+    launch("mla_ops", "mla_attn_fp8_prefill", (T, 2, 1), (256, 1, 1),
+           [q_abs, kv_cache, block_table, positions, o_lat, ("i32", T), ("i32", mla_idx), ("i32", max_blocks)])
+    out_pre = torch.empty(T, 32, 128, device="cuda", dtype=torch.bfloat16)
+    launch("mla_ops", "mla_v_up_gate_bf16", (32, 16, _cdiv(T, 8)), (256, 1, 1),
+           [o_lat, kv_b_w, g_raw, out_pre, ("i32", T)])
+
+    cos = F.cosine_similarity(out_pre.float().flatten(), ref.float().flatten(), dim=0).item()
+    assert cos > 0.998, f"MLA FP8 prefill vs FP32 unabsorbed ref cosine too low: {cos}"
+
+    # Split-KV verify (last 2 rows: rows_per_seq=2, num_splits=8) must match prefill rows [T-2, T-1] almost identically!
+    num_splits = 8
+    po = torch.empty(2, 32, num_splits, 512, device="cuda", dtype=torch.float32)
+    pm = torch.empty(2, 32, num_splits, device="cuda", dtype=torch.float32)
+    pl = torch.empty(2, 32, num_splits, device="cuda", dtype=torch.float32)
+    o_lat_sp = torch.empty(2, 32, 512, device="cuda", dtype=torch.bfloat16)
+    launch("mla_ops", "mla_attn_fp8_split", (2, 2, num_splits), (256, 1, 1),
+           [q_abs[T - 2:].contiguous(), kv_cache, block_table, positions[T - 2:].contiguous(),
+            po, pm, pl, ("i32", 1), ("i32", 2), ("i32", mla_idx), ("i32", max_blocks), ("i32", num_splits)])
+    launch("mla_ops", "mla_attn_fp8_reduce", (2, 32, 1), (256, 1, 1),
+           [po, pm, pl, o_lat_sp, ("i32", 2), ("i32", num_splits)])
+    torch.testing.assert_close(o_lat_sp.float(), o_lat[T - 2:].float(), atol=5e-3, rtol=5e-3)
+
+
+# ============================================================================
+# 5. moe_mxfp4.cu: Route + Bucket + MXFP4 Gate/Up Clamped SwiGLU + Down + Combine
+# ============================================================================
+
+def _dequant_mxfp4_ref(w_i8: torch.Tensor, s_u8: torch.Tensor) -> torch.Tensor:
+    u8 = w_i8.view(torch.uint8)
+    lo = (u8 & 0x0F).long()
+    hi = ((u8 >> 4) & 0x0F).long()
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], device=w_i8.device)
+    vals = torch.stack([lut[lo], lut[hi]], dim=-1).reshape(*w_i8.shape[:-1], w_i8.shape[-1] * 2)
+    scales = (2.0 ** (s_u8.float() - 127.0)).repeat_interleave(32, dim=-1)
+    return vals * scales
+
+
+@pytest.mark.parametrize("T,limit", [(1, 0.0), (5, 4.0), (16, 4.0)])
+def test_moe_mxfp4_full(T: int, limit: float):
+    torch.manual_seed(99 + T)
+    E, H, I, K_top = 512, 2560, 768, 8
+
+    # Router test
+    logits = torch.randn(T, E, device="cuda", dtype=torch.float32)
+    bias = torch.randn(E, device="cuda", dtype=torch.float32) * 0.1
+    topk_ids = torch.empty(T, K_top, device="cuda", dtype=torch.int32)
+    topk_wts = torch.empty(T, K_top, device="cuda", dtype=torch.float32)
+    launch("moe_mxfp4", "moe_route_noaux_tc", (T, 1, 1), (256, 1, 1),
+           [logits, bias, topk_ids, topk_wts, ("i32", T)])
+
+    # Reference noaux_tc
+    scores = torch.sigmoid(logits)
+    biased = scores + bias[None, :]
+    g_scores = biased.view(T, 8, 64).topk(2, dim=-1)[0].sum(-1)
+    g_idx = g_scores.topk(4, dim=-1)[1]
+    g_mask = torch.zeros_like(g_scores, dtype=torch.bool).scatter_(1, g_idx, True)
+    masked = biased.masked_fill(~g_mask.unsqueeze(-1).expand(T, 8, 64).reshape(T, E), float("-inf"))
+    ref_ids = masked.topk(K_top, dim=-1)[1].to(torch.int32)
+    ref_s = scores.gather(1, ref_ids.long())
+    ref_w = ref_s / (ref_s.sum(-1, keepdim=True) + 1e-20) * 2.5
+    assert torch.equal(topk_ids, ref_ids)
+    torch.testing.assert_close(topk_wts, ref_w, atol=1e-5, rtol=1e-5)
+
+    # Bucket scan & scatter
+    offsets = torch.empty(E + 1, device="cuda", dtype=torch.int32)
+    write_pos = torch.empty(E, device="cuda", dtype=torch.int32)
+    active_exp = torch.empty(E, device="cuda", dtype=torch.int32)
+    sorted_tok = torch.empty(T * K_top, device="cuda", dtype=torch.int32)
+    sorted_orig = torch.empty(T * K_top, device="cuda", dtype=torch.int32)
+    launch("moe_mxfp4", "moe_bucket_scan", (1, 1, 1), (512, 1, 1),
+           [topk_ids, offsets, write_pos, active_exp, ("i32", T)])
+    launch("moe_mxfp4", "moe_bucket_scatter", (_cdiv(T * K_top, 256), 1, 1), (256, 1, 1),
+           [topk_ids, write_pos, sorted_tok, sorted_orig, ("i32", T)])
+    assert offsets[-1].item() == T * K_top
+
+    # Only populate weights for active experts (fast test allocation: use full E=512 random u8/i8 ~1.6GB)
+    x = torch.randn(T, H, device="cuda", dtype=torch.bfloat16) * 0.5
+    w13 = torch.randint(-128, 128, (E, 2 * I, H // 2), device="cuda", dtype=torch.int8)
+    s13 = torch.randint(119, 124, (E, 2 * I, H // 32), device="cuda", dtype=torch.uint8)
+    w2 = torch.randint(-128, 128, (E, H, I // 2), device="cuda", dtype=torch.int8)
+    s2 = torch.randint(119, 124, (E, H, I // 32), device="cuda", dtype=torch.uint8)
+    inter = torch.empty(T * K_top, I, device="cuda", dtype=torch.bfloat16)
+    expert_out = torch.empty(T * K_top, H, device="cuda", dtype=torch.bfloat16)
+    shared_out = torch.randn(T, H, device="cuda", dtype=torch.bfloat16) * 0.2
+    residual = torch.randn(T, H, device="cuda", dtype=torch.bfloat16) * 0.2
+    res_orig = residual.clone()
+
+    grid_y = min(E, T * K_top)
+    launch("moe_mxfp4", "moe_mxfp4_gate_up_swiglu", (I // 8, grid_y, 1), (256, 1, 1),
+           [x, w13, s13, active_exp, offsets, sorted_tok, inter, ("f32", limit)])
+    launch("moe_mxfp4", "moe_mxfp4_down", (H // 8, grid_y, 1), (256, 1, 1),
+           [inter, w2, s2, active_exp, offsets, sorted_orig, expert_out])
+    launch("moe_mxfp4", "moe_combine_add_residual", (T, H // 256, 1), (256, 1, 1),
+           [residual, expert_out, topk_wts, shared_out, ("i32", T)])
+
+    # Reference over active (t, k) pairs
+    ref_out = res_orig.float() + shared_out.float()
+    for t in range(T):
+        for k in range(K_top):
+            e = topk_ids[t, k].item()
+            w13_f = _dequant_mxfp4_ref(w13[e], s13[e])
+            w2_f = _dequant_mxfp4_ref(w2[e], s2[e])
+            gu = x[t].float() @ w13_f.T
+            g = F.silu(gu[:I])
+            u = gu[I:]
+            if limit > 0:
+                g = g.clamp(max=limit)
+                u = u.clamp(min=-limit, max=limit)
+            h_mid = (g * u).to(torch.bfloat16).float()
+            eo = (h_mid @ w2_f.T).to(torch.bfloat16).float()
+            ref_out[t] += topk_wts[t, k].item() * eo
+    cos = F.cosine_similarity(residual.float().flatten(), ref_out.flatten(), dim=0).item()
+    assert cos > 0.9999, f"MXFP4 MoE cosine too low: {cos}"
+    torch.testing.assert_close(residual.float(), ref_out, atol=5e-2, rtol=2e-2)
+
+
+# ============================================================================
+# 6. sampling.cu: Greedy + top_k=20 + top_p=0.95 + general top_p + min_p
+# ============================================================================
+
+def test_sampling_exact():
+    torch.manual_seed(7)
+    V = 157184
+    rows = 4
+    logits = torch.randn(rows, V, device="cuda", dtype=torch.float32)
+    # Plant clear top peaks
+    logits[0, 12345] = 25.0
+    logits[1, 54321] = 20.0
+    logits[1, 54322] = 19.5
+    logits[2, 100] = 30.0  # dominant peak -> top_p=0.95 should always pick 100
+    logits[3, 777] = 15.0
+    logits[3, 778] = 14.9
+
+    # Greedy argmax_f32
+    out_ag = torch.empty(rows, device="cuda", dtype=torch.int64)
+    launch("sampling", "argmax_f32", (rows, 1, 1), (512, 1, 1),
+           [logits, out_ag, ("i32", rows), ("i32", V)])
+    assert torch.equal(out_ag, logits.argmax(dim=-1))
+
+    # sample_f32: row 0 greedy (temp=0), row 1 top_k=20/top_p=0.95/temp=0.6, row 2 top_p=0.95 (no top_k), row 3 min_p=0.5/temp=0.6
+    temp = torch.tensor([0.0, 0.6, 0.6, 0.6], device="cuda", dtype=torch.float32)
+    top_k = torch.tensor([0, 20, 0, 0], device="cuda", dtype=torch.int32)
+    top_p = torch.tensor([1.0, 0.95, 0.95, 1.0], device="cuda", dtype=torch.float32)
+    min_p = torch.tensor([0.0, 0.0, 0.0, 0.5], device="cuda", dtype=torch.float32)
+    seed = torch.tensor([42, 42, 42, 42], device="cuda", dtype=torch.int64)
+    seq_lens = torch.tensor([10, 10, 10, 10], device="cuda", dtype=torch.int32)
+    out = torch.empty(rows, device="cuda", dtype=torch.int64)
+    out2 = torch.empty(rows, device="cuda", dtype=torch.int64)
+
+    launch("sampling", "sample_f32", (rows, 1, 1), (512, 1, 1),
+           [logits, temp, top_k, top_p, min_p, seed, seq_lens, out, ("i32", rows), ("i32", V)])
+    launch("sampling", "sample_f32", (rows, 1, 1), (512, 1, 1),
+           [logits, temp, top_k, top_p, min_p, seed, seq_lens, out2, ("i32", rows), ("i32", V)])
+    # Deterministic with same seed & seq_len
+    assert torch.equal(out, out2)
+    assert out[0].item() == 12345
+    assert out[1].item() in (54321, 54322)
+    assert out[2].item() == 100
+    assert out[3].item() in (777, 778)
+
+
+# ============================================================================
+# 7. spec_mtp.cu: Prefill chunk boundary + Round draft/splice/count/commit
+# ============================================================================
+
+def test_spec_mtp_glue():
+    torch.manual_seed(11)
+    H = 2560
+    max_seqs = 4
+    max_blocks = 8
+    mtp_carry = torch.zeros(4 * H * 2, device="cuda", dtype=torch.uint8)
+    mtp_lines = torch.tensor([[1, 2, 3, 0]], device="cuda", dtype=torch.int32)
+    bt = torch.tensor([[5, 7, 0, 0, 0, 0, 0, 0], [3, 4, 0, 0, 0, 0, 0, 0]], device="cuda", dtype=torch.int32)
+
+    # Chunk 1: positions 0..3 (T=4)
+    T1 = 4
+    tok1 = torch.tensor([10, 20, 30, 40], device="cuda", dtype=torch.int64)
+    pos1 = torch.tensor([0, 1, 2, 3], device="cuda", dtype=torch.int64)
+    slot1 = torch.tensor([80, 81, 82, 83], device="cuda", dtype=torch.int64)
+    h1 = torch.randn(T1, H, device="cuda", dtype=torch.bfloat16)
+    mtok = torch.empty(T1, device="cuda", dtype=torch.int64)
+    mpos = torch.empty(T1, device="cuda", dtype=torch.int64)
+    mslot = torch.empty(T1, device="cuda", dtype=torch.int64)
+    mh = torch.empty(T1, H, device="cuda", dtype=torch.bfloat16)
+
+    launch("spec_mtp", "mtp_prefill_build_inputs", (T1, 1, 1), (256, 1, 1),
+           [tok1, pos1, slot1, bt, h1, mtp_carry, mtp_lines, mtok, mpos, mslot, mh, ("i32", T1)])
+    launch("spec_mtp", "mtp_prefill_save_carry", (1, 1, 1), (256, 1, 1),
+           [h1, mtp_carry, mtp_lines, ("i32", T1)])
+    assert mtok[:3].tolist() == [20, 30, 40]
+    assert mpos[:3].tolist() == [0, 1, 2]
+    assert mslot.tolist() == [80, 81, 82, -1]
+    assert torch.equal(mh[:3], h1[:3])
+
+    # Chunk 2: positions 4..6 (T=3) -> row 0 must pair tok=50 with carry=h1[3] at pos=3, slot=5*16+3=83!
+    T2 = 3
+    tok2 = torch.tensor([50, 60, 70], device="cuda", dtype=torch.int64)
+    pos2 = torch.tensor([4, 5, 6], device="cuda", dtype=torch.int64)
+    slot2 = torch.tensor([84, 85, 86], device="cuda", dtype=torch.int64)
+    h2 = torch.randn(T2, H, device="cuda", dtype=torch.bfloat16)
+    mtok2 = torch.empty(T2, device="cuda", dtype=torch.int64)
+    mpos2 = torch.empty(T2, device="cuda", dtype=torch.int64)
+    mslot2 = torch.empty(T2, device="cuda", dtype=torch.int64)
+    mh2 = torch.empty(T2, H, device="cuda", dtype=torch.bfloat16)
+
+    launch("spec_mtp", "mtp_prefill_build_inputs", (T2, 1, 1), (256, 1, 1),
+           [tok2, pos2, slot2, bt, h2, mtp_carry, mtp_lines, mtok2, mpos2, mslot2, mh2, ("i32", T2)])
+    launch("spec_mtp", "mtp_prefill_save_carry", (1, 1, 1), (256, 1, 1),
+           [h2, mtp_carry, mtp_lines, ("i32", T2)])
+    assert mtok2.tolist() == [50, 60, 70]
+    assert mpos2.tolist() == [3, 4, 5]
+    assert mslot2.tolist() == [83, 84, 85]
+    assert torch.equal(mh2[0], h1[3])
+    assert torch.equal(mh2[1], h2[0])
+    assert torch.equal(mh2[2], h2[1])
+
+    # Round draft prep & spec_count_and_commit (seqs=2: seq0 accepts, seq1 rejects)
+    seqs = 2
+    r_tok = torch.tensor([80, 0, 90, 0], device="cuda", dtype=torch.int64)
+    r_pos = torch.tensor([7, 8, 16, 17], device="cuda", dtype=torch.int64)
+    r_slot = torch.tensor([87, 88, 64, 65], device="cuda", dtype=torch.int64)
+    d_tok = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    d_pos = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    d_slot = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    d_h = torch.empty(seqs, H, device="cuda", dtype=torch.bfloat16)
+    launch("spec_mtp", "mtp_round_draft_prep", (seqs, 1, 1), (256, 1, 1),
+           [r_tok, r_pos, bt, mtp_carry, mtp_lines, d_tok, d_pos, d_slot, d_h,
+            ("i32", seqs), ("i32", max_blocks)])
+    assert d_tok.tolist() == [80, 90]
+    assert d_pos.tolist() == [6, 15]
+    assert d_slot.tolist() == [5 * 16 + 6, 3 * 16 + 15]
+    assert torch.equal(d_h[0], h2[2])
+
+    draft_pred = torch.tensor([101, 202], device="cuda", dtype=torch.int64)
+    verified = torch.tensor([101, 102, 999, 203], device="cuda", dtype=torch.int64)
+    h_ver = torch.randn(seqs * 2, H, device="cuda", dtype=torch.bfloat16)
+    nacc = torch.empty(seqs, device="cuda", dtype=torch.int32)
+    c_tok = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    c_pos = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    c_slot = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    c_h = torch.empty(seqs, H, device="cuda", dtype=torch.bfloat16)
+    launch("spec_mtp", "mtp_spec_count_and_commit", (seqs, 1, 1), (256, 1, 1),
+           [draft_pred, verified, r_pos, r_slot, h_ver, mtp_carry, mtp_lines,
+            nacc, c_tok, c_pos, c_slot, c_h, ("i32", seqs)])
+    assert nacc.tolist() == [2, 1]
+    assert c_tok.tolist() == [101, 999]
+    assert c_pos.tolist() == [7, 16]
+    assert c_slot.tolist() == [87, 64]
+    assert torch.equal(c_h[0], h_ver[0])
+    assert torch.equal(c_h[1], h_ver[2])
+    # Verify updated mtp_carry: seq0 (nacc=2) -> h_ver[1], seq1 (nacc=1) -> h_ver[2]
+    carry_bf = mtp_carry.view(torch.bfloat16).view(4, H)
+    assert torch.equal(carry_bf[1], h_ver[1])
+    assert torch.equal(carry_bf[2], h_ver[2])
