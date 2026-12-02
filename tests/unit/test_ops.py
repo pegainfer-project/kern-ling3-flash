@@ -751,6 +751,109 @@ def test_mla_v2_bit_exact():
         assert red_diffs == 0, f"{entry}+reduce_pdl: bit_diffs={red_diffs}"
 
 
+def test_ops_basic_v2_bit_exact():
+    torch.manual_seed(2028)
+    H = 2560
+    eps = 1e-6
+    for rows in (1, 2, 4, 17, 65):
+        x = torch.randn(rows, H, device="cuda", dtype=torch.bfloat16) * 0.7
+        d = torch.randn(rows, H, device="cuda", dtype=torch.bfloat16) * 0.5
+        w = torch.randn(H, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+        w2 = torch.randn(H, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+
+        # rms_norm_bf16_v2
+        yb = torch.empty_like(x)
+        yv = torch.empty_like(x)
+        launch("ops_basic", "rms_norm_bf16", (rows, 1, 1), (256, 1, 1), [x, w, yb, ("i32", rows), ("i32", H), ("f32", eps)])
+        launch("ops_basic", "rms_norm_bf16_v2", (rows, 1, 1), (256, 1, 1), [x, w, yv, ("i32", rows), ("i32", H), ("f32", eps)])
+        assert (yb.view(torch.int16) != yv.view(torch.int16)).sum().item() == 0, f"rms_norm_v2 rows={rows}"
+
+        # add_rms_norm_bf16_v2
+        rb, rv = x.clone(), x.clone()
+        nb, nv = torch.empty_like(x), torch.empty_like(x)
+        launch("ops_basic", "add_rms_norm_bf16", (rows, 1, 1), (256, 1, 1), [rb, d, w, nb, ("i32", rows), ("i32", H), ("f32", eps)])
+        launch("ops_basic", "add_rms_norm_bf16_v2", (rows, 1, 1), (256, 1, 1), [rv, d, w, nv, ("i32", rows), ("i32", H), ("f32", eps)])
+        assert (rb.view(torch.int16) != rv.view(torch.int16)).sum().item() == 0, f"add_rms_norm_v2 res rows={rows}"
+        assert (nb.view(torch.int16) != nv.view(torch.int16)).sum().item() == 0, f"add_rms_norm_v2 norm rows={rows}"
+
+        # eh_cat_norm_bf16_v2
+        eb = torch.empty(rows, 2 * H, device="cuda", dtype=torch.bfloat16)
+        ev = torch.empty_like(eb)
+        launch("ops_basic", "eh_cat_norm_bf16", (rows, 2, 1), (256, 1, 1), [x, d, w, w2, eb, ("i32", rows), ("i32", H), ("f32", eps)])
+        launch("ops_basic", "eh_cat_norm_bf16_v2", (rows, 2, 1), (256, 1, 1), [x, d, w, w2, ev, ("i32", rows), ("i32", H), ("f32", eps)])
+        assert (eb.view(torch.int16) != ev.view(torch.int16)).sum().item() == 0, f"eh_cat_norm_v2 rows={rows}"
+
+        # add_bf16_v2
+        ab, av = x.clone(), x.clone()
+        launch("ops_basic", "add_bf16", (_cdiv(rows * H, 256), 1, 1), (256, 1, 1), [ab, d, ("i32", rows), ("i32", H)])
+        launch("ops_basic", "add_bf16_v2", (_cdiv((rows * H) // 8, 256), 1, 1), (256, 1, 1), [av, d, ("i32", rows), ("i32", H)])
+        assert (ab.view(torch.int16) != av.view(torch.int16)).sum().item() == 0, f"add_bf16_v2 rows={rows}"
+
+        # copy_last_row_bf16_v2
+        lb = torch.empty(1, H, device="cuda", dtype=torch.bfloat16)
+        lv = torch.empty_like(lb)
+        launch("ops_basic", "copy_last_row_bf16", (1, 1, 1), (256, 1, 1), [x, lb, ("i32", rows), ("i32", H)])
+        launch("ops_basic", "copy_last_row_bf16_v2", (1, 1, 1), (256, 1, 1), [x, lv, ("i32", rows), ("i32", H)])
+        assert (lb.view(torch.int16) != lv.view(torch.int16)).sum().item() == 0, f"copy_last_row_v2 rows={rows}"
+
+        # silu_mul_bf16_v2 (shared 768 clamped + dense 6144 unclamped)
+        for inter, lim in ((768, 4.0), (6144, 0.0)):
+            gu = torch.randn(rows, 2 * inter, device="cuda", dtype=torch.bfloat16) * 2.0
+            sb = torch.empty(rows, inter, device="cuda", dtype=torch.bfloat16)
+            sv = torch.empty_like(sb)
+            launch("ops_basic", "silu_mul_bf16", (rows, _cdiv(inter, 256), 1), (256, 1, 1), [gu, sb, ("i32", rows), ("i32", inter), ("f32", lim)])
+            launch("ops_basic", "silu_mul_bf16_v2", (rows, _cdiv(inter // 8, 128), 1), (128, 1, 1), [gu, sv, ("i32", rows), ("i32", inter), ("f32", lim)])
+            assert (sb.view(torch.int16) != sv.view(torch.int16)).sum().item() == 0, f"silu_mul_v2 rows={rows} inter={inter}"
+
+
+def test_mla_proj_v2_bit_exact():
+    torch.manual_seed(2029)
+    kv_b_w = torch.randn(32 * 256, 512, device="cuda", dtype=torch.bfloat16) * 0.1
+    kv_norm_w = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+
+    # Stress all small branches (1, 2, 3, 4, 7, 13, 16) + tiled/prefill branches (17, 32, 73)
+    for rows in (1, 2, 3, 4, 7, 13, 16, 17, 32, 73):
+        q_proj = torch.randn(rows, 32 * 192, device="cuda", dtype=torch.bfloat16) * 0.4
+        o_lat = torch.randn(rows, 32, 512, device="cuda", dtype=torch.bfloat16) * 0.4
+        g_raw = torch.randn(rows, 32, device="cuda", dtype=torch.bfloat16) * 0.8
+        kv_a = torch.randn(rows, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+        positions = torch.randint(0, 12000, (rows,), device="cuda", dtype=torch.int64)
+        slots = torch.arange(rows, device="cuda", dtype=torch.int64)
+        if rows >= 4:
+            slots[rows - 1] = -1  # test negative slot guard
+
+        # 1) mla_kv_norm_rope_cache_fp8_v2
+        kv_b = torch.zeros(16 * 16 * 5376, device="cuda", dtype=torch.uint8)
+        kv_v = torch.zeros_like(kv_b)
+        launch("mla_ops", "mla_kv_norm_rope_cache_fp8", (rows, 1, 1), (256, 1, 1),
+               [kv_a, kv_norm_w, positions, slots, kv_b, ("i32", rows), ("i32", 3), ("f32", 1e-6)])
+        launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (rows, 1, 1), (256, 1, 1),
+               [kv_a, kv_norm_w, positions, slots, kv_v, ("i32", rows), ("i32", 3), ("f32", 1e-6)])
+        assert (kv_b != kv_v).sum().item() == 0, f"mla_kv_cache_v2 rows={rows}"
+
+        # 2) mla_q_absorb (small vs tiled) + mla_q_rope_bf16_v2
+        qa_b = torch.empty(rows, 32, 576, device="cuda", dtype=torch.bfloat16)
+        qa_v = torch.empty_like(qa_b)
+        launch("mla_ops", "mla_q_absorb_bf16", (32, 16, _cdiv(rows, 8)), (256, 1, 1), [q_proj, kv_b_w, qa_b, ("i32", rows)])
+        launch("mla_ops", "mla_q_rope_bf16", (rows, 32, 1), (32, 1, 1), [q_proj, positions, qa_b, ("i32", rows)])
+        if rows <= 16:
+            launch("mla_ops", "mla_q_absorb_small_v2", (32, 4, 1), (64, 1, 1), [q_proj, kv_b_w, qa_v, ("i32", rows)])
+        else:
+            launch("mla_ops", "mla_q_absorb_tiled_v2", (32, 8, _cdiv(rows, 64)), (128, 1, 1), [q_proj, kv_b_w, qa_v, ("i32", rows)])
+        launch("mla_ops", "mla_q_rope_bf16_v2", (rows, 1, 1), (256, 1, 1), [q_proj, positions, qa_v, ("i32", rows)])
+        assert (qa_b.view(torch.int16) != qa_v.view(torch.int16)).sum().item() == 0, f"mla_q_absorb+rope_v2 rows={rows}"
+
+        # 3) mla_v_up_gate (small vs prefill)
+        vb = torch.empty(rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        vv = torch.empty_like(vb)
+        launch("mla_ops", "mla_v_up_gate_bf16", (32, 16, _cdiv(rows, 8)), (256, 1, 1), [o_lat, kv_b_w, g_raw, vb, ("i32", rows)])
+        if rows <= 16:
+            launch("mla_ops", "mla_v_up_gate_small_v2", (32, 16, 1), (256, 1, 1), [o_lat, kv_b_w, g_raw, vv, ("i32", rows)])
+        else:
+            launch("mla_ops", "mla_v_up_gate_prefill_v2", (32, 2, _cdiv(rows, 32)), (256, 1, 1), [o_lat, kv_b_w, g_raw, vv, ("i32", rows)])
+        assert (vb.view(torch.int16) != vv.view(torch.int16)).sum().item() == 0, f"mla_v_up_gate_v2 rows={rows}"
+
+
 # ============================================================================
 # 5. moe_mxfp4.cu: Route + Bucket + MXFP4 Gate/Up Clamped SwiGLU + Down + Combine
 # ============================================================================

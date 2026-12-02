@@ -26,7 +26,7 @@ cutlass = ["third_party/cutlass/include", "third_party/cutlass/tools/util/includ
 humming = ["third_party/humming/humming/include"]
 
 [kernels.ops_basic]
-sha256 = { sm_121a = "dd2128d81f689cfe9f5480a5eef89705b27b0ac889a347c2c4980bcd70efe842" }
+sha256 = { sm_121a = "642bc09219ca93ba40c6bdc38c7da25f88bfc231e49ad523c1fee25ce9c69872" }
 source = "source/ops_basic.cu"
 flags = "plain"
 includes = []
@@ -50,7 +50,7 @@ flags = "plain"
 includes = []
 
 [kernels.mla_ops]
-sha256 = { sm_121a = "f2b6f30c1a04733fabe41257abf661c89c87682f86c609c1956350ce7de20fc2" }
+sha256 = { sm_121a = "323afefa45c44ba20ff650a64ed2697bfcce486df1e901f14071482b61740c2a" }
 source = "source/mla_ops.cu"
 flags = "plain"
 includes = []

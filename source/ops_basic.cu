@@ -269,3 +269,418 @@ extern "C" __global__ void kda_o_norm_bf16(
   const float wv = __bfloat162float(w[d]);
   out[o_idx] = __float2bfloat16_rn(ov * inv_rms * wv * sig_g);
 }
+
+// ============================================================================
+// Bit-exact vectorized PDL v2 basic kernels (SM121):
+//   - Preserve exact baseline FP32 FMA & block_reduce_sum_256 order (0 bit diffs).
+//   - Single-pass 128-bit vectorized loads/stores + weight preload before PDL wait.
+// ============================================================================
+
+__device__ __forceinline__ void basic_pdl_wait() {
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void basic_pdl_launch_dependents() {
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void unpack_bf16x8_to_f32(uint4 v, float out[8]) {
+  const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out[2 * i + 0] = __uint_as_float(words[i] << 16);
+    out[2 * i + 1] = __uint_as_float(words[i] & 0xFFFF0000u);
+  }
+}
+
+__device__ __forceinline__ uint4 pack_f32x8_to_bf16x8(const float in[8]) {
+  uint4 out;
+  __nv_bfloat162 b0 = __floats2bfloat162_rn(in[0], in[1]);
+  __nv_bfloat162 b1 = __floats2bfloat162_rn(in[2], in[3]);
+  __nv_bfloat162 b2 = __floats2bfloat162_rn(in[4], in[5]);
+  __nv_bfloat162 b3 = __floats2bfloat162_rn(in[6], in[7]);
+  out.x = *reinterpret_cast<const uint32_t*>(&b0);
+  out.y = *reinterpret_cast<const uint32_t*>(&b1);
+  out.z = *reinterpret_cast<const uint32_t*>(&b2);
+  out.w = *reinterpret_cast<const uint32_t*>(&b3);
+  return out;
+}
+
+// Grid: [rows, 1, 1], Block: [256, 1, 1], PDL
+extern "C" __global__ void embed_bf16_pdl(
+    const long long* __restrict__ token_ids,
+    const bf16* __restrict__ weight,
+    bf16* __restrict__ out,
+    int rows,
+    int hidden) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  basic_pdl_wait();
+  const long long tid = token_ids[row];
+  const bf16* src = weight + tid * hidden;
+  bf16* dst = out + (long long)row * hidden;
+  const int vec = hidden >> 3;
+  const float4* src4 = reinterpret_cast<const float4*>(src);
+  float4* dst4 = reinterpret_cast<float4*>(dst);
+  for (int i = threadIdx.x; i < vec; i += blockDim.x) {
+    dst4[i] = src4[i];
+  }
+  for (int i = (vec << 3) + threadIdx.x; i < hidden; i += blockDim.x) {
+    dst[i] = src[i];
+  }
+  basic_pdl_launch_dependents();
+}
+
+// Bit-exact single-pass vectorized RMSNorm with weight preload & PDL.
+// Grid: [rows, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void rms_norm_bf16_v2(
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ weight,
+    bf16* __restrict__ out,
+    int rows,
+    int hidden,
+    float eps) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const bf16* xr = x + (long long)row * hidden;
+  bf16* yr = out + (long long)row * hidden;
+
+  if (hidden == 2560) {
+    __shared__ float s_x[2560];
+    const uint4* w4 = reinterpret_cast<const uint4*>(weight);
+    const uint4 wv0 = w4[tid];
+    uint4 wv1 = make_uint4(0, 0, 0, 0);
+    if (tid < 64) wv1 = w4[256 + tid];
+
+    basic_pdl_wait();
+
+    const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+    uint4* y4 = reinterpret_cast<uint4*>(yr);
+    float f0[8], f1[8];
+    unpack_bf16x8_to_f32(x4[tid], f0);
+    float4* sx4 = reinterpret_cast<float4*>(s_x);
+    sx4[tid * 2 + 0] = make_float4(f0[0], f0[1], f0[2], f0[3]);
+    sx4[tid * 2 + 1] = make_float4(f0[4], f0[5], f0[6], f0[7]);
+    if (tid < 64) {
+      unpack_bf16x8_to_f32(x4[256 + tid], f1);
+      sx4[512 + tid * 2 + 0] = make_float4(f1[0], f1[1], f1[2], f1[3]);
+      sx4[512 + tid * 2 + 1] = make_float4(f1[4], f1[5], f1[6], f1[7]);
+    }
+    __syncthreads();
+
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+      const float v = s_x[k * 256 + tid];
+      sq = fmaf(v, v, sq);
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum_256(sq) / 2560.0f + eps);
+
+    float wf0[8], out0[8];
+    unpack_bf16x8_to_f32(wv0, wf0);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const float v = f0[u] * inv_rms;
+      out0[u] = v * wf0[u];
+    }
+    y4[tid] = pack_f32x8_to_bf16x8(out0);
+    if (tid < 64) {
+      float wf1[8], out1[8];
+      unpack_bf16x8_to_f32(wv1, wf1);
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const float v = f1[u] * inv_rms;
+        out1[u] = v * wf1[u];
+      }
+      y4[256 + tid] = pack_f32x8_to_bf16x8(out1);
+    }
+    basic_pdl_launch_dependents();
+    return;
+  }
+
+  basic_pdl_wait();
+  float sq = 0.0f;
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    float v = __bfloat162float(xr[i]);
+    sq = fmaf(v, v, sq);
+  }
+  const float inv_rms = rsqrtf(block_reduce_sum_256(sq) / (float)hidden + eps);
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    float v = __bfloat162float(xr[i]) * inv_rms;
+    float w = __bfloat162float(weight[i]);
+    yr[i] = __float2bfloat16_rn(v * w);
+  }
+  basic_pdl_launch_dependents();
+}
+
+// Bit-exact single-pass vectorized fused residual add + RMSNorm with weight preload & PDL.
+// Grid: [rows, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void add_rms_norm_bf16_v2(
+    bf16* __restrict__ residual,
+    const bf16* __restrict__ delta,
+    const bf16* __restrict__ weight,
+    bf16* __restrict__ normed,
+    int rows,
+    int hidden,
+    float eps) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  bf16* rr = residual + (long long)row * hidden;
+  const bf16* dr = delta + (long long)row * hidden;
+  bf16* nr = normed + (long long)row * hidden;
+
+  if (hidden == 2560) {
+    __shared__ float s_x[2560];
+    const uint4* w4 = reinterpret_cast<const uint4*>(weight);
+    const uint4 wv0 = w4[tid];
+    uint4 wv1 = make_uint4(0, 0, 0, 0);
+    if (tid < 64) wv1 = w4[256 + tid];
+
+    basic_pdl_wait();
+
+    uint4* r4 = reinterpret_cast<uint4*>(rr);
+    const uint4* d4 = reinterpret_cast<const uint4*>(dr);
+    uint4* n4 = reinterpret_cast<uint4*>(nr);
+    float rf0[8], df0[8], sum0[8], f0[8];
+    unpack_bf16x8_to_f32(r4[tid], rf0);
+    unpack_bf16x8_to_f32(d4[tid], df0);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) sum0[u] = rf0[u] + df0[u];
+    const uint4 rv0 = pack_f32x8_to_bf16x8(sum0);
+    r4[tid] = rv0;
+    unpack_bf16x8_to_f32(rv0, f0);
+    float4* sx4 = reinterpret_cast<float4*>(s_x);
+    sx4[tid * 2 + 0] = make_float4(f0[0], f0[1], f0[2], f0[3]);
+    sx4[tid * 2 + 1] = make_float4(f0[4], f0[5], f0[6], f0[7]);
+
+    float f1[8];
+    if (tid < 64) {
+      float rf1[8], df1[8], sum1[8];
+      unpack_bf16x8_to_f32(r4[256 + tid], rf1);
+      unpack_bf16x8_to_f32(d4[256 + tid], df1);
+#pragma unroll
+      for (int u = 0; u < 8; ++u) sum1[u] = rf1[u] + df1[u];
+      const uint4 rv1 = pack_f32x8_to_bf16x8(sum1);
+      r4[256 + tid] = rv1;
+      unpack_bf16x8_to_f32(rv1, f1);
+      sx4[512 + tid * 2 + 0] = make_float4(f1[0], f1[1], f1[2], f1[3]);
+      sx4[512 + tid * 2 + 1] = make_float4(f1[4], f1[5], f1[6], f1[7]);
+    }
+    __syncthreads();
+
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+      const float v = s_x[k * 256 + tid];
+      sq = fmaf(v, v, sq);
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum_256(sq) / 2560.0f + eps);
+
+    float wf0[8], out0[8];
+    unpack_bf16x8_to_f32(wv0, wf0);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const float v = f0[u] * inv_rms;
+      out0[u] = v * wf0[u];
+    }
+    n4[tid] = pack_f32x8_to_bf16x8(out0);
+    if (tid < 64) {
+      float wf1[8], out1[8];
+      unpack_bf16x8_to_f32(wv1, wf1);
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const float v = f1[u] * inv_rms;
+        out1[u] = v * wf1[u];
+      }
+      n4[256 + tid] = pack_f32x8_to_bf16x8(out1);
+    }
+    basic_pdl_launch_dependents();
+    return;
+  }
+
+  basic_pdl_wait();
+  float sq = 0.0f;
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    float v = __bfloat162float(rr[i]) + __bfloat162float(dr[i]);
+    bf16 bv = __float2bfloat16_rn(v);
+    rr[i] = bv;
+    float f = __bfloat162float(bv);
+    sq = fmaf(f, f, sq);
+  }
+  const float inv_rms = rsqrtf(block_reduce_sum_256(sq) / (float)hidden + eps);
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    float v = __bfloat162float(rr[i]) * inv_rms;
+    float w = __bfloat162float(weight[i]);
+    nr[i] = __float2bfloat16_rn(v * w);
+  }
+  basic_pdl_launch_dependents();
+}
+
+// Bit-exact single-pass vectorized MTP eh_cat_norm with weight preload & PDL.
+// Grid: [rows, 2, 1], Block: [256, 1, 1]
+extern "C" __global__ void eh_cat_norm_bf16_v2(
+    const bf16* __restrict__ emb,
+    const bf16* __restrict__ hid,
+    const bf16* __restrict__ enorm_w,
+    const bf16* __restrict__ hnorm_w,
+    bf16* __restrict__ out,
+    int rows,
+    int hidden,
+    float eps) {
+  const int row = blockIdx.x;
+  const int half = blockIdx.y;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const bf16* xr = (half == 0 ? emb : hid) + (long long)row * hidden;
+  const bf16* wr = (half == 0 ? enorm_w : hnorm_w);
+  bf16* yr = out + (long long)row * (2 * hidden) + half * hidden;
+
+  if (hidden == 2560) {
+    __shared__ float s_x[2560];
+    const uint4* w4 = reinterpret_cast<const uint4*>(wr);
+    const uint4 wv0 = w4[tid];
+    uint4 wv1 = make_uint4(0, 0, 0, 0);
+    if (tid < 64) wv1 = w4[256 + tid];
+
+    basic_pdl_wait();
+
+    const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+    uint4* y4 = reinterpret_cast<uint4*>(yr);
+    float f0[8], f1[8];
+    unpack_bf16x8_to_f32(x4[tid], f0);
+    float4* sx4 = reinterpret_cast<float4*>(s_x);
+    sx4[tid * 2 + 0] = make_float4(f0[0], f0[1], f0[2], f0[3]);
+    sx4[tid * 2 + 1] = make_float4(f0[4], f0[5], f0[6], f0[7]);
+    if (tid < 64) {
+      unpack_bf16x8_to_f32(x4[256 + tid], f1);
+      sx4[512 + tid * 2 + 0] = make_float4(f1[0], f1[1], f1[2], f1[3]);
+      sx4[512 + tid * 2 + 1] = make_float4(f1[4], f1[5], f1[6], f1[7]);
+    }
+    __syncthreads();
+
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+      const float v = s_x[k * 256 + tid];
+      sq = fmaf(v, v, sq);
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum_256(sq) / 2560.0f + eps);
+
+    float wf0[8], out0[8];
+    unpack_bf16x8_to_f32(wv0, wf0);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const float v = f0[u] * inv_rms;
+      out0[u] = v * wf0[u];
+    }
+    y4[tid] = pack_f32x8_to_bf16x8(out0);
+    if (tid < 64) {
+      float wf1[8], out1[8];
+      unpack_bf16x8_to_f32(wv1, wf1);
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const float v = f1[u] * inv_rms;
+        out1[u] = v * wf1[u];
+      }
+      y4[256 + tid] = pack_f32x8_to_bf16x8(out1);
+    }
+    basic_pdl_launch_dependents();
+    return;
+  }
+
+  basic_pdl_wait();
+  float sq = 0.0f;
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    float v = __bfloat162float(xr[i]);
+    sq = fmaf(v, v, sq);
+  }
+  const float inv_rms = rsqrtf(block_reduce_sum_256(sq) / (float)hidden + eps);
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    float v = __bfloat162float(xr[i]) * inv_rms;
+    yr[i] = __float2bfloat16_rn(v * __bfloat162float(wr[i]));
+  }
+  basic_pdl_launch_dependents();
+}
+
+// Bit-exact 128-bit vectorized SwiGLU with PDL.
+// Grid: [rows, ceil((inter / 8) / 128), 1], Block: [128, 1, 1] (requires inter % 8 == 0)
+extern "C" __global__ void silu_mul_bf16_v2(
+    const bf16* __restrict__ gate_up,
+    bf16* __restrict__ out,
+    int rows,
+    int inter,
+    float limit) {
+  const int row = blockIdx.x;
+  const int col8 = (blockIdx.y * blockDim.x + threadIdx.x) << 3;
+  if (row >= rows || col8 >= inter) return;
+
+  basic_pdl_wait();
+  const bf16* r = gate_up + (long long)row * (2 * inter);
+  const uint4 gv = *reinterpret_cast<const uint4*>(r + col8);
+  const uint4 uv = *reinterpret_cast<const uint4*>(r + inter + col8);
+  float gf[8], uf[8], of[8];
+  unpack_bf16x8_to_f32(gv, gf);
+  unpack_bf16x8_to_f32(uv, uf);
+#pragma unroll
+  for (int u = 0; u < 8; ++u) {
+    float g = gf[u];
+    float up = uf[u];
+    g = g / (1.0f + expf(-g));
+    if (limit > 0.0f) {
+      g = fminf(g, limit);
+      up = fmaxf(-limit, fminf(up, limit));
+    }
+    of[u] = g * up;
+  }
+  *reinterpret_cast<uint4*>(out + (long long)row * inter + col8) = pack_f32x8_to_bf16x8(of);
+  basic_pdl_launch_dependents();
+}
+
+// Bit-exact 128-bit vectorized residual add with PDL.
+// Grid: [ceil((rows * cols / 8) / 256), 1, 1], Block: [256, 1, 1] (requires (rows * cols) % 8 == 0)
+extern "C" __global__ void add_bf16_v2(
+    bf16* __restrict__ dst,
+    const bf16* __restrict__ src,
+    int rows,
+    int cols) {
+  const long long n8 = ((long long)rows * cols) >> 3;
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n8) return;
+  basic_pdl_wait();
+  uint4* d4 = reinterpret_cast<uint4*>(dst);
+  const uint4* s4 = reinterpret_cast<const uint4*>(src);
+  float df[8], sf[8], of[8];
+  unpack_bf16x8_to_f32(d4[idx], df);
+  unpack_bf16x8_to_f32(s4[idx], sf);
+#pragma unroll
+  for (int u = 0; u < 8; ++u) of[u] = df[u] + sf[u];
+  d4[idx] = pack_f32x8_to_bf16x8(of);
+  basic_pdl_launch_dependents();
+}
+
+// Bit-exact vectorized copy_last_row with PDL.
+// Grid: [1, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void copy_last_row_bf16_v2(
+    const bf16* __restrict__ src,
+    bf16* __restrict__ dst,
+    int rows,
+    int hidden) {
+  basic_pdl_wait();
+  const bf16* sr = src + (long long)(rows - 1) * hidden;
+  const int vec = hidden >> 3;
+  const float4* src4 = reinterpret_cast<const float4*>(sr);
+  float4* dst4 = reinterpret_cast<float4*>(dst);
+  for (int i = threadIdx.x; i < vec; i += blockDim.x) {
+    dst4[i] = src4[i];
+  }
+  for (int i = (vec << 3) + threadIdx.x; i < hidden; i += blockDim.x) {
+    dst[i] = sr[i];
+  }
+  basic_pdl_launch_dependents();
+}

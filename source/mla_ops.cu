@@ -1152,4 +1152,648 @@ extern "C" __global__ void mla_attn_fp8_reduce_pdl(
   bf16* dst = o_lat + ((long long)row * MLA_H + h) * MLA_LAT;
   dst[tid] = __float2bfloat16_rn(acc0 * inv_l);
   dst[tid + 256] = __float2bfloat16_rn(acc1 * inv_l);
+  mla_pdl_launch_dependents();
+}
+
+// ============================================================================
+// 6. Bit-exact optimized MLA Projections & KV Cache v2 (SM121):
+//    - Precomputed IEEE-754 double RoPE inv_freq table (0 pow(), 0 stack frame).
+//    - mla_kv_norm_rope_cache_fp8_v2: weight preload, packed uint32 FP8 stores, PDL.
+//    - mla_q_rope_bf16_v2: 1 CTA/row (computes cos/sin ONCE per row vs 32x), PDL.
+//    - mla_q_absorb_small_v2 (rows <= 16): loads W_UK once across all rows, 128B coalesced, PDL.
+//    - mla_q_absorb_tiled_v2 (rows >= 17): 64x64 register-tiled (TM=8, TN=4) double-buffered
+//      FP32 SMEM GEMM in exact d=0..127 FMA order, PDL.
+//    - mla_v_up_gate_small_v2 (rows <= 16): weight preload, SMEM o_lat & precomputed gate, PDL.
+//    - mla_v_up_gate_prefill_v2 (rows >= 17): BM=32 x BN=64 bank-conflict-free split-SMEM o_lat,
+//      4 dv rows/warp batched warp_sum in exact baseline 16-elem lane-sum order, PDL.
+// ============================================================================
+
+__device__ __constant__ double kMlaInvFreq[32] = {
+    0x1.0000000000000p+0,  0x1.3a60e07ca030cp-1,  0x1.8211cb5adb4a2p-2,  0x1.da1beca5372dep-3,
+    0x1.231cd53d5072fp-3,  0x1.657f87a41e61ap-4,  0x1.b705b5afcaf84p-5,  0x1.0d9191fc3caadp-5,
+    0x1.4b0a9008bbee1p-6,  0x1.96883aeb20138p-7,  0x1.f33cefd79970ep-8,  0x1.328ad5685f6a0p-8,
+    0x1.78724aa0c1f7bp-9,  0x1.ce4aa4806e6a8p-10, 0x1.1bdb3f92ca7b7p-10, 0x1.5c96571bead9bp-11,
+    0x1.ac1450e627b21p-12, 0x1.06d9751d67bf1p-12, 0x1.42ca31b0388fbp-13, 0x1.8c6627d2d6dbap-14,
+    0x1.e6cb4ec1e6f91p-15, 0x1.2ae6cadb1f01ep-15, 0x1.6f1031784a872p-16, 0x1.c2c4c4a0f556fp-17,
+    0x1.14c7f71f635adp-17, 0x1.53e602cee1eb8p-18, 0x1.a168bfc1893e8p-19, 0x1.004c38411350bp-19,
+    0x1.3abe7a54609cep-20, 0x1.8284bd794264cp-21, 0x1.daa9151e18dafp-22, 0x1.237381c4ed955p-22,
+};
+
+// Bit-exact KV norm + RoPE + FP8 paged KV write with zero pow() stack frame & PDL.
+// Grid: [rows, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void mla_kv_norm_rope_cache_fp8_v2(
+    const bf16* __restrict__ kv_a,           // [rows, 576] = [c_kv(512) | k_rope(64)]
+    const bf16* __restrict__ kv_norm_w,      // [512]
+    const long long* __restrict__ positions, // [rows]
+    const long long* __restrict__ slots,     // [rows]
+    void* __restrict__ kv_cache,
+    int rows,
+    int mla_idx,
+    float eps) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (row >= rows) return;
+
+  // Preload constant norm weights before waiting on kv_a producer
+  const float w0 = __bfloat162float(kv_norm_w[tid]);
+  const float w1 = __bfloat162float(kv_norm_w[tid + 256]);
+
+  mla_pdl_wait();
+
+  const long long slot = slots[row];
+  if (slot < 0) {
+    mla_pdl_launch_dependents();
+    return;
+  }
+
+  __shared__ float s_ckv[MLA_LAT];
+  __shared__ float s_red[8];
+
+  const bf16* kv_row = kv_a + (long long)row * MLA_KVDIM;
+  const float x0 = __bfloat162float(kv_row[tid]);
+  const float x1 = __bfloat162float(kv_row[tid + 256]);
+  float sq = x0 * x0 + x1 * x1;
+
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  sq = warp_sum(sq);
+  if (lane == 0) s_red[wid] = sq;
+  __syncthreads();
+  if (wid == 0) {
+    float t = (lane < 8) ? s_red[lane] : 0.0f;
+    t = warp_sum(t);
+    if (lane == 0) s_red[0] = rsqrtf(t * (1.0f / 512.0f) + eps);
+  }
+  __syncthreads();
+  const float inv_rms = s_red[0];
+
+  s_ckv[tid] = x0 * inv_rms * w0;
+  s_ckv[tid + 256] = x1 * inv_rms * w1;
+  __syncthreads();
+
+  char* dst = mla_slot_ptr(kv_cache, slot, mla_idx);
+  uint32_t* dst_fp8_u32 = reinterpret_cast<uint32_t*>(dst);
+  bf16* dst_rope = reinterpret_cast<bf16*>(dst + 512);
+  float* dst_sc = reinterpret_cast<float*>(dst + 640);
+
+  if (wid < 4) {
+    const int g = wid;
+    const float4 v4 = *reinterpret_cast<const float4*>(s_ckv + g * 128 + lane * 4);
+    float amax = fmaxf(fmaxf(fabsf(v4.x), fabsf(v4.y)), fmaxf(fabsf(v4.z), fabsf(v4.w)));
+    amax = warp_max(amax);
+    amax = __shfl_sync(0xffffffffu, amax, 0);
+    const float sc = fmaxf(amax, 1e-12f) * (1.0f / 448.0f);
+    const float inv_sc = 1.0f / sc;
+    if (lane == 0) dst_sc[g] = sc;
+    fp8 q[4];
+    q[0] = fp8(v4.x * inv_sc);
+    q[1] = fp8(v4.y * inv_sc);
+    q[2] = fp8(v4.z * inv_sc);
+    q[3] = fp8(v4.w * inv_sc);
+    dst_fp8_u32[g * 32 + lane] = *reinterpret_cast<const uint32_t*>(q);
+  } else if (wid == 4) {
+    const double pos = static_cast<double>(positions[row]);
+    const double angle = pos * kMlaInvFreq[lane];
+    double sd, cd;
+    sincos(angle, &sd, &cd);
+    const float c = static_cast<float>(cd);
+    const float s = static_cast<float>(sd);
+    const uint32_t pair = reinterpret_cast<const uint32_t*>(kv_row + MLA_LAT)[lane];
+    const float re = mla_bf16_lo_to_f32(pair);
+    const float im = mla_bf16_hi_to_f32(pair);
+    dst_rope[lane] = __float2bfloat16_rn(re * c - im * s);
+    dst_rope[32 + lane] = __float2bfloat16_rn(im * c + re * s);
+  }
+  mla_pdl_launch_dependents();
+}
+
+// Bit-exact Q RoPE v2: 1 CTA per row computes cos/sin ONCE (32x fewer FP64 trig calls),
+// zero pow() stack frame, coalesced uint32 loads, PDL.
+// Grid: [rows, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void mla_q_rope_bf16_v2(
+    const bf16* __restrict__ q_proj,         // [rows, 32, 192]
+    const long long* __restrict__ positions, // [rows]
+    bf16* __restrict__ q_abs,                // [rows, 32, 576]
+    int rows) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+
+  __shared__ float s_cos[32];
+  __shared__ float s_sin[32];
+
+  mla_pdl_wait();
+
+  if (wid == 0) {
+    const double pos = static_cast<double>(positions[row]);
+    const double angle = pos * kMlaInvFreq[lane];
+    double sd, cd;
+    sincos(angle, &sd, &cd);
+    s_cos[lane] = static_cast<float>(cd);
+    s_sin[lane] = static_cast<float>(sd);
+  }
+  __syncthreads();
+
+  const float c = s_cos[lane];
+  const float s = s_sin[lane];
+  const bf16* row_src = q_proj + (long long)row * (MLA_H * MLA_QK) + MLA_NOPE;
+  bf16* row_dst = q_abs + (long long)row * (MLA_H * MLA_KVDIM) + MLA_LAT;
+
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int h = wid + j * 8;
+    const uint32_t pair = reinterpret_cast<const uint32_t*>(row_src + (long long)h * MLA_QK)[lane];
+    const float re = mla_bf16_lo_to_f32(pair);
+    const float im = mla_bf16_hi_to_f32(pair);
+    bf16* dst = row_dst + (long long)h * MLA_KVDIM;
+    dst[lane] = __float2bfloat16_rn(re * c - im * s);
+    dst[32 + lane] = __float2bfloat16_rn(im * c + re * s);
+  }
+  mla_pdl_launch_dependents();
+}
+
+// Bit-exact small-batch Q absorb (rows <= 16): loads W_UK ONCE across all rows,
+// 128-byte coalesced uint32 loads/stores, exact d=0..127 FMA order, PDL.
+// Grid: [32, 4, 1], Block: [64, 1, 1]
+extern "C" __global__ void mla_q_absorb_small_v2(
+    const bf16* __restrict__ q_proj, // [rows, 32, 192]
+    const bf16* __restrict__ kv_b_w, // [32, 256, 512]
+    bf16* __restrict__ q_abs,        // [rows, 32, 576]
+    int rows) {
+  const int h = blockIdx.x;
+  const int col_tile = blockIdx.y; // 0..3 (128 cols each)
+  if (h >= MLA_H || col_tile >= 4 || rows <= 0) return;
+
+  const int tid = threadIdx.x; // 0..63
+  const int d_kv = col_tile * 128 + tid * 2;
+  const bf16* w_head = kv_b_w + (long long)h * (256LL * MLA_LAT) + d_kv;
+
+  // Preload first 8 d-rows of W_UK before PDL wait (hides HBM latency behind q_proj)
+  uint32_t w_pre[8];
+#pragma unroll
+  for (int d = 0; d < 8; ++d) {
+    w_pre[d] = *reinterpret_cast<const uint32_t*>(w_head + (long long)d * MLA_LAT);
+  }
+
+  mla_pdl_wait();
+
+  __shared__ float s_q[16][MLA_NOPE];
+  const int total_u4 = rows * 16; // 128 bf16 = 16 uint4 per row
+  for (int idx = tid; idx < total_u4; idx += 64) {
+    const int rr = idx >> 4;
+    const int dd = (idx & 15) << 3;
+    const uint4 qv = *reinterpret_cast<const uint4*>(
+        q_proj + ((long long)rr * MLA_H + h) * MLA_QK + dd);
+    const uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+    float4* dst4 = reinterpret_cast<float4*>(&s_q[rr][dd]);
+    dst4[0] = make_float4(
+        mla_bf16_lo_to_f32(words[0]), mla_bf16_hi_to_f32(words[0]),
+        mla_bf16_lo_to_f32(words[1]), mla_bf16_hi_to_f32(words[1]));
+    dst4[1] = make_float4(
+        mla_bf16_lo_to_f32(words[2]), mla_bf16_hi_to_f32(words[2]),
+        mla_bf16_lo_to_f32(words[3]), mla_bf16_hi_to_f32(words[3]));
+  }
+  __syncthreads();
+
+  auto store_pair = [&](int r, float a0, float a1) {
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(a0, a1);
+    *reinterpret_cast<uint32_t*>(q_abs + ((long long)r * MLA_H + h) * MLA_KVDIM + d_kv) =
+        *reinterpret_cast<const uint32_t*>(&b2);
+  };
+
+  if (rows == 1) {
+    float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const float qv = s_q[0][d];
+      a0 = fmaf(qv, mla_bf16_lo_to_f32(w_pre[d]), a0);
+      a1 = fmaf(qv, mla_bf16_hi_to_f32(w_pre[d]), a1);
+    }
+    for (int d = 8; d < MLA_NOPE; ++d) {
+      const uint32_t wp = *reinterpret_cast<const uint32_t*>(w_head + (long long)d * MLA_LAT);
+      const float qv = s_q[0][d];
+      a0 = fmaf(qv, mla_bf16_lo_to_f32(wp), a0);
+      a1 = fmaf(qv, mla_bf16_hi_to_f32(wp), a1);
+    }
+    store_pair(0, a0, a1);
+  } else if (rows == 2) {
+    float a0[2] = {0.0f, 0.0f};
+    float a1[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const float w0 = mla_bf16_lo_to_f32(w_pre[d]);
+      const float w1 = mla_bf16_hi_to_f32(w_pre[d]);
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const float qv = s_q[r][d];
+        a0[r] = fmaf(qv, w0, a0[r]);
+        a1[r] = fmaf(qv, w1, a1[r]);
+      }
+    }
+    for (int d = 8; d < MLA_NOPE; ++d) {
+      const uint32_t wp = *reinterpret_cast<const uint32_t*>(w_head + (long long)d * MLA_LAT);
+      const float w0 = mla_bf16_lo_to_f32(wp);
+      const float w1 = mla_bf16_hi_to_f32(wp);
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const float qv = s_q[r][d];
+        a0[r] = fmaf(qv, w0, a0[r]);
+        a1[r] = fmaf(qv, w1, a1[r]);
+      }
+    }
+    store_pair(0, a0[0], a1[0]);
+    store_pair(1, a0[1], a1[1]);
+  } else if (rows == 4) {
+    float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const float w0 = mla_bf16_lo_to_f32(w_pre[d]);
+      const float w1 = mla_bf16_hi_to_f32(w_pre[d]);
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const float qv = s_q[r][d];
+        a0[r] = fmaf(qv, w0, a0[r]);
+        a1[r] = fmaf(qv, w1, a1[r]);
+      }
+    }
+    for (int d = 8; d < MLA_NOPE; ++d) {
+      const uint32_t wp = *reinterpret_cast<const uint32_t*>(w_head + (long long)d * MLA_LAT);
+      const float w0 = mla_bf16_lo_to_f32(wp);
+      const float w1 = mla_bf16_hi_to_f32(wp);
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const float qv = s_q[r][d];
+        a0[r] = fmaf(qv, w0, a0[r]);
+        a1[r] = fmaf(qv, w1, a1[r]);
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) store_pair(r, a0[r], a1[r]);
+  } else if (rows <= 8) {
+    float a0[8], a1[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const float w0 = mla_bf16_lo_to_f32(w_pre[d]);
+      const float w1 = mla_bf16_hi_to_f32(w_pre[d]);
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        if (r < rows) {
+          const float qv = s_q[r][d];
+          a0[r] = fmaf(qv, w0, a0[r]);
+          a1[r] = fmaf(qv, w1, a1[r]);
+        }
+      }
+    }
+    for (int d = 8; d < MLA_NOPE; ++d) {
+      const uint32_t wp = *reinterpret_cast<const uint32_t*>(w_head + (long long)d * MLA_LAT);
+      const float w0 = mla_bf16_lo_to_f32(wp);
+      const float w1 = mla_bf16_hi_to_f32(wp);
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        if (r < rows) {
+          const float qv = s_q[r][d];
+          a0[r] = fmaf(qv, w0, a0[r]);
+          a1[r] = fmaf(qv, w1, a1[r]);
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      if (r < rows) store_pair(r, a0[r], a1[r]);
+    }
+  } else {
+    float a0[16], a1[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const float w0 = mla_bf16_lo_to_f32(w_pre[d]);
+      const float w1 = mla_bf16_hi_to_f32(w_pre[d]);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        if (r < rows) {
+          const float qv = s_q[r][d];
+          a0[r] = fmaf(qv, w0, a0[r]);
+          a1[r] = fmaf(qv, w1, a1[r]);
+        }
+      }
+    }
+    for (int d = 8; d < MLA_NOPE; ++d) {
+      const uint32_t wp = *reinterpret_cast<const uint32_t*>(w_head + (long long)d * MLA_LAT);
+      const float w0 = mla_bf16_lo_to_f32(wp);
+      const float w1 = mla_bf16_hi_to_f32(wp);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        if (r < rows) {
+          const float qv = s_q[r][d];
+          a0[r] = fmaf(qv, w0, a0[r]);
+          a1[r] = fmaf(qv, w1, a1[r]);
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (r < rows) store_pair(r, a0[r], a1[r]);
+    }
+  }
+  mla_pdl_launch_dependents();
+}
+
+// Bit-exact register-tiled Q absorb (rows >= 17): BM=64, BN=64, BK=16, TM=8, TN=4,
+// double-buffered FP32 SMEM with overlapped global loads, exact d=0..127 FMA order, PDL.
+// Grid: [32, 8, ceil(rows / 64)], Block: [128, 1, 1]
+extern "C" __global__ __launch_bounds__(128, 2) void mla_q_absorb_tiled_v2(
+    const bf16* __restrict__ q_proj, // [rows, 32, 192]
+    const bf16* __restrict__ kv_b_w, // [32, 256, 512]
+    bf16* __restrict__ q_abs,        // [rows, 32, 576]
+    int rows) {
+  const int h = blockIdx.x;
+  const int col0 = blockIdx.y * 64;
+  const int r0 = blockIdx.z * 64;
+  const int r_cnt = min(64, rows - r0);
+  if (h >= MLA_H || col0 >= MLA_LAT || r_cnt <= 0) return;
+
+  const int tid = threadIdx.x; // 0..127
+  const int ty = tid >> 4;     // 0..7 (8 rows/thread)
+  const int tx = tid & 15;     // 0..15 (4 cols/thread)
+
+  const int wk = tid >> 3;         // 0..15
+  const int wn = (tid & 7) << 3;   // 0, 8, ..., 56
+  const int qm = tid >> 1;         // 0..63
+  const int qk = (tid & 1) << 3;   // 0 or 8
+
+  const bf16* w_base = kv_b_w + (long long)h * (256LL * MLA_LAT) + col0 + wn;
+  const bf16* q_row_ptr = q_proj + ((long long)(r0 + qm) * MLA_H + h) * MLA_QK + qk;
+
+  __shared__ float s_q[2][16][68];
+  __shared__ float s_w[2][16][64];
+
+  // Preload first W_UK chunk (k0 = 0) before PDL wait
+  uint4 w_reg = *reinterpret_cast<const uint4*>(w_base + (long long)wk * MLA_LAT);
+
+  mla_pdl_wait();
+
+  uint4 q_reg = (qm < r_cnt) ? *reinterpret_cast<const uint4*>(q_row_ptr) : make_uint4(0, 0, 0, 0);
+
+  auto store_tile = [&](int buf, uint4 wr, uint4 qr) {
+    const uint32_t ww[4] = {wr.x, wr.y, wr.z, wr.w};
+    float4* sw4 = reinterpret_cast<float4*>(&s_w[buf][wk][wn]);
+    sw4[0] = make_float4(
+        mla_bf16_lo_to_f32(ww[0]), mla_bf16_hi_to_f32(ww[0]),
+        mla_bf16_lo_to_f32(ww[1]), mla_bf16_hi_to_f32(ww[1]));
+    sw4[1] = make_float4(
+        mla_bf16_lo_to_f32(ww[2]), mla_bf16_hi_to_f32(ww[2]),
+        mla_bf16_lo_to_f32(ww[3]), mla_bf16_hi_to_f32(ww[3]));
+    const uint32_t qw[4] = {qr.x, qr.y, qr.z, qr.w};
+    s_q[buf][qk + 0][qm] = mla_bf16_lo_to_f32(qw[0]);
+    s_q[buf][qk + 1][qm] = mla_bf16_hi_to_f32(qw[0]);
+    s_q[buf][qk + 2][qm] = mla_bf16_lo_to_f32(qw[1]);
+    s_q[buf][qk + 3][qm] = mla_bf16_hi_to_f32(qw[1]);
+    s_q[buf][qk + 4][qm] = mla_bf16_lo_to_f32(qw[2]);
+    s_q[buf][qk + 5][qm] = mla_bf16_hi_to_f32(qw[2]);
+    s_q[buf][qk + 6][qm] = mla_bf16_lo_to_f32(qw[3]);
+    s_q[buf][qk + 7][qm] = mla_bf16_hi_to_f32(qw[3]);
+  };
+
+  store_tile(0, w_reg, q_reg);
+  __syncthreads();
+
+  float acc[8][4];
+#pragma unroll
+  for (int mi = 0; mi < 8; ++mi) {
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = 0.0f;
+  }
+
+  for (int kb = 0; kb < 8; ++kb) {
+    const int cur = kb & 1;
+    if (kb + 1 < 8) {
+      const int k_next = (kb + 1) * 16;
+      w_reg = *reinterpret_cast<const uint4*>(w_base + (long long)(k_next + wk) * MLA_LAT);
+      q_reg = (qm < r_cnt) ? *reinterpret_cast<const uint4*>(q_row_ptr + k_next) : make_uint4(0, 0, 0, 0);
+    }
+
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const float4 q0 = *reinterpret_cast<const float4*>(&s_q[cur][k][ty * 8 + 0]);
+      const float4 q1 = *reinterpret_cast<const float4*>(&s_q[cur][k][ty * 8 + 4]);
+      const float4 wf = *reinterpret_cast<const float4*>(&s_w[cur][k][tx * 4]);
+      const float qv[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+      for (int mi = 0; mi < 8; ++mi) {
+        acc[mi][0] = fmaf(qv[mi], wf.x, acc[mi][0]);
+        acc[mi][1] = fmaf(qv[mi], wf.y, acc[mi][1]);
+        acc[mi][2] = fmaf(qv[mi], wf.z, acc[mi][2]);
+        acc[mi][3] = fmaf(qv[mi], wf.w, acc[mi][3]);
+      }
+    }
+
+    if (kb + 1 < 8) {
+      store_tile((kb + 1) & 1, w_reg, q_reg);
+      __syncthreads();
+    }
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < 8; ++mi) {
+    const int m = ty * 8 + mi;
+    if (m < r_cnt) {
+      __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[mi][0], acc[mi][1]);
+      __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[mi][2], acc[mi][3]);
+      uint2 out4 = make_uint2(*reinterpret_cast<const uint32_t*>(&b0),
+                              *reinterpret_cast<const uint32_t*>(&b1));
+      *reinterpret_cast<uint2*>(
+          q_abs + ((long long)(r0 + m) * MLA_H + h) * MLA_KVDIM + col0 + tx * 4) = out4;
+    }
+  }
+  mla_pdl_launch_dependents();
+}
+
+// Bit-exact small-batch V up-projection + sigmoid gate (rows <= 16):
+// loads W_UV once before PDL wait, stages o_lat in bank-conflict-free split SMEM,
+// precomputes sigmoid(g) once per row, exact 16-elem lane sum + warp_sum order.
+// Grid: [32, 16, 1], Block: [256, 1, 1]
+extern "C" __global__ void mla_v_up_gate_small_v2(
+    const bf16* __restrict__ o_lat,  // [rows, 32, 512]
+    const bf16* __restrict__ kv_b_w, // [32, 256, 512]
+    const bf16* __restrict__ g_raw,  // [rows, 32]
+    bf16* __restrict__ out,          // [rows, 32, 128]
+    int rows) {
+  const int h = blockIdx.x;
+  const int dv_tile = blockIdx.y; // 0..15
+  if (h >= MLA_H || dv_tile >= 16 || rows <= 0) return;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5; // 0..7
+  const int dv = dv_tile * 8 + wid;
+  const int k0 = lane * 16;
+
+  // Preload W_UV before PDL wait (hides HBM load behind mla_attn_reduce)
+  const bf16* w_row = kv_b_w + ((long long)h * 256LL + (MLA_NOPE + dv)) * MLA_LAT + k0;
+  const uint4 w0 = *reinterpret_cast<const uint4*>(w_row);
+  const uint4 w1 = *reinterpret_cast<const uint4*>(w_row + 8);
+  const uint32_t ww[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+  float wf[16];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    wf[2 * i + 0] = mla_bf16_lo_to_f32(ww[i]);
+    wf[2 * i + 1] = mla_bf16_hi_to_f32(ww[i]);
+  }
+
+  mla_pdl_wait();
+
+  __shared__ uint4 s_olat0[16][32];
+  __shared__ uint4 s_olat1[16][32];
+  __shared__ float s_gate[16];
+
+  if (tid < rows) {
+    const float g = __bfloat162float(g_raw[(long long)tid * MLA_H + h]);
+    s_gate[tid] = 1.0f / (1.0f + expf(-g));
+  }
+  const int total_u4 = rows * 64; // 512 bf16 = 64 uint4 per row
+  for (int idx = tid; idx < total_u4; idx += 256) {
+    const int rr = idx >> 6;
+    const int c = idx & 63;
+    const uint4 v = *reinterpret_cast<const uint4*>(
+        o_lat + ((long long)rr * MLA_H + h) * MLA_LAT + c * 8);
+    if ((c & 1) == 0) {
+      s_olat0[rr][c >> 1] = v;
+    } else {
+      s_olat1[rr][c >> 1] = v;
+    }
+  }
+  __syncthreads();
+
+  for (int r = 0; r < rows; ++r) {
+    const uint4 a0 = s_olat0[r][lane];
+    const uint4 a1 = s_olat1[r][lane];
+    const uint32_t aw[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      dot = fmaf(wf[2 * i + 0], mla_bf16_lo_to_f32(aw[i]), dot);
+      dot = fmaf(wf[2 * i + 1], mla_bf16_hi_to_f32(aw[i]), dot);
+    }
+    dot = warp_sum(dot);
+    if (lane == 0) {
+      out[((long long)r * MLA_H + h) * MLA_V + dv] = __float2bfloat16_rn(dot * s_gate[r]);
+    }
+  }
+  mla_pdl_launch_dependents();
+}
+
+// Bit-exact tiled prefill V up-projection + sigmoid gate (rows >= 17):
+// BM=32 rows x BN=64 dv/CTA, bank-conflict-free split SMEM for o_lat (32 KB),
+// 4 dv rows/warp with batched warp_sum and exact 16-elem lane sum order, PDL.
+// Grid: [32, 2, ceil(rows / 32)], Block: [256, 1, 1]
+extern "C" __global__ __launch_bounds__(256, 2) void mla_v_up_gate_prefill_v2(
+    const bf16* __restrict__ o_lat,  // [rows, 32, 512]
+    const bf16* __restrict__ kv_b_w, // [32, 256, 512]
+    const bf16* __restrict__ g_raw,  // [rows, 32]
+    bf16* __restrict__ out,          // [rows, 32, 128]
+    int rows) {
+  const int h = blockIdx.x;
+  const int dv_blk = blockIdx.y; // 0..1 (64 dv rows each)
+  const int r0 = blockIdx.z * 32;
+  const int r_cnt = min(32, rows - r0);
+  if (h >= MLA_H || dv_blk >= 2 || r_cnt <= 0) return;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5; // 0..7
+  const int k0 = lane * 16;
+  const int dv_warp = dv_blk * 64 + wid * 8;
+  const bf16* w_head = kv_b_w + (long long)h * (256LL * MLA_LAT);
+
+  auto load_4_w = [&](int dv_start, float wf[4][16]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const bf16* wr = w_head + (long long)(MLA_NOPE + dv_start + j) * MLA_LAT + k0;
+      const uint4 w0 = *reinterpret_cast<const uint4*>(wr);
+      const uint4 w1 = *reinterpret_cast<const uint4*>(wr + 8);
+      const uint32_t ww[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        wf[j][2 * i + 0] = mla_bf16_lo_to_f32(ww[i]);
+        wf[j][2 * i + 1] = mla_bf16_hi_to_f32(ww[i]);
+      }
+    }
+  };
+
+  // Preload first 4 dv weight rows before PDL wait
+  float wf[4][16];
+  load_4_w(dv_warp, wf);
+
+  mla_pdl_wait();
+
+  __shared__ uint4 s_olat0[32][32];
+  __shared__ uint4 s_olat1[32][32];
+  __shared__ float s_gate[32];
+
+  if (tid < r_cnt) {
+    const float g = __bfloat162float(g_raw[(long long)(r0 + tid) * MLA_H + h]);
+    s_gate[tid] = 1.0f / (1.0f + expf(-g));
+  }
+  const int total_u4 = r_cnt * 64;
+  for (int idx = tid; idx < total_u4; idx += 256) {
+    const int rr = idx >> 6;
+    const int c = idx & 63;
+    const uint4 v = *reinterpret_cast<const uint4*>(
+        o_lat + ((long long)(r0 + rr) * MLA_H + h) * MLA_LAT + c * 8);
+    if ((c & 1) == 0) {
+      s_olat0[rr][c >> 1] = v;
+    } else {
+      s_olat1[rr][c >> 1] = v;
+    }
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1) load_4_w(dv_warp + 4, wf);
+    const int dv_start = dv_warp + pass * 4;
+    for (int b = 0; b < r_cnt; ++b) {
+      const uint4 a0 = s_olat0[b][lane];
+      const uint4 a1 = s_olat1[b][lane];
+      const uint32_t aw[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      float af[16];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        af[2 * i + 0] = mla_bf16_lo_to_f32(aw[i]);
+        af[2 * i + 1] = mla_bf16_hi_to_f32(aw[i]);
+      }
+      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const float a = af[i];
+        d0 = fmaf(wf[0][i], a, d0);
+        d1 = fmaf(wf[1][i], a, d1);
+        d2 = fmaf(wf[2][i], a, d2);
+        d3 = fmaf(wf[3][i], a, d3);
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        d0 += __shfl_down_sync(0xffffffffu, d0, o);
+        d1 += __shfl_down_sync(0xffffffffu, d1, o);
+        d2 += __shfl_down_sync(0xffffffffu, d2, o);
+        d3 += __shfl_down_sync(0xffffffffu, d3, o);
+      }
+      if (lane == 0) {
+        const float gate = s_gate[b];
+        __nv_bfloat162 b0 = __floats2bfloat162_rn(d0 * gate, d1 * gate);
+        __nv_bfloat162 b1 = __floats2bfloat162_rn(d2 * gate, d3 * gate);
+        uint2 out4 = make_uint2(*reinterpret_cast<const uint32_t*>(&b0),
+                                *reinterpret_cast<const uint32_t*>(&b1));
+        *reinterpret_cast<uint2*>(
+            out + ((long long)(r0 + b) * MLA_H + h) * MLA_V + dv_start) = out4;
+      }
+    }
+  }
+  mla_pdl_launch_dependents();
 }

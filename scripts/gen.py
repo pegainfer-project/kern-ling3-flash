@@ -496,49 +496,49 @@ def build_manifest(
         ],
     )
 
-    # Basic BF16 ops parameterized by row_var ("tokens" or "seqs")
+    # Basic BF16 ops parameterized by row_var ("tokens" or "seqs") — bit-exact vectorized PDL v2
     for rv in ("tokens", "seqs"):
         mb.op(
             f"embed_{rv}",
             ["in buffer<i64>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32"],
-            [{"module": "ops_basic", "entry": "embed_bf16", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
+            [{"module": "ops_basic", "entry": "embed_bf16_pdl", "grid": [rv, 1, 1], "block": [256, 1, 1], "pdl": True}],
         )
         mb.op(
             f"rms_norm_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-            [{"module": "ops_basic", "entry": "rms_norm_bf16", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
+            [{"module": "ops_basic", "entry": "rms_norm_bf16_v2", "grid": [rv, 1, 1], "block": [256, 1, 1], "pdl": True}],
         )
         mb.op(
             f"add_rms_norm_{rv}",
             ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-            [{"module": "ops_basic", "entry": "add_rms_norm_bf16", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
+            [{"module": "ops_basic", "entry": "add_rms_norm_bf16_v2", "grid": [rv, 1, 1], "block": [256, 1, 1], "pdl": True}],
         )
         mb.op(
             f"eh_cat_norm_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-            [{"module": "ops_basic", "entry": "eh_cat_norm_bf16", "grid": [rv, 2, 1], "block": [256, 1, 1]}],
+            [{"module": "ops_basic", "entry": "eh_cat_norm_bf16_v2", "grid": [rv, 2, 1], "block": [256, 1, 1], "pdl": True}],
         )
         mb.op(
             f"silu_mul_shared_{rv}",
             ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-            [{"module": "ops_basic", "entry": "silu_mul_bf16", "grid": [rv, (shared_inter + 255) // 256, 1], "block": [256, 1, 1]}],
+            [{"module": "ops_basic", "entry": "silu_mul_bf16_v2", "grid": [rv, (shared_inter // 8 + 127) // 128, 1], "block": [128, 1, 1], "pdl": True}],
         )
 
     mb.op(
         "add_h_tokens",
         ["inout buffer<bf16>", "in buffer<bf16>", "i32", "i32"],
-        [{"module": "ops_basic", "entry": "add_bf16", "grid": [_ceil_div(_mul("tokens", H), 256), 1, 1], "block": [256, 1, 1]}],
+        [{"module": "ops_basic", "entry": "add_bf16_v2", "grid": [_ceil_div(_mul("tokens", H // 8), 256), 1, 1], "block": [256, 1, 1], "pdl": True}],
     )
 
     mb.op(
         "silu_mul_dense_tokens",
         ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-        [{"module": "ops_basic", "entry": "silu_mul_bf16", "grid": ["tokens", (dense_inter + 255) // 256, 1], "block": [256, 1, 1]}],
+        [{"module": "ops_basic", "entry": "silu_mul_bf16_v2", "grid": ["tokens", (dense_inter // 8 + 127) // 128, 1], "block": [128, 1, 1], "pdl": True}],
     )
     mb.op(
         "copy_last_row",
         ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32"],
-        [{"module": "ops_basic", "entry": "copy_last_row_bf16", "grid": [1, 1, 1], "block": [256, 1, 1]}],
+        [{"module": "ops_basic", "entry": "copy_last_row_bf16_v2", "grid": [1, 1, 1], "block": [256, 1, 1], "pdl": True}],
     )
 
     # FP8 block128 UE8M0 linear ops:
@@ -693,27 +693,43 @@ def build_manifest(
         [{"module": "kda_ops", "entry": "kda_state_commit_replay", "grid": [32, "seqs", NUM_KDA_LAYERS], "block": [256, 1, 1], "pdl": True}],
     )
 
-    # MLA ops (parameterized by row_var)
+    # MLA ops (parameterized by row_var) — bit-exact vectorized/tiled PDL v2
     for rv in ("tokens", "seqs"):
         mb.op(
             f"mla_kv_cache_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "in buffer<i64>", "in buffer<i64>", "inout state", "i32", "i32", "f32"],
-            [{"module": "mla_ops", "entry": "mla_kv_norm_rope_cache_fp8", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
+            [{"module": "mla_ops", "entry": "mla_kv_norm_rope_cache_fp8_v2", "grid": [rv, 1, 1], "block": [256, 1, 1], "pdl": True}],
         )
+        if rv == "seqs":
+            q_abs_launches = [
+                {"module": "mla_ops", "entry": "mla_q_absorb_small_v2", "grid": [32, 4, 1], "block": [64, 1, 1], "pdl": True},
+            ]
+            v_up_launches = [
+                {"module": "mla_ops", "entry": "mla_v_up_gate_small_v2", "grid": [32, 16, 1], "block": [256, 1, 1], "pdl": True},
+            ]
+        else:
+            q_abs_launches = [
+                {"module": "mla_ops", "entry": "mla_q_absorb_small_v2", "grid": [32, 4, 1], "block": [64, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 16}},
+                {"module": "mla_ops", "entry": "mla_q_absorb_tiled_v2", "grid": [32, 8, _ceil_div("tokens", 64)], "block": [128, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 17}},
+            ]
+            v_up_launches = [
+                {"module": "mla_ops", "entry": "mla_v_up_gate_small_v2", "grid": [32, 16, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 16}},
+                {"module": "mla_ops", "entry": "mla_v_up_gate_prefill_v2", "grid": [32, 2, _ceil_div("tokens", 32)], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 17}},
+            ]
         mb.op(
             f"mla_q_absorb_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32"],
-            [{"module": "mla_ops", "entry": "mla_q_absorb_bf16", "grid": [32, 16, _ceil_div(rv, 8)], "block": [256, 1, 1]}],
+            q_abs_launches,
         )
         mb.op(
             f"mla_q_rope_{rv}",
             ["in buffer<bf16>", "in buffer<i64>", "inout buffer<bf16>", "i32"],
-            [{"module": "mla_ops", "entry": "mla_q_rope_bf16", "grid": [rv, 32, 1], "block": [32, 1, 1]}],
+            [{"module": "mla_ops", "entry": "mla_q_rope_bf16_v2", "grid": [rv, 1, 1], "block": [256, 1, 1], "pdl": True}],
         )
         mb.op(
             f"mla_v_up_gate_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32"],
-            [{"module": "mla_ops", "entry": "mla_v_up_gate_bf16", "grid": [32, 16, _ceil_div(rv, 8)], "block": [256, 1, 1]}],
+            v_up_launches,
         )
 
     mla_split_params = [
