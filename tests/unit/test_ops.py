@@ -39,6 +39,8 @@ def _cuda():
             ctypes.c_char_p,
         ]
         lib.cuModuleGetFunction.restype = ctypes.c_int
+        lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.cuFuncSetAttribute.restype = ctypes.c_int
         lib.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
@@ -95,6 +97,9 @@ def launch(mod_name: str, entry: str, grid: tuple[int, int, int], block: tuple[i
         c_args.append(ctypes.c_int64(0))
         if smem == 0:
             smem = int(rec.get("shared_mem", 0))
+    if smem > 49152:
+        rc_attr = _cuda().cuFuncSetAttribute(fn, 8, smem)  # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+        assert rc_attr == 0, f"cuFuncSetAttribute({mod_name}:{entry}, smem={smem}) failed: {rc_attr}"
     ptrs = (ctypes.c_void_p * len(c_args))(*[ctypes.cast(ctypes.byref(x), ctypes.c_void_p) for x in c_args])
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     rc = _cuda().cuLaunchKernel(
@@ -511,6 +516,99 @@ def test_mla_prefill_and_split_decode():
     launch("mla_ops", "mla_attn_fp8_reduce", (2, 32, 1), (256, 1, 1),
            [po, pm, pl, o_lat_sp, ("i32", 2), ("i32", num_splits)])
     torch.testing.assert_close(o_lat_sp.float(), o_lat[T - 2:].float(), atol=5e-3, rtol=5e-3)
+
+
+def test_mla_v2_bit_exact():
+    torch.manual_seed(2026)
+    mla_idx = 2
+    max_blocks = 32
+    max_pages = 64
+    kv_cache = torch.zeros(max_pages * 16 * 5376, device="cuda", dtype=torch.uint8)
+    # Fill 4 sequences of various lengths crossing page=16 and split boundaries (e.g. 125..147)
+    seq_lens = [131, 129, 146, 37]
+    num_seqs = len(seq_lens)
+    block_table = torch.zeros(num_seqs, max_blocks, device="cuda", dtype=torch.int32)
+    kv_norm_w = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+    next_page = 0
+    for s, sl in enumerate(seq_lens):
+        npages = _cdiv(sl, 16)
+        # Non-contiguous reversed page assignment to stress page table indexing
+        pages = [max_pages - 1 - (next_page + i) for i in range(npages)]
+        next_page += npages
+        for i, p in enumerate(pages):
+            block_table[s, i] = p
+        kv_a = torch.randn(sl, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+        pos = torch.arange(sl, device="cuda", dtype=torch.int64)
+        slots = torch.tensor([pages[i // 16] * 16 + (i % 16) for i in range(sl)], device="cuda", dtype=torch.int64)
+        launch("mla_ops", "mla_kv_norm_rope_cache_fp8", (sl, 1, 1), (256, 1, 1),
+               [kv_a, kv_norm_w, pos, slots, kv_cache, ("i32", sl), ("i32", mla_idx), ("f32", 1e-6)])
+
+    # 1) mla_attn_fp8_prefill_v2 vs baseline mla_attn_fp8_prefill (full & chunked non-zero start pos)
+    for start_pos, T in [(0, 131), (97, 34), (0, 1)]:
+        q_abs = torch.randn(T, 32, 576, device="cuda", dtype=torch.bfloat16) * 0.3
+        positions = torch.arange(start_pos, start_pos + T, device="cuda", dtype=torch.int64)
+        o_base = torch.empty(T, 32, 512, device="cuda", dtype=torch.bfloat16)
+        o_v2 = torch.empty(T, 32, 512, device="cuda", dtype=torch.bfloat16)
+        launch("mla_ops", "mla_attn_fp8_prefill", (T, 2, 1), (256, 1, 1),
+               [q_abs, kv_cache, block_table[:1].contiguous(), positions, o_base,
+                ("i32", T), ("i32", mla_idx), ("i32", max_blocks)])
+        launch("mla_ops", "mla_attn_fp8_prefill_v2", (T, 1, 1), (256, 1, 1),
+               [q_abs, kv_cache, block_table[:1].contiguous(), positions, o_v2,
+                ("i32", T), ("i32", mla_idx), ("i32", max_blocks)], smem=73728)
+        diffs = (o_base.view(torch.uint16) != o_v2.view(torch.uint16)).sum().item()
+        assert diffs == 0, f"mla_attn_fp8_prefill_v2 bit_diffs={diffs} at start={start_pos}, T={T}"
+
+    # 2) All 6 mla_attn_fp8_split_v2_* variants + mla_attn_fp8_reduce_pdl vs baseline
+    split_cases = [
+        ("mla_attn_fp8_split_v2_r1_h8",  1, 1, 8,  128, 16),
+        ("mla_attn_fp8_split_v2_r1_h16", 2, 1, 16, 256, 16),
+        ("mla_attn_fp8_split_v2_r1_h32", 4, 1, 32, 512, 16),
+        ("mla_attn_fp8_split_v2_r2_h8",  1, 2, 8,  256, 16),
+        ("mla_attn_fp8_split_v2_r2_h16", 4, 2, 16, 512, 16),
+        ("mla_attn_fp8_split_v2_r4_h8",  4, 4, 8,  512, 8),
+    ]
+    for entry, nseqs, rps, h_tile, blk, num_splits in split_cases:
+        total_rows = nseqs * rps
+        q_abs = torch.randn(total_rows, 32, 576, device="cuda", dtype=torch.bfloat16) * 0.3
+        # Stress split boundaries across pages/splits (e.g. rows spanning 125..130, 142..145)
+        pos_list = []
+        for s in range(nseqs):
+            base_p = seq_lens[s] - rps
+            for r in range(rps):
+                pos_list.append(base_p + r)
+        positions = torch.tensor(pos_list, device="cuda", dtype=torch.int64)
+        bt = block_table[:nseqs].contiguous()
+
+        po_b = torch.full((total_rows, 32, num_splits, 512), -7.0, device="cuda", dtype=torch.float32)
+        pm_b = torch.full((total_rows, 32, num_splits), -7.0, device="cuda", dtype=torch.float32)
+        pl_b = torch.full((total_rows, 32, num_splits), -7.0, device="cuda", dtype=torch.float32)
+        po_v = torch.full_like(po_b, -9.0)
+        pm_v = torch.full_like(pm_b, -9.0)
+        pl_v = torch.full_like(pl_b, -9.0)
+
+        launch("mla_ops", "mla_attn_fp8_split", (total_rows, 2, num_splits), (256, 1, 1),
+               [q_abs, kv_cache, bt, positions, po_b, pm_b, pl_b,
+                ("i32", nseqs), ("i32", rps), ("i32", mla_idx), ("i32", max_blocks), ("i32", num_splits)])
+        launch("mla_ops", entry, (32 // h_tile, nseqs, num_splits), (blk, 1, 1),
+               [q_abs, kv_cache, bt, positions, po_v, pm_v, pl_v,
+                ("i32", nseqs), ("i32", rps), ("i32", mla_idx), ("i32", max_blocks), ("i32", num_splits)])
+
+        # Check pm, pl, and active-split po bit-exactness, then reduce bit-exactness
+        pm_diffs = (pm_b.view(torch.int32) != pm_v.view(torch.int32)).sum().item()
+        pl_diffs = (pl_b.view(torch.int32) != pl_v.view(torch.int32)).sum().item()
+        assert pm_diffs == 0 and pl_diffs == 0, f"{entry}: pm_diffs={pm_diffs}, pl_diffs={pl_diffs}"
+        active = pl_b > 0.0
+        po_diffs = (po_b.view(torch.int32)[active] != po_v.view(torch.int32)[active]).sum().item()
+        assert po_diffs == 0, f"{entry}: active po_diffs={po_diffs}"
+
+        o_b = torch.empty(total_rows, 32, 512, device="cuda", dtype=torch.bfloat16)
+        o_v = torch.empty(total_rows, 32, 512, device="cuda", dtype=torch.bfloat16)
+        launch("mla_ops", "mla_attn_fp8_reduce", (total_rows, 32, 1), (256, 1, 1),
+               [po_b, pm_b, pl_b, o_b, ("i32", total_rows), ("i32", num_splits)])
+        launch("mla_ops", "mla_attn_fp8_reduce_pdl", (total_rows, 32, 1), (256, 1, 1),
+               [po_v, pm_v, pl_v, o_v, ("i32", total_rows), ("i32", num_splits)])
+        red_diffs = (o_b.view(torch.int16) != o_v.view(torch.int16)).sum().item()
+        assert red_diffs == 0, f"{entry}+reduce_pdl: bit_diffs={red_diffs}"
 
 
 # ============================================================================

@@ -708,21 +708,41 @@ def build_manifest(
             [{"module": "mla_ops", "entry": "mla_v_up_gate_bf16", "grid": [32, 16, _ceil_div(rv, 8)], "block": [256, 1, 1]}],
         )
 
+    mla_split_params = [
+        "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>",
+        "out buffer<f32>", "out buffer<f32>", "out buffer<f32>",
+        "i32", "i32", "i32", "i32", "i32",
+    ]
+    mla_split_r1_launches = [
+        {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r1_h8",  "grid": [4, "seqs", MLA_SPLITS], "block": [128, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
+        {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r1_h16", "grid": [2, "seqs", MLA_SPLITS], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2, "max": 3}},
+        {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r1_h32", "grid": [1, "seqs", MLA_SPLITS], "block": [512, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 4}},
+    ]
     mb.op(
         "mla_attn_prefill",
         ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
-        [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill", "grid": ["tokens", 2, 1], "block": [256, 1, 1]}],
+        [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill_v2", "grid": ["tokens", 1, 1], "block": [256, 1, 1], "shared_mem": 73728}],
+    )
+    mb.op("mla_attn_split_tokens", mla_split_params, mla_split_r1_launches)
+    mb.op("mla_attn_split_seqs", mla_split_params, mla_split_r1_launches)
+    mb.op(
+        "mla_attn_split_r2",
+        mla_split_params,
+        [
+            {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r2_h8",  "grid": [4, "seqs", MLA_SPLITS], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
+            {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r2_h16", "grid": [2, "seqs", MLA_SPLITS], "block": [512, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2}},
+        ],
+    )
+    mb.op(
+        "mla_attn_split_r4",
+        mla_split_params,
+        [{"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r4_h8", "grid": [4, "seqs", MLA_SPLITS], "block": [512, 1, 1], "pdl": True}],
     )
     for rv in ("tokens", "seqs"):
         mb.op(
-            f"mla_attn_split_{rv}",
-            ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<f32>", "out buffer<f32>", "out buffer<f32>", "i32", "i32", "i32", "i32", "i32"],
-            [{"module": "mla_ops", "entry": "mla_attn_fp8_split", "grid": [rv, 2, MLA_SPLITS], "block": [256, 1, 1]}],
-        )
-        mb.op(
             f"mla_attn_reduce_{rv}",
             ["in buffer<f32>", "in buffer<f32>", "in buffer<f32>", "out buffer<bf16>", "i32", "i32"],
-            [{"module": "mla_ops", "entry": "mla_attn_fp8_reduce", "grid": [rv, 32, 1], "block": [256, 1, 1]}],
+            [{"module": "mla_ops", "entry": "mla_attn_fp8_reduce_pdl", "grid": [rv, 32, 1], "block": [256, 1, 1], "pdl": True}],
         )
 
     # MoE ops (parameterized by row_var)
@@ -958,7 +978,12 @@ def build_manifest(
                           _v("tokens"), _i32(lm), _i32(max_blocks)])
                 else:
                     rps = 1 if mode == "decode" else verify_rows
-                    call(calls, f"{lp}.mla.attn_sp", "mla_attn_split_tokens",
+                    sp_op = (
+                        "mla_attn_split_tokens" if rps == 1
+                        else "mla_attn_split_r2" if rps == 2
+                        else "mla_attn_split_r4"
+                    )
+                    call(calls, f"{lp}.mla.attn_sp", sp_op,
                          [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"),
                           _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
                           _v("seqs"), _i32(rps), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
