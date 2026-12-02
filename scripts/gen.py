@@ -680,17 +680,17 @@ def build_manifest(
         mb.op(
             f"moe_bucket_scatter_{rv}",
             ["in buffer<i32>", "inout buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
-            [{"module": "moe_mxfp4", "entry": "moe_bucket_scatter", "grid": [_ceil_div(_mul(rv, top_k), 256), 1, 1], "block": [256, 1, 1]}],
+            [{"module": "moe_mxfp4", "entry": "moe_bucket_scatter", "grid": [_ceil_div(_mul(rv, top_k), 256), 1, 1], "block": [256, 1, 1], "pdl": True}],
         )
         mb.op(
             f"moe_gate_up_swiglu_{rv}",
             ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "f32"],
-            [{"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu", "grid": [moe_inter // 8, grid_y, 1], "block": [256, 1, 1]}],
+            [{"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v2", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True}],
         )
         mb.op(
             f"moe_down_{rv}",
             ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>"],
-            [{"module": "moe_mxfp4", "entry": "moe_mxfp4_down", "grid": [H // 8, grid_y, 1], "block": [256, 1, 1]}],
+            [{"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v2", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True}],
         )
         mb.op(
             f"moe_combine_add_{rv}",
