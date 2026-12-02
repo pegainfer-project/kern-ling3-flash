@@ -453,6 +453,25 @@ def build_manifest(
         ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
         [{"entry": "extern:cublaslt_bf16_tn"}],
     )
+    for rv, max_m in (("tokens", 2048), ("seqs", 16)):
+        launches_32: list[dict[str, Any]] = [
+            {"entry": "extern:cublaslt_bf16_tn", "when": {"var": rv, "max": 1}},
+            {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m2", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 21120, "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
+            {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m4", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 25344, "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
+            {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m8", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 33792, "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
+        ]
+        if max_m <= 16:
+            launches_32.append({"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 74880, "pdl": True, "when": {"var": rv, "min": 9}})
+        else:
+            launches_32.extend([
+                {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 74880, "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
+                {"entry": "extern:cublaslt_bf16_tn", "when": {"var": rv, "min": 17}},
+            ])
+        mb.op(
+            f"gemm_bf16_32x2560_{rv}",
+            ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
+            launches_32,
+        )
     mb.op(
         "gemm_bf16_f32",
         ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
@@ -924,7 +943,7 @@ def build_manifest(
             if not is_mla:
                 lk = kda_idx_map[L]
                 emit_fp8_mm(calls, f"{lp}.kda.qkvfg", "tokens", "h_norm", f"{lp}.kda.qkvfg_w", f"{lp}.kda.qkvfg_s", "kda_qkvfg", 20480, H)
-                call(calls, f"{lp}.kda.b", "gemm_bf16",
+                call(calls, f"{lp}.kda.b", "gemm_bf16_32x2560_tokens",
                      [_b("h_norm"), _b(f"{lp}.kda.b_w"), _b("kda_b"), _v("tokens"), _i32(32), _i32(H)])
 
                 if mode == "prefill":
@@ -955,7 +974,7 @@ def build_manifest(
                 emit_fp8_mm(calls, f"{lp}.mla.q_proj", "tokens", "h_norm", f"{lp}.mla.q_w", f"{lp}.mla.q_s", "mla_q_proj", 6144, H)
                 call(calls, f"{lp}.mla.kv_a", "gemm_bf16",
                      [_b("h_norm"), _b(f"{lp}.mla.kv_a_w"), _b("mla_kv_a"), _v("tokens"), _i32(576), _i32(H)])
-                call(calls, f"{lp}.mla.g_proj", "gemm_bf16",
+                call(calls, f"{lp}.mla.g_proj", "gemm_bf16_32x2560_tokens",
                      [_b("h_norm"), _b(f"{lp}.mla.g_w"), _b("mla_g_raw"), _v("tokens"), _i32(32), _i32(H)])
                 call(calls, f"{lp}.mla.kv_cache", "mla_kv_cache_tokens",
                      [_b("mla_kv_a"), _b(f"{lp}.mla.kv_norm_w"), _b("positions"), _b("slot_mapping"), _s("kv"),
@@ -1036,7 +1055,7 @@ def build_manifest(
         emit_fp8_mm(calls, f"{pfx}.q_proj", "seqs", "mtp_h_norm", "l42.mla.q_w", "l42.mla.q_s", "mla_q_proj", 6144, H)
         call(calls, f"{pfx}.kv_a", "gemm_bf16",
              [_b("mtp_h_norm"), _b("l42.mla.kv_a_w"), _b("mla_kv_a"), _v("seqs"), _i32(576), _i32(H)])
-        call(calls, f"{pfx}.g_proj", "gemm_bf16",
+        call(calls, f"{pfx}.g_proj", "gemm_bf16_32x2560_seqs",
              [_b("mtp_h_norm"), _b("l42.mla.g_w"), _b("mla_g_raw"), _v("seqs"), _i32(32), _i32(H)])
         call(calls, f"{pfx}.kv_cache", "mla_kv_cache_seqs",
              [_b("mla_kv_a"), _b("l42.mla.kv_norm_w"), _b("mtp_pos"), _b("mtp_slot"), _s("kv"),

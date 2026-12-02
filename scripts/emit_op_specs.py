@@ -421,6 +421,16 @@ def build_base_specs() -> dict[str, Any]:
         "per_scenario": True,
         "is_fusable_glue": False,
     }
+    for rv, mvar in (("tokens", "tokens"), ("seqs", "groups")):
+        ops[f"gemm_bf16_32x2560_{rv}"] = {
+            "op_class": "gemm",
+            "dtype": "bf16",
+            "bytes_read": f"{mvar} * 2560 * 2 + 32 * 2560 * 2",
+            "bytes_write": f"{mvar} * 32 * 2",
+            "flops": f"2 * {mvar} * 32 * 2560",
+            "mma_m": mvar,
+            "is_fusable_glue": False,
+        }
     ops["gemm_bf16"] = {
         "op_class": "gemm",
         "dtype": "bf16",
@@ -480,7 +490,7 @@ def populate_by_scenario_from_manifest(
         by_op: dict[str, dict[str, float]] = {}
         for c in prog.get("calls", []):
             op = c["op"]
-            if op not in ("gemm_bf16", "gemm_bf16_f32", "lm_head_bf16_f32"):
+            if op not in ("gemm_bf16", "gemm_bf16_f32", "lm_head_bf16_f32", "gemm_bf16_32x2560_tokens", "gemm_bf16_32x2560_seqs"):
                 continue
             args = c["args"]
             # Signature: [A, B, C, M, N, K]

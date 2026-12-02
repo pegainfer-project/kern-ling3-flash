@@ -38,7 +38,7 @@ flags = "plain"
 includes = []
 
 [kernels.bf16_gemm]
-sha256 = { sm_121a = "5baa23986e14a2f56c022b6f4da32b606c969042a508fae5b73959773aa17d28" }
+sha256 = { sm_121a = "2e4801812c521010000b54430d63b8655ce3d4d1a35503acc2479fd152bd0dfd" }
 source = "source/bf16_gemm.cu"
 flags = "plain"
 includes = []

@@ -218,3 +218,411 @@ extern "C" __global__ __launch_bounds__(64, 6) void bf16_gemv_m1_f32(
 
   pdl_launch_dependents();
 }
+
+namespace {
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+  const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n"
+               :: "r"(smem_addr), "l"(gmem_ptr));
+}
+
+__device__ __forceinline__ void cp_async_ca_16_pred(
+    void* smem_ptr, const void* gmem_ptr, bool pred) {
+  const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  const int src_in_bytes = pred ? 16 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+               :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_in_bytes));
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int PENDING>
+__device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(PENDING) : "memory");
+}
+
+__device__ __noinline__ void fallback_bf16_hmma_n8(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  pdl_wait();
+  const int tid = threadIdx.x;
+  const int n0 = blockIdx.x * 8;
+  if (tid < 32 && n0 < N) {
+    const int g = tid >> 2;
+    const int t = tid & 3;
+    for (int m0 = 0; m0 < M; m0 += 16) {
+      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+      const int r0 = m0 + g;
+      const int r1 = m0 + g + 8;
+      const int nr = n0 + g;
+      for (int k = 0; k < K; k += 16) {
+        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u, b0 = 0u, b1 = 0u;
+        if (r0 < M && k + 2 * t + 1 < K)
+          a0 = *reinterpret_cast<const uint32_t*>(A + static_cast<int64_t>(r0) * K + k + 2 * t);
+        if (r0 < M && k + 8 + 2 * t + 1 < K)
+          a2 = *reinterpret_cast<const uint32_t*>(A + static_cast<int64_t>(r0) * K + k + 8 + 2 * t);
+        if (r1 < M && k + 2 * t + 1 < K)
+          a1 = *reinterpret_cast<const uint32_t*>(A + static_cast<int64_t>(r1) * K + k + 2 * t);
+        if (r1 < M && k + 8 + 2 * t + 1 < K)
+          a3 = *reinterpret_cast<const uint32_t*>(A + static_cast<int64_t>(r1) * K + k + 8 + 2 * t);
+        if (nr < N && k + 2 * t + 1 < K)
+          b0 = *reinterpret_cast<const uint32_t*>(W + static_cast<int64_t>(nr) * K + k + 2 * t);
+        if (nr < N && k + 8 + 2 * t + 1 < K)
+          b1 = *reinterpret_cast<const uint32_t*>(W + static_cast<int64_t>(nr) * K + k + 8 + 2 * t);
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      }
+      const int c0 = n0 + 2 * t;
+      if (r0 < M && c0 < N) C[static_cast<int64_t>(r0) * N + c0] = __float2bfloat16_rn(d0);
+      if (r0 < M && c0 + 1 < N) C[static_cast<int64_t>(r0) * N + c0 + 1] = __float2bfloat16_rn(d1);
+      if (r1 < M && c0 < N) C[static_cast<int64_t>(r1) * N + c0] = __float2bfloat16_rn(d2);
+      if (r1 < M && c0 + 1 < N) C[static_cast<int64_t>(r1) * N + c0 + 1] = __float2bfloat16_rn(d3);
+    }
+  }
+  pdl_launch_dependents();
+}
+
+// Bit-exact SM121 HMMA.16816 small-M BF16 GEMM for M <= A_ROWS (A_ROWS in {2, 4, 8}),
+// N % 8 == 0, K % 256 == 0, K >= 768.
+// Matches cuBLASLt `cutlass_80_wmma_tensorop_bf16_s161616` (0 bit diffs across M = 2..8).
+// 4-stage cp.async pipeline (K_TILE = 256, 0-bank-conflict stride = 264 bf16) with
+// W prologue prefetched before `pdl_wait()`.
+// Dynamic SMEM: 4 * (8 + A_ROWS) * 264 * 2 bytes.
+template <int A_ROWS>
+__device__ __forceinline__ void run_hmma_n8_pipe4_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  const bool fast_ok =
+      (M <= A_ROWS)
+      && ((N & 7) == 0)
+      && ((K & 255) == 0)
+      && (K >= 768)
+      && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u)
+      && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u)
+      && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+  if (!fast_ok) {
+    fallback_bf16_hmma_n8(A, W, C, M, N, K);
+    return;
+  }
+
+  constexpr int THREADS = 128;
+  constexpr int STAGES = 4;
+  constexpr int K_TILE = 256;
+  constexpr int K_PAD = K_TILE + 8;  // 264 bf16 = 132 u32; (g*4 + t)%32 == lane (0 conflicts)
+  constexpr int W_STAGE = 8 * K_PAD;
+  constexpr int A_STAGE = A_ROWS * K_PAD;
+  constexpr int VECS_PER_ROW = K_TILE / 8;  // 32
+  constexpr int W_VECS = 8 * VECS_PER_ROW;  // 256
+  constexpr int A_VECS = A_ROWS * VECS_PER_ROW;
+
+  const int tid = threadIdx.x;
+  const int n0 = blockIdx.x * 8;
+  if (n0 >= N) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  extern __shared__ uint8_t smem_raw[];
+  bf16* s_W = reinterpret_cast<bf16*>(smem_raw);
+  bf16* s_A = s_W + STAGES * W_STAGE;
+
+  auto issue_w = [&](int stg, int k_base) {
+    bf16* sw = s_W + stg * W_STAGE;
+#pragma unroll
+    for (int idx = tid; idx < W_VECS; idx += THREADS) {
+      const int r = idx >> 5;
+      const int c = (idx & 31) << 3;
+      cp_async_cg_16(sw + r * K_PAD + c, W + static_cast<int64_t>(n0 + r) * K + k_base + c);
+    }
+  };
+  auto issue_a = [&](int stg, int k_base) {
+    bf16* sa = s_A + stg * A_STAGE;
+#pragma unroll
+    for (int idx = tid; idx < A_VECS; idx += THREADS) {
+      const int r = idx >> 5;
+      const int c = (idx & 31) << 3;
+      cp_async_ca_16_pred(sa + r * K_PAD + c, A + static_cast<int64_t>(r) * K + k_base + c, r < M);
+    }
+  };
+
+  // Prefetch immutable W stages 0, 1, 2 BEFORE PDL wait.
+  issue_w(0, 0);
+  cp_async_commit();
+  issue_w(1, K_TILE);
+  cp_async_commit();
+  issue_w(2, 2 * K_TILE);
+  cp_async_commit();
+
+  pdl_wait();
+
+  // Issue A stages 0, 1, 2.
+  issue_a(0, 0);
+  cp_async_commit();
+  issue_a(1, K_TILE);
+  cp_async_commit();
+  issue_a(2, 2 * K_TILE);
+  cp_async_commit();
+
+  const int num_tiles = K / K_TILE;
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const bool g_ok = (g < A_ROWS);
+
+  for (int tile = 0; tile < num_tiles; ++tile) {
+    const int next_tile = tile + 3;
+    if (next_tile < num_tiles) {
+      const int next_stg = next_tile & 3;
+      issue_w(next_stg, next_tile * K_TILE);
+      issue_a(next_stg, next_tile * K_TILE);
+      cp_async_commit();
+      cp_async_wait<3>();
+    } else if (tile == num_tiles - 3) {
+      cp_async_wait<2>();
+    } else if (tile == num_tiles - 2) {
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+      const int stg = tile & 3;
+      const uint32_t* sw_u32 =
+          reinterpret_cast<const uint32_t*>(s_W + stg * W_STAGE) + g * (K_PAD / 2) + t;
+      const uint32_t* sa_u32 =
+          reinterpret_cast<const uint32_t*>(s_A + stg * A_STAGE) + g * (K_PAD / 2) + t;
+#pragma unroll 8
+      for (int ku = 0; ku < (K_TILE / 2); ku += 8) {
+        const uint32_t b0 = sw_u32[ku];
+        const uint32_t b1 = sw_u32[ku + 4];
+        const uint32_t a0 = g_ok ? sa_u32[ku] : 0u;
+        const uint32_t a2 = g_ok ? sa_u32[ku + 4] : 0u;
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(0), "r"(a2), "r"(0), "r"(b0), "r"(b1));
+      }
+    }
+    if (tile + 1 < num_tiles) __syncthreads();
+  }
+
+  if (tid < 32) {
+    const int c0 = n0 + 2 * t;
+    if (g < M) {
+      *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(g) * N + c0) =
+          __floats2bfloat162_rn(d0, d1);
+    }
+  }
+  pdl_launch_dependents();
+}
+
+// Bit-exact SM121 HMMA.16816 small-M BF16 GEMM for M in 9..16, N % 8 == 0, K == 2560.
+// Issues all 40 KB of W[8, 2560] BEFORE `pdl_wait()`, then pipelines 2-stage A (K_TILE = 512).
+// Dynamic SMEM: (5 * 8 * 520 + 2 * 16 * 520) * 2 = 74,880 bytes.
+__device__ __forceinline__ void run_hmma_n8_m16_allw_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  const bool fast_ok =
+      (M <= 16)
+      && ((N & 7) == 0)
+      && (K == 2560)
+      && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u)
+      && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u)
+      && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+  if (!fast_ok) {
+    fallback_bf16_hmma_n8(A, W, C, M, N, K);
+    return;
+  }
+
+  constexpr int THREADS = 128;
+  constexpr int K_TILE = 512;
+  constexpr int K_PAD = K_TILE + 8;  // 520 bf16 = 260 u32; 260%32 == 4 (0 conflicts)
+  constexpr int W_STAGE = 8 * K_PAD;
+  constexpr int A_STAGE = 16 * K_PAD;
+  constexpr int W_VECS = 8 * (K_TILE / 8);   // 512
+  constexpr int A_VECS = 16 * (K_TILE / 8);  // 1024
+
+  const int tid = threadIdx.x;
+  const int n0 = blockIdx.x * 8;
+  if (n0 >= N) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  extern __shared__ uint8_t smem_raw[];
+  bf16* s_W = reinterpret_cast<bf16*>(smem_raw);
+  bf16* s_A = s_W + 5 * W_STAGE;
+
+  auto issue_w = [&](int tile) {
+    bf16* sw = s_W + tile * W_STAGE;
+    const int kb = tile * K_TILE;
+#pragma unroll
+    for (int idx = tid; idx < W_VECS; idx += THREADS) {
+      const int r = idx >> 6;
+      const int c = (idx & 63) << 3;
+      cp_async_cg_16(sw + r * K_PAD + c, W + static_cast<int64_t>(n0 + r) * 2560 + kb + c);
+    }
+  };
+  auto issue_a = [&](int stg, int tile) {
+    bf16* sa = s_A + stg * A_STAGE;
+    const int kb = tile * K_TILE;
+#pragma unroll
+    for (int idx = tid; idx < A_VECS; idx += THREADS) {
+      const int r = idx >> 6;
+      const int c = (idx & 63) << 3;
+      cp_async_ca_16_pred(sa + r * K_PAD + c, A + static_cast<int64_t>(r) * 2560 + kb + c, r < M);
+    }
+  };
+
+  // Prefetch ALL 40 KB of immutable W[n0..n0+7, 0..2559] BEFORE PDL wait.
+  issue_w(0);
+  cp_async_commit();
+  issue_w(1);
+  cp_async_commit();
+  issue_w(2);
+  issue_w(3);
+  issue_w(4);
+  cp_async_commit();
+
+  pdl_wait();
+
+  issue_a(0, 0);
+  cp_async_commit();
+  issue_a(1, 1);
+  cp_async_commit();
+
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  auto run_mma = [&](int tile, int a_stg) {
+    if (tid < 32) {
+      const uint32_t* sw_u32 =
+          reinterpret_cast<const uint32_t*>(s_W + tile * W_STAGE) + g * (K_PAD / 2) + t;
+      const uint32_t* sa_base = reinterpret_cast<const uint32_t*>(s_A + a_stg * A_STAGE);
+      const uint32_t* sa0_u32 = sa_base + g * (K_PAD / 2) + t;
+      const uint32_t* sa1_u32 = sa_base + (g + 8) * (K_PAD / 2) + t;
+#pragma unroll 8
+      for (int ku = 0; ku < (K_TILE / 2); ku += 8) {
+        const uint32_t b0 = sw_u32[ku];
+        const uint32_t b1 = sw_u32[ku + 4];
+        const uint32_t a0 = sa0_u32[ku];
+        const uint32_t a2 = sa0_u32[ku + 4];
+        const uint32_t a1 = sa1_u32[ku];
+        const uint32_t a3 = sa1_u32[ku + 4];
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      }
+    }
+  };
+
+  // Pending: [W0, W1, W2..4, A0, A1]. wait<1>() completes W0..W4 + A0.
+  cp_async_wait<1>();
+  __syncthreads();
+  run_mma(0, 0);
+  __syncthreads();
+
+  issue_a(0, 2);
+  cp_async_commit();
+  cp_async_wait<1>();
+  __syncthreads();
+  run_mma(1, 1);
+  __syncthreads();
+
+  issue_a(1, 3);
+  cp_async_commit();
+  cp_async_wait<1>();
+  __syncthreads();
+  run_mma(2, 0);
+  __syncthreads();
+
+  issue_a(0, 4);
+  cp_async_commit();
+  cp_async_wait<1>();
+  __syncthreads();
+  run_mma(3, 1);
+  __syncthreads();
+
+  cp_async_wait<0>();
+  __syncthreads();
+  run_mma(4, 0);
+
+  if (tid < 32) {
+    const int c0 = n0 + 2 * t;
+    if (g < M) {
+      *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(g) * N + c0) =
+          __floats2bfloat162_rn(d0, d1);
+    }
+    if (g + 8 < M) {
+      *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(g + 8) * N + c0) =
+          __floats2bfloat162_rn(d2, d3);
+    }
+  }
+  pdl_launch_dependents();
+}
+
+}  // namespace
+
+// Grid: [ceil(N / 8), 1, 1], Block: [128, 1, 1], Dynamic SMEM: 21120 / 25344 / 33792 / 74880 B.
+extern "C" __global__ __launch_bounds__(128, 2) void bf16_hmma_n8_m2(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  run_hmma_n8_pipe4_pdl<2>(A, W, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void bf16_hmma_n8_m4(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  run_hmma_n8_pipe4_pdl<4>(A, W, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void bf16_hmma_n8_m8(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  run_hmma_n8_pipe4_pdl<8>(A, W, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(128, 1) void bf16_hmma_n8_m16(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  run_hmma_n8_m16_allw_pdl(A, W, C, M, N, K);
+}
