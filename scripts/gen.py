@@ -766,12 +766,19 @@ def build_manifest(
         mb.op(
             f"moe_gate_up_swiglu_{rv}",
             ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "f32"],
-            [{"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v2", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True}],
+            [
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v2", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 7}},
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v3", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 8}},
+            ],
         )
         mb.op(
             f"moe_down_{rv}",
             ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>"],
-            [{"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v2", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True}],
+            [
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v2", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 7}},
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v3_nr2", "grid": [H // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 8, "max": 64}},
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v3_nr4", "grid": [H // 64, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 65}},
+            ],
         )
         mb.op(
             f"moe_combine_add_{rv}",
