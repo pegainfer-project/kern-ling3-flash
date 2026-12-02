@@ -11,7 +11,7 @@ default_arch = "sm_121a"
 supported_arches = ["sm_121a"]
 
 [profiles.serve]
-description = "Single-GPU GB10 continuous-batching serving profile with MTP k=1"
+description = "Single-GPU GB10 continuous-batching serving profile with MTP k=1 (rows=2) and k=3 (rows=4)"
 topology = { }
 max_seqs = 16
 max_chunk = 2048

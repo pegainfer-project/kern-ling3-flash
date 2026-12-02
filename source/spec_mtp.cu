@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// MTP (num_nextn_predict_layers = 1, k = 1 speculative round) device glue kernels
-// for Ling-3.0-flash-fp4.
+// MTP (num_nextn_predict_layers = 1, generalized k = rows - 1 speculative round)
+// device glue kernels for Ling-3.0-flash-fp4.
 //
 // Per-sequence state `mtp_carry`: bytes_per_seq = 5120 bytes (2560 bf16 = last committed
 // target post-model.norm hidden state h_{P-1}).
@@ -166,19 +166,25 @@ extern "C" __global__ void mtp_decode_save_carry(
 }
 
 // ----------------------------------------------------------------------------
-// 3. Speculative round (k = 1, rows = 2 per seq):
-//    (a) mtp_round_draft_prep: reads anchor = token_ids[seq*2], pos = positions[seq*2] - 1,
-//        slot = lookup(block_table[seq], pos), h = mtp_carry[seq].
-//    (b) mtp_splice_verify: verify_ids[seq*2 + 0] = anchor, verify_ids[seq*2 + 1] = draft_tok[seq].
-//    (c) mtp_expand_sampling: expands [seqs] sampling params & seq_lens -> [seqs * 2].
-//    (d) mtp_spec_count_and_commit: compares verified_tokens[seq*2 + 0] == draft_tok[seq],
-//        writes nacc[seq] in {1, 2}, updates mtp_carry[seq] = h_verify[seq*2 + (nacc - 1)],
-//        and stages MTP KV catch-up at (verified_tokens[seq*2 + 0], h_verify[seq*2 + 0], pos_0, slot_0).
+// 3. Speculative round (generalized k = rows - 1, rows >= 2 per seq):
+//    (a) mtp_round_draft_prep: prepares draft step 0 from anchor = token_ids[seq*rows],
+//        pos = positions[seq*rows] - 1, slot = lookup(block_table[seq], pos), h = mtp_carry[seq].
+//    (b) mtp_round_draft_next: for multi-step draft step in [1 .. k-1], stores previous
+//        draft_tok into mtp_draft_toks[seq*k + (step - 1)] and stages next step's
+//        (tok = draft_tok_prev, h = mtp_final_prev, pos = positions[seq*rows + step - 1],
+//         slot = slots[seq*rows + step - 1]).
+//    (c) mtp_splice_verify: stores final draft_tok into mtp_draft_toks[seq*k + k - 1]
+//        and builds verify_ids[seq*rows + 0..k] = [anchor, draft_0, ..., draft_{k-1}].
+//    (d) mtp_expand_sampling: expands [seqs] sampling params & seq_lens -> [seqs * rows].
+//    (e) mtp_spec_count_and_commit: longest-prefix match of verified_tokens vs mtp_draft_toks,
+//        writes nacc[seq] in [1 .. rows], updates mtp_carry[seq] = h_verify[seq*rows + (nacc - 1)],
+//        and stages `catchup_stride` rows per seq (1 for k=1, rows for k>1) for MTP KV catch-up
+//        with slot = -1 for skipped rows (r >= nacc - 1).
 // ----------------------------------------------------------------------------
 // Grid: [seqs, 1, 1], Block: [256, 1, 1]
 extern "C" __global__ void mtp_round_draft_prep(
-    const long long* __restrict__ token_ids,  // [seqs * 2]
-    const long long* __restrict__ positions,  // [seqs * 2]
+    const long long* __restrict__ token_ids,  // [seqs * rows]
+    const long long* __restrict__ positions,  // [seqs * rows]
     const int* __restrict__ block_table,      // [seqs, max_blocks]
     const void* __restrict__ mtp_carry,
     const int* __restrict__ mtp_lines,        // [1, max_seqs]
@@ -187,12 +193,13 @@ extern "C" __global__ void mtp_round_draft_prep(
     long long* __restrict__ mtp_slot,         // [seqs]
     bf16* __restrict__ mtp_h,                 // [seqs, 2560]
     int seqs,
+    int rows,
     int max_blocks) {
   const int seq = blockIdx.x;
   if (seq >= seqs) return;
   if (threadIdx.x == 0) {
-    const long long prev_p = positions[seq * 2] - 1;
-    mtp_tok[seq] = token_ids[seq * 2];
+    const long long prev_p = positions[(long long)seq * rows] - 1;
+    mtp_tok[seq] = token_ids[(long long)seq * rows];
     mtp_pos[seq] = (prev_p >= 0) ? prev_p : 0;
     mtp_slot[seq] = lookup_kv_slot(block_table + (long long)seq * max_blocks, prev_p);
   }
@@ -203,17 +210,56 @@ extern "C" __global__ void mtp_round_draft_prep(
   for (int i = threadIdx.x; i < MTP_H; i += blockDim.x) dst[i] = src[i];
 }
 
-// Grid: [seqs, 1, 1], Block: [32, 1, 1]
-extern "C" __global__ void mtp_splice_verify(
-    const long long* __restrict__ token_ids,   // [seqs * 2]
-    const long long* __restrict__ draft_tok,   // [seqs]
-    long long* __restrict__ verify_ids,        // [seqs * 2]
-    int seqs) {
+// Grid: [seqs, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void mtp_round_draft_next(
+    const long long* __restrict__ draft_tok_prev, // [seqs]
+    const bf16* __restrict__ mtp_final_prev,      // [seqs, 2560]
+    const long long* __restrict__ positions,      // [seqs * rows]
+    const long long* __restrict__ slots,          // [seqs * rows]
+    long long* __restrict__ mtp_draft_toks,       // [seqs * (rows - 1)]
+    long long* __restrict__ mtp_tok,              // [seqs]
+    long long* __restrict__ mtp_pos,              // [seqs]
+    long long* __restrict__ mtp_slot,             // [seqs]
+    bf16* __restrict__ mtp_h,                     // [seqs, 2560]
+    int seqs,
+    int rows,
+    int step) {
   const int seq = blockIdx.x;
   if (seq >= seqs) return;
+  const int k = rows - 1;
   if (threadIdx.x == 0) {
-    verify_ids[seq * 2 + 0] = token_ids[seq * 2 + 0];
-    verify_ids[seq * 2 + 1] = draft_tok[seq];
+    const long long dprev = draft_tok_prev[seq];
+    mtp_draft_toks[(long long)seq * k + (step - 1)] = dprev;
+    mtp_tok[seq] = dprev;
+    const long long pos_idx = (long long)seq * rows + (step - 1);
+    mtp_pos[seq] = positions[pos_idx];
+    mtp_slot[seq] = slots[pos_idx];
+  }
+  const bf16* src = mtp_final_prev + (long long)seq * MTP_H;
+  bf16* dst = mtp_h + (long long)seq * MTP_H;
+  for (int i = threadIdx.x; i < MTP_H; i += blockDim.x) dst[i] = src[i];
+}
+
+// Grid: [seqs, 1, 1], Block: [32, 1, 1]
+extern "C" __global__ void mtp_splice_verify(
+    const long long* __restrict__ token_ids,      // [seqs * rows]
+    const long long* __restrict__ draft_tok_last, // [seqs]
+    long long* __restrict__ mtp_draft_toks,       // [seqs * (rows - 1)]
+    long long* __restrict__ verify_ids,           // [seqs * rows]
+    int seqs,
+    int rows) {
+  const int seq = blockIdx.x;
+  const int j = threadIdx.x;
+  if (seq >= seqs || j >= rows) return;
+  const int k = rows - 1;
+  if (j == 0) {
+    verify_ids[(long long)seq * rows] = token_ids[(long long)seq * rows];
+  } else if (j < k) {
+    verify_ids[(long long)seq * rows + j] = mtp_draft_toks[(long long)seq * k + (j - 1)];
+  } else {
+    const long long dlast = draft_tok_last[seq];
+    mtp_draft_toks[(long long)seq * k + (k - 1)] = dlast;
+    verify_ids[(long long)seq * rows + k] = dlast;
   }
 }
 
@@ -231,57 +277,81 @@ extern "C" __global__ void mtp_expand_sampling(
     float* __restrict__ row_min_p,
     long long* __restrict__ row_seed,
     int* __restrict__ row_seq_lens,
-    int seqs) {
+    int seqs,
+    int rows) {
   const int seq = blockIdx.x;
   const int j = threadIdx.x;
-  if (seq >= seqs || j >= 2) return;
-  const int row = seq * 2 + j;
+  if (seq >= seqs || j >= rows) return;
+  const int row = seq * rows + j;
   row_temperature[row] = temperature[seq];
   row_top_k[row] = top_k[seq];
   row_top_p[row] = top_p[seq];
   row_min_p[row] = min_p[seq];
   row_seed[row] = seed[seq];
-  // kern stages seq_lens[seq] = pos + 2; row 0 is at length pos + 1, row 1 is at pos + 2.
-  row_seq_lens[row] = seq_lens[seq] - 1 + j;
+  // kern stages seq_lens[seq] = pos + rows; row j is at length pos + 1 + j.
+  row_seq_lens[row] = seq_lens[seq] - (rows - 1) + j;
 }
 
 // Grid: [seqs, 1, 1], Block: [256, 1, 1]
 extern "C" __global__ void mtp_spec_count_and_commit(
-    const long long* __restrict__ draft_tok,       // [seqs]
-    const long long* __restrict__ verified_tokens, // [seqs * 2]
-    const long long* __restrict__ positions,       // [seqs * 2]
-    const long long* __restrict__ slots,           // [seqs * 2]
-    const bf16* __restrict__ h_verify,             // [seqs * 2, 2560]
+    const long long* __restrict__ draft_toks,      // [seqs * (rows - 1)]
+    const long long* __restrict__ verified_tokens, // [seqs * rows]
+    const long long* __restrict__ positions,       // [seqs * rows]
+    const long long* __restrict__ slots,           // [seqs * rows]
+    const bf16* __restrict__ h_verify,             // [seqs * rows, 2560]
     void* __restrict__ mtp_carry,
     const int* __restrict__ mtp_lines,             // [1, max_seqs]
     int* __restrict__ nacc,                        // [seqs]
-    long long* __restrict__ catchup_tok,           // [seqs]
-    long long* __restrict__ catchup_pos,           // [seqs]
-    long long* __restrict__ catchup_slot,          // [seqs]
-    bf16* __restrict__ catchup_h,                  // [seqs, 2560]
-    int seqs) {
+    long long* __restrict__ catchup_tok,           // [seqs * catchup_stride]
+    long long* __restrict__ catchup_pos,           // [seqs * catchup_stride]
+    long long* __restrict__ catchup_slot,          // [seqs * catchup_stride]
+    bf16* __restrict__ catchup_h,                  // [seqs * catchup_stride, 2560]
+    int seqs,
+    int rows,
+    int catchup_stride) {
   const int seq = blockIdx.x;
   if (seq >= seqs) return;
+  const int k = rows - 1;
 
-  const long long v0 = verified_tokens[seq * 2 + 0];
-  const int acc = (v0 == draft_tok[seq]) ? 2 : 1;
+  int a = 0;
+  while (a < k && verified_tokens[(long long)seq * rows + a] == draft_toks[(long long)seq * k + a]) {
+    ++a;
+  }
+  const int acc = a + 1;
+
   if (threadIdx.x == 0) {
     nacc[seq] = acc;
-    catchup_tok[seq] = v0;
-    catchup_pos[seq] = positions[seq * 2 + 0];
-    catchup_slot[seq] = slots[seq * 2 + 0];
   }
 
   const int line = mtp_lines[seq];
   bf16* carry_dst = reinterpret_cast<bf16*>(
       reinterpret_cast<char*>(mtp_carry) + (long long)line * (MTP_H * 2LL));
-  const bf16* h0 = h_verify + (long long)(seq * 2 + 0) * MTP_H;
-  const bf16* h1 = h_verify + (long long)(seq * 2 + 1) * MTP_H;
-  const bf16* carry_src = (acc == 2) ? h1 : h0;
-  bf16* ch_dst = catchup_h + (long long)seq * MTP_H;
-
+  const bf16* carry_src = h_verify + ((long long)seq * rows + a) * MTP_H;
   for (int i = threadIdx.x; i < MTP_H; i += blockDim.x) {
     carry_dst[i] = carry_src[i];
-    ch_dst[i] = h0[i];
+  }
+
+  for (int r = 0; r < catchup_stride; ++r) {
+    const long long out_row = (long long)seq * catchup_stride + r;
+    const bool valid = (r < a);
+    if (threadIdx.x == 0) {
+      if (valid) {
+        const long long src_row = (long long)seq * rows + r;
+        catchup_tok[out_row] = verified_tokens[src_row];
+        catchup_pos[out_row] = positions[src_row];
+        catchup_slot[out_row] = slots[src_row];
+      } else {
+        catchup_tok[out_row] = 0;
+        catchup_pos[out_row] = 0;
+        catchup_slot[out_row] = -1;
+      }
+    }
+    bf16* ch_dst = catchup_h + out_row * MTP_H;
+    if (valid) {
+      const bf16* ch_src = h_verify + ((long long)seq * rows + r) * MTP_H;
+      for (int i = threadIdx.x; i < MTP_H; i += blockDim.x) ch_dst[i] = ch_src[i];
+    } else {
+      for (int i = threadIdx.x; i < MTP_H; i += blockDim.x) ch_dst[i] = __float2bfloat16_rn(0.0f);
+    }
   }
 }

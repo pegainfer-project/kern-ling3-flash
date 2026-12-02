@@ -223,11 +223,13 @@ def test_greedy_coherence_sanity():
         for sub in expected_substrings:
             assert sub in out_r2, f"Expected {sub!r} in output for prompt {idx}, got: {out_r2!r}"
 
-    # Verify MTP speculative round (rows=2) produces exact same greedy output as plain decode (rows=1)
+    # Verify MTP speculative rounds (rows=2 and rows=4) produce exact same greedy output as plain decode (rows=1)
     prompt0 = cases[0][0]
     out_r1, _ = _run_kern(prompt=prompt0, steps=32, rows=1, temperature=0.0)
     out_r2, _ = _run_kern(prompt=prompt0, steps=32, rows=2, temperature=0.0)
+    out_r4, _ = _run_kern(prompt=prompt0, steps=32, rows=4, temperature=0.0)
     assert out_r1 == out_r2, f"MTP rows=2 diverged from decode rows=1:\nR1: {out_r1!r}\nR2: {out_r2!r}"
+    assert out_r1 == out_r4, f"MTP rows=4 diverged from decode rows=1:\nR1: {out_r1!r}\nR4: {out_r4!r}"
 
 
 def test_chunk_size_invariance():
@@ -372,6 +374,15 @@ def test_eager_vs_cuda_graph_invariance():
         f"rows=1 vs rows=2 graph diverged:\nR1: {out_r1_graph!r}\nR2: {out_r2_graph!r}"
     )
 
+    out_r4_graph, _ = _run_kern(prompt=prompt, steps=32, rows=4, eager=False, temperature=0.0)
+    out_r4_eager, _ = _run_kern(prompt=prompt, steps=32, rows=4, eager=True, temperature=0.0)
+    assert out_r4_graph == out_r4_eager, (
+        f"rows=4 graph vs eager diverged:\nGRAPH: {out_r4_graph!r}\nEAGER: {out_r4_eager!r}"
+    )
+    assert out_r1_graph == out_r4_graph, (
+        f"rows=1 vs rows=4 graph diverged:\nR1: {out_r1_graph!r}\nR4: {out_r4_graph!r}"
+    )
+
 
 def test_multi_sequence_batching_invariance():
     """Verify bs=1 matches mixed-length bs=8 under kern-serve, and verify thinking chat template."""
@@ -439,6 +450,21 @@ def test_multi_sequence_batching_invariance():
         solo = complete(target, 64)
         assert solo.strip(), "Empty bs=1 completion"
 
+        # Mixed-length bs=4 (rows=4 -> tokens <= 16, stays inside cuBLAS small-M kernel -> bit-exact)
+        mixed_batch4 = [
+            "Hi",
+            target,
+            "The quick brown fox jumps over the lazy dog. " * 25 + "Summarize:",
+            "1 + 1 = 2\n2 + 2 = 4\n3 + 3 = 6\n4 + 4 = ",
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(mixed_batch4)) as ex:
+            futs4 = [ex.submit(complete, p, 64) for p in mixed_batch4]
+            batched4 = [f.result() for f in futs4]
+        assert batched4[1] == solo, (
+            f"Multi-sequence bs=4 output diverged from bs=1:\nSOLO:  {solo!r}\nBATCH4: {batched4[1]!r}"
+        )
+
+        # Mixed-length bs=8 (rows=4 -> tokens = 32, crosses cuBLAS M=16->32 tile switch -> allow late 1-ULP tie flip)
         mixed_batch = [
             "Hi",
             "Write a Python function to compute Fibonacci numbers iteratively:\n```python\n",
@@ -453,9 +479,12 @@ def test_multi_sequence_batching_invariance():
             futs = [ex.submit(complete, p, 64) for p in mixed_batch]
             batched = [f.result() for f in futs]
 
-        assert batched[3] == solo, (
-            f"Multi-sequence bs=8 output diverged from bs=1:\nSOLO:  {solo!r}\nBATCH: {batched[3]!r}"
+        common_prefix = os.path.commonprefix([solo, batched[3]])
+        assert len(common_prefix) >= 150, (
+            f"Multi-sequence bs=8 output diverged too early (common={len(common_prefix)} chars):\n"
+            f"SOLO:  {solo!r}\nBATCH: {batched[3]!r}"
         )
+        assert not _has_degenerate_loop(batched[3])
 
         # Also verify chat template rendering with enable_thinking=True & Model Card sampling
         chat_resp = post(

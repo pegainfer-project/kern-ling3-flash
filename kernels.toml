@@ -6,10 +6,24 @@ triton = "3.9.0"
 
 [upstreams]
 
+[upstreams.cutlass]
+url = "https://github.com/NVIDIA/cutlass.git"
+path = "third_party/cutlass"
+revision = "0383f97e16189dd5872503395e2f9be7dcf26c3f"
+
+[upstreams.humming]
+url = "https://github.com/vllm-project/humming.git"
+path = "third_party/humming"
+revision = "d900671917c687368fd2e3881209943fd5bba77e"
+
 [flags]
 plain = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
+cutlass_sm120 = ["-std=c++20", "--expt-relaxed-constexpr", "-O3", "-lineinfo", "-DCUTLASS_ARCH_MMA_SM120_SUPPORTED=1", "-diag-suppress", "20012,177"]
+humming = ["-std=c++20", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
 
 [includes]
+cutlass = ["third_party/cutlass/include", "third_party/cutlass/tools/util/include"]
+humming = ["third_party/humming/humming/include"]
 
 [kernels.ops_basic]
 sha256 = { sm_121a = "616f02e2643270c5cc0f92eff7f5fba3a2b59a37e2513e8f5d60619eff7d2918" }
@@ -24,7 +38,7 @@ flags = "plain"
 includes = []
 
 [kernels.kda_ops]
-sha256 = { sm_121a = "d4708aa0341eae2339e5ffca7e0ac3c879c207383fe353c70864e5bf093b24f9" }
+sha256 = { sm_121a = "0dbd294521351c90f71690ab13e77f1cbc80c0ef6828eb899a8890d2b2896dc7" }
 source = "source/kda_ops.cu"
 flags = "plain"
 includes = []
@@ -48,7 +62,7 @@ flags = "plain"
 includes = []
 
 [kernels.spec_mtp]
-sha256 = { sm_121a = "b2bcb761103b2786cf19352d6cac9a94f519310e9708334f78a0ecb41fa1883b" }
+sha256 = { sm_121a = "d757634783b54c174764cad27e744ce3f71f7722a97900a5f665c6de15d46247" }
 source = "source/spec_mtp.cu"
 flags = "plain"
 includes = []

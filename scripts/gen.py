@@ -169,7 +169,9 @@ def build_manifest(
     max_chunk = int(prof.get("max_chunk", 2048))
     max_context = int(prof.get("max_context", 32768))
     max_blocks = (max_context + PAGE_SIZE - 1) // PAGE_SIZE
-    max_round_rows = max_seqs * 2
+    max_spec_rows = 4
+    max_spec_k = max_spec_rows - 1
+    max_round_rows = max_seqs * max_spec_rows
 
     mb = ManifestBuilder(
         model_cfg["model"]["name"],
@@ -207,7 +209,8 @@ def build_manifest(
     # Outputs
     mb.buffer("next_token", "i64", ["seqs"], "output", fill="tokens", domain={"min": 0, "max": V - 1})
     mb.buffer("round_tokens", "i64", ["seqs", 2], "output", fill="tokens", domain={"min": 0, "max": V - 1})
-    mb.buffer("round_count", "i32", ["seqs"], "output", fill="count", domain={"min": 1, "max": 2})
+    mb.buffer("round_tokens_k3", "i64", ["seqs", 4], "output", fill="tokens", domain={"min": 0, "max": V - 1})
+    mb.buffer("round_count", "i32", ["seqs"], "output", fill="count", domain={"min": 1, "max": max_spec_rows})
 
     # ------------------------------------------------------------------------
     # 3. Workspaces
@@ -225,8 +228,8 @@ def build_manifest(
     mb.buffer("kda_qkv_conv", "bf16", ["tokens", 12288], "workspace")
     mb.buffer("kda_o_raw", "bf16", ["tokens", 4096], "workspace")
     mb.buffer("kda_o_normed", "bf16", ["tokens", 4096], "workspace")
-    mb.buffer("kda_conv_raw_step", "bf16", [NUM_KDA_LAYERS, max_seqs, 2, 12288], "workspace")
-    mb.buffer("kda_state_step1", "f32", [NUM_KDA_LAYERS, max_seqs, 32, 128, 128], "workspace")
+    mb.buffer("kda_conv_raw_step", "bf16", [NUM_KDA_LAYERS, max_seqs, max_spec_rows, 12288], "workspace")
+    mb.buffer("kda_state_steps", "f32", [NUM_KDA_LAYERS, max_seqs, max_spec_k, 32, 128, 128], "workspace")
 
     # MLA workspaces
     mb.buffer("mla_q_proj", "bf16", ["tokens", 6144], "workspace")
@@ -270,6 +273,7 @@ def build_manifest(
     mb.buffer("mtp_h_norm", "bf16", ["tokens", H], "workspace")
     mb.buffer("mtp_final", "bf16", ["seqs", H], "workspace")
     mb.buffer("mtp_draft_tok", "i64", ["seqs"], "workspace")
+    mb.buffer("mtp_draft_toks", "i64", ["seqs", max_spec_k], "workspace")
     mb.buffer("verify_ids", "i64", ["tokens"], "workspace")
 
     # Round expanded sampling params (size = max_round_rows = 32)
@@ -591,12 +595,12 @@ def build_manifest(
     )
     mb.op(
         "kda_conv1d_verify",
-        ["in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
+        ["in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32", "i32"],
         [{"module": "kda_ops", "entry": "kda_conv1d_verify", "grid": [48, "seqs", 1], "block": [256, 1, 1]}],
     )
     mb.op(
         "kda_conv1d_commit",
-        ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "i32", "i32"],
+        ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "i32", "i32", "i32"],
         [{"module": "kda_ops", "entry": "kda_conv1d_commit", "grid": [48, "seqs", NUM_KDA_LAYERS], "block": [256, 1, 1]}],
     )
     mb.op(
@@ -611,12 +615,12 @@ def build_manifest(
     )
     mb.op(
         "kda_verify_step",
-        ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "inout state", "in buffer<i32>", "out buffer<f32>", "out buffer<bf16>", "i32", "i32", "i32"],
+        ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "inout state", "in buffer<i32>", "out buffer<f32>", "out buffer<bf16>", "i32", "i32", "i32", "i32"],
         [{"module": "kda_ops", "entry": "kda_verify_step", "grid": [32, "seqs", 1], "block": [128, 1, 1]}],
     )
     mb.op(
         "kda_state_commit",
-        ["in buffer<f32>", "inout state", "in buffer<i32>", "in buffer<i32>", "i32", "i32"],
+        ["in buffer<f32>", "inout state", "in buffer<i32>", "in buffer<i32>", "i32", "i32", "i32"],
         [{"module": "kda_ops", "entry": "kda_state_commit", "grid": [32, "seqs", NUM_KDA_LAYERS], "block": [256, 1, 1]}],
     )
 
@@ -730,22 +734,32 @@ def build_manifest(
     )
     mb.op(
         "mtp_round_draft_prep",
-        ["in buffer<i64>", "in buffer<i64>", "in buffer<i32>", "in state", "in buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32", "i32"],
+        ["in buffer<i64>", "in buffer<i64>", "in buffer<i32>", "in state", "in buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
         [{"module": "spec_mtp", "entry": "mtp_round_draft_prep", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
     )
     mb.op(
+        "mtp_round_draft_next",
+        ["in buffer<i64>", "in buffer<bf16>", "in buffer<i64>", "in buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_round_draft_next", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_splice_verify_k1",
+        ["in buffer<i64>", "in buffer<i64>", "out buffer<i64>", "out buffer<i64>", "i32", "i32"],
+        [{"module": "spec_mtp", "entry": "mtp_splice_verify", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
+    )
+    mb.op(
         "mtp_splice_verify",
-        ["in buffer<i64>", "in buffer<i64>", "out buffer<i64>", "i32"],
+        ["in buffer<i64>", "in buffer<i64>", "inout buffer<i64>", "out buffer<i64>", "i32", "i32"],
         [{"module": "spec_mtp", "entry": "mtp_splice_verify", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
     )
     mb.op(
         "mtp_expand_sampling",
-        ["in buffer<f32>", "in buffer<i32>", "in buffer<f32>", "in buffer<f32>", "in buffer<i64>", "in buffer<i32>", "out buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<f32>", "out buffer<i64>", "out buffer<i32>", "i32"],
+        ["in buffer<f32>", "in buffer<i32>", "in buffer<f32>", "in buffer<f32>", "in buffer<i64>", "in buffer<i32>", "out buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<f32>", "out buffer<i64>", "out buffer<i32>", "i32", "i32"],
         [{"module": "spec_mtp", "entry": "mtp_expand_sampling", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
     )
     mb.op(
         "mtp_spec_count_and_commit",
-        ["in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<bf16>", "inout state", "in buffer<i32>", "out buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32"],
+        ["in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<bf16>", "inout state", "in buffer<i32>", "out buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
         [{"module": "spec_mtp", "entry": "mtp_spec_count_and_commit", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
     )
 
@@ -820,7 +834,7 @@ def build_manifest(
         call(calls, f"{prefix}.combine", f"moe_combine_add_{rv}",
              [_b(res_buf), _b("moe_expert_out"), _b("topk_weights"), _b("mlp_out"), _v(rv)])
 
-    def emit_target_backbone(calls: list[dict[str, Any]], mode: str, ids_buf: str) -> None:
+    def emit_target_backbone(calls: list[dict[str, Any]], mode: str, ids_buf: str, verify_rows: int = 2) -> None:
         """Emit all 42 main layers + final norm for mode in ('prefill', 'decode', 'verify')."""
         call(calls, "embed", "embed_tokens", [_b(ids_buf), _b("word_embeddings"), _b("hidden"), _v("tokens"), _i32(H)])
 
@@ -850,13 +864,13 @@ def build_manifest(
                     call(calls, f"{lp}.kda.core", "kda_decode_step",
                          [_b("kda_qkv_conv"), _b("kda_qkvfg"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
                           _s("kda"), _b("kda_lines"), _b("kda_o_raw"), _v("seqs"), _i32(lk), _i32(max_seqs)])
-                else:  # verify (rows = 2 per seq)
+                else:  # verify (rows = verify_rows per seq)
                     call(calls, f"{lp}.kda.conv", "kda_conv1d_verify",
                          [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _s("kda"), _b("kda_lines"),
-                          _b("kda_qkv_conv"), _b("kda_conv_raw_step"), _v("seqs"), _i32(lk), _i32(max_seqs)])
+                          _b("kda_qkv_conv"), _b("kda_conv_raw_step"), _v("seqs"), _i32(verify_rows), _i32(lk), _i32(max_seqs)])
                     call(calls, f"{lp}.kda.core", "kda_verify_step",
                          [_b("kda_qkv_conv"), _b("kda_qkvfg"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
-                          _s("kda"), _b("kda_lines"), _b("kda_state_step1"), _b("kda_o_raw"), _v("seqs"), _i32(lk), _i32(max_seqs)])
+                          _s("kda"), _b("kda_lines"), _b("kda_state_steps"), _b("kda_o_raw"), _v("seqs"), _i32(verify_rows), _i32(lk), _i32(max_seqs)])
 
                 call(calls, f"{lp}.kda.o_norm", "kda_o_norm_tokens",
                      [_b("kda_o_raw"), _b("kda_qkvfg"), _b(f"{lp}.kda.o_norm_w"), _b("kda_o_normed"),
@@ -882,7 +896,7 @@ def build_manifest(
                          [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"), _b("mla_o_lat"),
                           _v("tokens"), _i32(lm), _i32(max_blocks)])
                 else:
-                    rps = 1 if mode == "decode" else 2
+                    rps = 1 if mode == "decode" else verify_rows
                     call(calls, f"{lp}.mla.attn_sp", "mla_attn_split_tokens",
                          [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"),
                           _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
@@ -928,52 +942,52 @@ def build_manifest(
              [_b("mla_kv_a"), _b("l42.mla.kv_norm_w"), _b("mtp_pos"), _b("mtp_slot"), _s("kv"),
               _v(rv), _i32(lm), _f32(eps)])
 
-    def emit_mtp_full_draft(calls: list[dict[str, Any]]) -> None:
-        """Full MTP layer 42 forward over `seqs` rows -> mtp_draft_tok [seqs]."""
+    def emit_mtp_full_draft(calls: list[dict[str, Any]], pfx: str = "mtp.draft") -> None:
+        """Full MTP layer 42 forward over `seqs` rows -> mtp_final [seqs, H] and mtp_draft_tok [seqs]."""
         L = num_layers
         lm = mla_idx_map[L]
-        call(calls, "mtp.draft.emb", "embed_seqs", [_b("mtp_tok"), _b("word_embeddings"), _b("mtp_emb"), _v("seqs"), _i32(H)])
-        call(calls, "mtp.draft.eh_cat", "eh_cat_norm_seqs",
+        call(calls, f"{pfx}.emb", "embed_seqs", [_b("mtp_tok"), _b("word_embeddings"), _b("mtp_emb"), _v("seqs"), _i32(H)])
+        call(calls, f"{pfx}.eh_cat", "eh_cat_norm_seqs",
              [_b("mtp_emb"), _b("mtp_h_in"), _b("l42.enorm"), _b("l42.hnorm"), _b("mtp_eh_cat"), _v("seqs"), _i32(H), _f32(eps)])
-        emit_fp8_mm(calls, "mtp.draft.eh_proj", "seqs", "mtp_eh_cat", "l42.eh_w", "l42.eh_s", "mtp_hidden", H, 2 * H)
-        call(calls, "mtp.draft.in_norm", "rms_norm_seqs",
+        emit_fp8_mm(calls, f"{pfx}.eh_proj", "seqs", "mtp_eh_cat", "l42.eh_w", "l42.eh_s", "mtp_hidden", H, 2 * H)
+        call(calls, f"{pfx}.in_norm", "rms_norm_seqs",
              [_b("mtp_hidden"), _b("l42.in_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
 
         # Gated MLA (mla_idx = 7, rows_per_seq = 1)
-        emit_fp8_mm(calls, "mtp.draft.q_proj", "seqs", "mtp_h_norm", "l42.mla.q_w", "l42.mla.q_s", "mla_q_proj", 6144, H)
-        call(calls, "mtp.draft.kv_a", "gemm_bf16",
+        emit_fp8_mm(calls, f"{pfx}.q_proj", "seqs", "mtp_h_norm", "l42.mla.q_w", "l42.mla.q_s", "mla_q_proj", 6144, H)
+        call(calls, f"{pfx}.kv_a", "gemm_bf16",
              [_b("mtp_h_norm"), _b("l42.mla.kv_a_w"), _b("mla_kv_a"), _v("seqs"), _i32(576), _i32(H)])
-        call(calls, "mtp.draft.g_proj", "gemm_bf16",
+        call(calls, f"{pfx}.g_proj", "gemm_bf16",
              [_b("mtp_h_norm"), _b("l42.mla.g_w"), _b("mla_g_raw"), _v("seqs"), _i32(32), _i32(H)])
-        call(calls, "mtp.draft.kv_cache", "mla_kv_cache_seqs",
+        call(calls, f"{pfx}.kv_cache", "mla_kv_cache_seqs",
              [_b("mla_kv_a"), _b("l42.mla.kv_norm_w"), _b("mtp_pos"), _b("mtp_slot"), _s("kv"),
               _v("seqs"), _i32(lm), _f32(eps)])
-        call(calls, "mtp.draft.q_abs", "mla_q_absorb_seqs",
+        call(calls, f"{pfx}.q_abs", "mla_q_absorb_seqs",
              [_b("mla_q_proj"), _b("l42.mla.kv_b_w"), _b("mla_q_abs"), _v("seqs")])
-        call(calls, "mtp.draft.q_rope", "mla_q_rope_seqs",
+        call(calls, f"{pfx}.q_rope", "mla_q_rope_seqs",
              [_b("mla_q_proj"), _b("mtp_pos"), _b("mla_q_abs"), _v("seqs")])
-        call(calls, "mtp.draft.attn_sp", "mla_attn_split_seqs",
+        call(calls, f"{pfx}.attn_sp", "mla_attn_split_seqs",
              [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("mtp_pos"),
               _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
               _v("seqs"), _i32(1), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
-        call(calls, "mtp.draft.attn_red", "mla_attn_reduce_seqs",
+        call(calls, f"{pfx}.attn_red", "mla_attn_reduce_seqs",
              [_b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"), _b("mla_o_lat"),
               _v("seqs"), _i32(MLA_SPLITS)])
-        call(calls, "mtp.draft.v_up_gate", "mla_v_up_gate_seqs",
+        call(calls, f"{pfx}.v_up_gate", "mla_v_up_gate_seqs",
              [_b("mla_o_lat"), _b("l42.mla.kv_b_w"), _b("mla_g_raw"), _b("mla_attn_h"), _v("seqs")])
-        emit_fp8_mm(calls, "mtp.draft.dense", "seqs", "mla_attn_h", "l42.mla.o_w", "l42.mla.o_s", "attn_out", H, 4096)
+        emit_fp8_mm(calls, f"{pfx}.dense", "seqs", "mla_attn_h", "l42.mla.o_w", "l42.mla.o_s", "attn_out", H, 4096)
 
         # Residual + post_norm + MoE (layer 42, no swiglu clamp)
-        call(calls, "mtp.draft.post_norm", "add_rms_norm_seqs",
+        call(calls, f"{pfx}.post_norm", "add_rms_norm_seqs",
              [_b("mtp_hidden"), _b("attn_out"), _b("l42.post_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
-        emit_moe_block(calls, "mtp.draft.moe", L, "seqs", "mtp_hidden", "mtp_h_norm")
+        emit_moe_block(calls, f"{pfx}.moe", L, "seqs", "mtp_hidden", "mtp_h_norm")
 
         # Final MTP layernorm + shared lm_head (FP32) + greedy draft argmax
-        call(calls, "mtp.draft.final_norm", "rms_norm_seqs",
+        call(calls, f"{pfx}.final_norm", "rms_norm_seqs",
              [_b("mtp_hidden"), _b("l42.final_norm"), _b("mtp_final"), _v("seqs"), _i32(H), _f32(eps)])
-        call(calls, "mtp.draft.lm_head", "gemm_bf16_f32",
+        call(calls, f"{pfx}.lm_head", "gemm_bf16_f32",
              [_b("mtp_final"), _b("lm_head"), _b("mtp_scores"), _v("seqs"), _i32(V), _i32(H)])
-        call(calls, "mtp.draft.argmax", "argmax_seqs",
+        call(calls, f"{pfx}.argmax", "argmax_seqs",
              [_b("mtp_scores"), _b("mtp_draft_tok"), _v("seqs"), _i32(V)])
 
     # ------------------------------------------------------------------------
@@ -1012,42 +1026,62 @@ def build_manifest(
     emit_mtp_kv_only(decode_calls, "mtp.dec_kv", "seqs")
     mb.program("decode", decode_calls, batch={"groups": max_seqs, "rows": 1}, graph=True)
 
+    def emit_round_program(prog_name: str, spec_rows: int, tok_out_buf: str, count_out_buf: str) -> None:
+        k = spec_rows - 1
+        rc: list[dict[str, Any]] = []
+        # Step A: k autoregressive MTP draft steps (step 0 at P-1, step j at P+j-1)
+        call(rc, "mtp.draft_prep", "mtp_round_draft_prep",
+             [_b("token_ids"), _b("positions"), _b("block_table"), _s("mtp_carry"), _b("mtp_lines"),
+              _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"),
+              _v("seqs"), _i32(spec_rows), _i32(max_blocks)])
+        emit_mtp_full_draft(rc, "mtp.draft" if k == 1 else "mtp.draft0")
+        for step in range(1, k):
+            call(rc, f"mtp.draft{step}_next", "mtp_round_draft_next",
+                 [_b("mtp_draft_tok"), _b("mtp_final"), _b("positions"), _b("slot_mapping"),
+                  _b("mtp_draft_toks"), _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"),
+                  _v("seqs"), _i32(spec_rows), _i32(step)])
+            emit_mtp_full_draft(rc, f"mtp.draft{step}")
+
+        # Step B: Splice verify_ids = [anchor, draft_0, ..., draft_{k-1}] and run 42-layer target verify
+        splice_op = "mtp_splice_verify_k1" if k == 1 else "mtp_splice_verify"
+        call(rc, "mtp.splice", splice_op,
+             [_b("token_ids"), _b("mtp_draft_tok"), _b("mtp_draft_toks"), _b("verify_ids"),
+              _v("seqs"), _i32(spec_rows)])
+        emit_target_backbone(rc, "verify", "verify_ids", verify_rows=spec_rows)
+
+        # Step C: Exact target sampling on all spec_rows * seqs verify rows -> tok_out_buf [seqs, spec_rows]
+        call(rc, "verify.lm_head", "gemm_bf16_f32",
+             [_b("h_final"), _b("lm_head"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
+        call(rc, "verify.expand_samp", "mtp_expand_sampling",
+             [_b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
+              _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"), _b("row_seed"), _b("row_seq_lens"),
+              _v("seqs"), _i32(spec_rows)])
+        call(rc, "verify.sample", "sample_tokens",
+             [_b("verify_scores"), _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"),
+              _b("row_seed"), _b("row_seq_lens"), _b(tok_out_buf), _v("tokens"), _i32(V)])
+
+        # Step D: Accept count + KDA/conv/MTP state commit + exact MTP KV catch-up for [P .. P+nacc-2]
+        catchup_stride = 1 if spec_rows == 2 else spec_rows
+        catchup_rv = "seqs" if catchup_stride == 1 else "tokens"
+        call(rc, "mtp.count_commit", "mtp_spec_count_and_commit",
+             [_b("mtp_draft_toks"), _b(tok_out_buf), _b("positions"), _b("slot_mapping"), _b("h_final"),
+              _s("mtp_carry"), _b("mtp_lines"), _b(count_out_buf),
+              _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"),
+              _v("seqs"), _i32(spec_rows), _i32(catchup_stride)])
+        call(rc, "kda.conv_commit", "kda_conv1d_commit",
+             [_b("kda_conv_raw_step"), _s("kda"), _b("kda_lines"), _b(count_out_buf),
+              _v("seqs"), _i32(spec_rows), _i32(max_seqs)])
+        call(rc, "kda.state_commit", "kda_state_commit",
+             [_b("kda_state_steps"), _s("kda"), _b("kda_lines"), _b(count_out_buf),
+              _v("seqs"), _i32(spec_rows), _i32(max_seqs)])
+        emit_mtp_kv_only(rc, "mtp.catchup_kv", catchup_rv)
+
+        mb.program(prog_name, rc, batch={"groups": max_seqs, "rows": spec_rows}, graph=True)
+
     # Program 3: round (MTP k=1 speculative round: groups = max_seqs, rows = 2, CUDA Graph)
-    round_calls: list[dict[str, Any]] = []
-    # Step A: MTP draft at pos = P - 1 from (anchor = tok_P, mtp_carry = h_{P-1})
-    call(round_calls, "mtp.draft_prep", "mtp_round_draft_prep",
-         [_b("token_ids"), _b("positions"), _b("block_table"), _s("mtp_carry"), _b("mtp_lines"),
-          _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs"), _i32(max_blocks)])
-    emit_mtp_full_draft(round_calls)
-
-    # Step B: Splice verify_ids = [anchor, draft_tok] and run 42-layer target verify (rows = 2)
-    call(round_calls, "mtp.splice", "mtp_splice_verify",
-         [_b("token_ids"), _b("mtp_draft_tok"), _b("verify_ids"), _v("seqs")])
-    emit_target_backbone(round_calls, "verify", "verify_ids")
-
-    # Step C: Exact target sampling on all 2 * seqs verify rows -> round_tokens [seqs, 2]
-    call(round_calls, "verify.lm_head", "gemm_bf16_f32",
-         [_b("h_final"), _b("lm_head"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
-    call(round_calls, "verify.expand_samp", "mtp_expand_sampling",
-         [_b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
-          _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"), _b("row_seed"), _b("row_seq_lens"),
-          _v("seqs")])
-    call(round_calls, "verify.sample", "sample_tokens",
-         [_b("verify_scores"), _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"),
-          _b("row_seed"), _b("row_seq_lens"), _b("round_tokens"), _v("tokens"), _i32(V)])
-
-    # Step D: Accept count + KDA/conv/MTP state commit + MTP KV catch-up at pos P
-    call(round_calls, "mtp.count_commit", "mtp_spec_count_and_commit",
-         [_b("mtp_draft_tok"), _b("round_tokens"), _b("positions"), _b("slot_mapping"), _b("h_final"),
-          _s("mtp_carry"), _b("mtp_lines"), _b("round_count"),
-          _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs")])
-    call(round_calls, "kda.conv_commit", "kda_conv1d_commit",
-         [_b("kda_conv_raw_step"), _s("kda"), _b("kda_lines"), _b("round_count"), _v("seqs"), _i32(max_seqs)])
-    call(round_calls, "kda.state_commit", "kda_state_commit",
-         [_b("kda_state_step1"), _s("kda"), _b("kda_lines"), _b("round_count"), _v("seqs"), _i32(max_seqs)])
-    emit_mtp_kv_only(round_calls, "mtp.catchup_kv", "seqs")
-
-    mb.program("round", round_calls, batch={"groups": max_seqs, "rows": 2}, graph=True)
+    emit_round_program("round", 2, "round_tokens", "round_count")
+    # Program 4: round_k3 (MTP k=3 speculative round: groups = max_seqs, rows = 4, CUDA Graph)
+    emit_round_program("round_k3", 4, "round_tokens_k3", "round_count")
 
     return mb.to_dict()
 

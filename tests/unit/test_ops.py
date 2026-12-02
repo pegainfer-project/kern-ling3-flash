@@ -300,10 +300,10 @@ def test_kda_prefill_decode_verify_commit():
             ("i32", T), ("i32", 0), ("i32", max_seqs)])
     torch.testing.assert_close(out_a.view(T, 32, 128).float(), ref_o.float(), atol=1e-2, rtol=1e-2)
 
-    # Path B: prefill(0..14) + decode(15) + verify(16, 17) with reject(nacc=1) + verify(17, 18) with accept(nacc=2)!
+    # Path B: prefill(0..14) + decode(15) + verify(rows=2, reject nacc=1) + verify(rows=2, accept nacc=2)!
     state_b = torch.zeros(4 * line_bytes, device="cuda", dtype=torch.uint8)
-    conv_raw = torch.empty(35, max_seqs, 2, 12288, device="cuda", dtype=torch.bfloat16)
-    s_step1 = torch.empty(35, max_seqs, 32, 128, 128, device="cuda", dtype=torch.float32)
+    conv_raw = torch.empty(35, max_seqs, 4, 12288, device="cuda", dtype=torch.bfloat16)
+    s_steps = torch.empty(35, max_seqs, 3, 32, 128, 128, device="cuda", dtype=torch.float32)
 
     # Prefill 0..14 (15 tokens)
     T0 = 15
@@ -333,14 +333,14 @@ def test_kda_prefill_decode_verify_commit():
     out_v = torch.empty(2, 4096, device="cuda", dtype=torch.bfloat16)
     nacc = torch.tensor([1], device="cuda", dtype=torch.int32)
     launch("kda_ops", "kda_conv1d_verify", (48, 1, 1), (256, 1, 1),
-           [v_in, conv_w, state_b, lines, qkv_v, conv_raw, ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+           [v_in, conv_w, state_b, lines, qkv_v, conv_raw, ("i32", 1), ("i32", 2), ("i32", 0), ("i32", max_seqs)])
     launch("kda_ops", "kda_verify_step", (32, 1, 1), (128, 1, 1),
-           [qkv_v, v_in, b_in, A_log, dt_bias, state_b, lines, s_step1, out_v,
-            ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+           [qkv_v, v_in, b_in, A_log, dt_bias, state_b, lines, s_steps, out_v,
+            ("i32", 1), ("i32", 2), ("i32", 0), ("i32", max_seqs)])
     launch("kda_ops", "kda_conv1d_commit", (48, 1, 1), (256, 1, 1),
-           [conv_raw, state_b, lines, nacc, ("i32", 1), ("i32", max_seqs)])
+           [conv_raw, state_b, lines, nacc, ("i32", 1), ("i32", 2), ("i32", max_seqs)])
     launch("kda_ops", "kda_state_commit", (32, 1, 1), (256, 1, 1),
-           [s_step1, state_b, lines, nacc, ("i32", 1), ("i32", max_seqs)])
+           [s_steps, state_b, lines, nacc, ("i32", 1), ("i32", 2), ("i32", max_seqs)])
     torch.testing.assert_close(out_v[0].float(), out_a[16].float(), atol=1e-4, rtol=1e-4)
 
     # Now verify tokens 17, 18 with accept (nacc=2) -> must match out_a[17] and out_a[18] AND final state!
@@ -348,20 +348,65 @@ def test_kda_prefill_decode_verify_commit():
     b_in2 = b_raw[17:19].contiguous()
     nacc2 = torch.tensor([2], device="cuda", dtype=torch.int32)
     launch("kda_ops", "kda_conv1d_verify", (48, 1, 1), (256, 1, 1),
-           [v_in2, conv_w, state_b, lines, qkv_v, conv_raw, ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+           [v_in2, conv_w, state_b, lines, qkv_v, conv_raw, ("i32", 1), ("i32", 2), ("i32", 0), ("i32", max_seqs)])
     launch("kda_ops", "kda_verify_step", (32, 1, 1), (128, 1, 1),
-           [qkv_v, v_in2, b_in2, A_log, dt_bias, state_b, lines, s_step1, out_v,
-            ("i32", 1), ("i32", 0), ("i32", max_seqs)])
+           [qkv_v, v_in2, b_in2, A_log, dt_bias, state_b, lines, s_steps, out_v,
+            ("i32", 1), ("i32", 2), ("i32", 0), ("i32", max_seqs)])
     launch("kda_ops", "kda_conv1d_commit", (48, 1, 1), (256, 1, 1),
-           [conv_raw, state_b, lines, nacc2, ("i32", 1), ("i32", max_seqs)])
+           [conv_raw, state_b, lines, nacc2, ("i32", 1), ("i32", 2), ("i32", max_seqs)])
     launch("kda_ops", "kda_state_commit", (32, 1, 1), (256, 1, 1),
-           [s_step1, state_b, lines, nacc2, ("i32", 1), ("i32", max_seqs)])
+           [s_steps, state_b, lines, nacc2, ("i32", 1), ("i32", 2), ("i32", max_seqs)])
     torch.testing.assert_close(out_v[0].float(), out_a[17].float(), atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(out_v[1].float(), out_a[18].float(), atol=1e-4, rtol=1e-4)
     # Final KDA FP32 state must match Path A bit-close!
     sa_f = state_a[line_bytes:line_bytes + 2097152].view(torch.float32)
     sb_f = state_b[line_bytes:line_bytes + 2097152].view(torch.float32)
     torch.testing.assert_close(sb_f, sa_f, atol=1e-5, rtol=1e-5)
+
+    # Path C: rows=4 (MTP k=3) verify & commit covering nacc=3 (with trailing garbage) + nacc=4!
+    # Prefill 0..11 (12 tokens) -> verify [12, 13, 14, GARBAGE] with nacc=3 -> verify [15, 16, 17, 18] with nacc=4!
+    state_c = torch.zeros(4 * line_bytes, device="cuda", dtype=torch.uint8)
+    T1 = 12
+    qkv_c0 = torch.empty(T1, 12288, device="cuda", dtype=torch.bfloat16)
+    out_c0 = torch.empty(T1, 4096, device="cuda", dtype=torch.bfloat16)
+    launch("kda_ops", "kda_conv1d_prefill", (48, 1, 1), (256, 1, 1),
+           [qkvfg[:T1].contiguous(), conv_w, state_c, lines, pos_all[:T1].contiguous(), qkv_c0,
+            ("i32", T1), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_recurrent_prefill", (32, 16, 1), (128, 1, 1),
+           [qkv_c0, qkvfg[:T1].contiguous(), b_raw[:T1].contiguous(), A_log, dt_bias, state_c, lines,
+            pos_all[:T1].contiguous(), out_c0, ("i32", T1), ("i32", 0), ("i32", max_seqs)])
+
+    qkv_v4 = torch.empty(4, 12288, device="cuda", dtype=torch.bfloat16)
+    out_v4 = torch.empty(4, 4096, device="cuda", dtype=torch.bfloat16)
+    v4_in1 = torch.cat([qkvfg[12:15], torch.randn_like(qkvfg[15:16]) * 4.0], dim=0).contiguous()
+    b4_in1 = torch.cat([b_raw[12:15], torch.randn_like(b_raw[15:16]) * 4.0], dim=0).contiguous()
+    nacc3 = torch.tensor([3], device="cuda", dtype=torch.int32)
+    launch("kda_ops", "kda_conv1d_verify", (48, 1, 1), (256, 1, 1),
+           [v4_in1, conv_w, state_c, lines, qkv_v4, conv_raw, ("i32", 1), ("i32", 4), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_verify_step", (32, 1, 1), (128, 1, 1),
+           [qkv_v4, v4_in1, b4_in1, A_log, dt_bias, state_c, lines, s_steps, out_v4,
+            ("i32", 1), ("i32", 4), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_conv1d_commit", (48, 1, 1), (256, 1, 1),
+           [conv_raw, state_c, lines, nacc3, ("i32", 1), ("i32", 4), ("i32", max_seqs)])
+    launch("kda_ops", "kda_state_commit", (32, 1, 1), (256, 1, 1),
+           [s_steps, state_c, lines, nacc3, ("i32", 1), ("i32", 4), ("i32", max_seqs)])
+    torch.testing.assert_close(out_v4[:3].float(), out_a[12:15].float(), atol=1e-4, rtol=1e-4)
+
+    v4_in2 = qkvfg[15:19].contiguous()
+    b4_in2 = b_raw[15:19].contiguous()
+    nacc4 = torch.tensor([4], device="cuda", dtype=torch.int32)
+    launch("kda_ops", "kda_conv1d_verify", (48, 1, 1), (256, 1, 1),
+           [v4_in2, conv_w, state_c, lines, qkv_v4, conv_raw, ("i32", 1), ("i32", 4), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_verify_step", (32, 1, 1), (128, 1, 1),
+           [qkv_v4, v4_in2, b4_in2, A_log, dt_bias, state_c, lines, s_steps, out_v4,
+            ("i32", 1), ("i32", 4), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_conv1d_commit", (48, 1, 1), (256, 1, 1),
+           [conv_raw, state_c, lines, nacc4, ("i32", 1), ("i32", 4), ("i32", max_seqs)])
+    launch("kda_ops", "kda_state_commit", (32, 1, 1), (256, 1, 1),
+           [s_steps, state_c, lines, nacc4, ("i32", 1), ("i32", 4), ("i32", max_seqs)])
+    torch.testing.assert_close(out_v4.float(), out_a[15:19].float(), atol=1e-4, rtol=1e-4)
+    sc_f = state_c[line_bytes:line_bytes + 2097152].view(torch.float32)
+    torch.testing.assert_close(sc_f, sa_f, atol=1e-5, rtol=1e-5)
 
 
 # ============================================================================
@@ -662,7 +707,7 @@ def test_spec_mtp_glue():
     assert torch.equal(mh2[1], h2[0])
     assert torch.equal(mh2[2], h2[1])
 
-    # Round draft prep & spec_count_and_commit (seqs=2: seq0 accepts, seq1 rejects)
+    # Round draft prep & spec_count_and_commit for rows=2 (seqs=2: seq0 accepts, seq1 rejects)
     seqs = 2
     r_tok = torch.tensor([80, 0, 90, 0], device="cuda", dtype=torch.int64)
     r_pos = torch.tensor([7, 8, 16, 17], device="cuda", dtype=torch.int64)
@@ -673,13 +718,20 @@ def test_spec_mtp_glue():
     d_h = torch.empty(seqs, H, device="cuda", dtype=torch.bfloat16)
     launch("spec_mtp", "mtp_round_draft_prep", (seqs, 1, 1), (256, 1, 1),
            [r_tok, r_pos, bt, mtp_carry, mtp_lines, d_tok, d_pos, d_slot, d_h,
-            ("i32", seqs), ("i32", max_blocks)])
+            ("i32", seqs), ("i32", 2), ("i32", max_blocks)])
     assert d_tok.tolist() == [80, 90]
     assert d_pos.tolist() == [6, 15]
     assert d_slot.tolist() == [5 * 16 + 6, 3 * 16 + 15]
     assert torch.equal(d_h[0], h2[2])
 
     draft_pred = torch.tensor([101, 202], device="cuda", dtype=torch.int64)
+    draft_toks = torch.zeros(seqs, 1, device="cuda", dtype=torch.int64)
+    verify_ids = torch.empty(seqs * 2, device="cuda", dtype=torch.int64)
+    launch("spec_mtp", "mtp_splice_verify", (seqs, 1, 1), (32, 1, 1),
+           [r_tok, draft_pred, draft_toks, verify_ids, ("i32", seqs), ("i32", 2)])
+    assert verify_ids.tolist() == [80, 101, 90, 202]
+    assert draft_toks.flatten().tolist() == [101, 202]
+
     verified = torch.tensor([101, 102, 999, 203], device="cuda", dtype=torch.int64)
     h_ver = torch.randn(seqs * 2, H, device="cuda", dtype=torch.bfloat16)
     nacc = torch.empty(seqs, device="cuda", dtype=torch.int32)
@@ -688,15 +740,71 @@ def test_spec_mtp_glue():
     c_slot = torch.empty(seqs, device="cuda", dtype=torch.int64)
     c_h = torch.empty(seqs, H, device="cuda", dtype=torch.bfloat16)
     launch("spec_mtp", "mtp_spec_count_and_commit", (seqs, 1, 1), (256, 1, 1),
-           [draft_pred, verified, r_pos, r_slot, h_ver, mtp_carry, mtp_lines,
-            nacc, c_tok, c_pos, c_slot, c_h, ("i32", seqs)])
+           [draft_toks, verified, r_pos, r_slot, h_ver, mtp_carry, mtp_lines,
+            nacc, c_tok, c_pos, c_slot, c_h, ("i32", seqs), ("i32", 2), ("i32", 1)])
     assert nacc.tolist() == [2, 1]
-    assert c_tok.tolist() == [101, 999]
-    assert c_pos.tolist() == [7, 16]
-    assert c_slot.tolist() == [87, 64]
+    assert c_tok.tolist() == [101, 0]
+    assert c_pos.tolist() == [7, 0]
+    assert c_slot.tolist() == [87, -1]
     assert torch.equal(c_h[0], h_ver[0])
-    assert torch.equal(c_h[1], h_ver[2])
     # Verify updated mtp_carry: seq0 (nacc=2) -> h_ver[1], seq1 (nacc=1) -> h_ver[2]
     carry_bf = mtp_carry.view(torch.bfloat16).view(4, H)
     assert torch.equal(carry_bf[1], h_ver[1])
     assert torch.equal(carry_bf[2], h_ver[2])
+
+    # Round k=3 (rows=4) draft_prep -> draft_next(1,2) -> splice -> count_and_commit (seq0 nacc=4, seq1 nacc=2)
+    r4_tok = torch.tensor([80, 0, 0, 0, 90, 0, 0, 0], device="cuda", dtype=torch.int64)
+    r4_pos = torch.tensor([7, 8, 9, 10, 16, 17, 18, 19], device="cuda", dtype=torch.int64)
+    r4_slot = torch.tensor([87, 88, 89, 90, 64, 65, 66, 67], device="cuda", dtype=torch.int64)
+    draft_toks4 = torch.zeros(seqs, 3, device="cuda", dtype=torch.int64)
+    launch("spec_mtp", "mtp_round_draft_prep", (seqs, 1, 1), (256, 1, 1),
+           [r4_tok, r4_pos, bt, mtp_carry, mtp_lines, d_tok, d_pos, d_slot, d_h,
+            ("i32", seqs), ("i32", 4), ("i32", max_blocks)])
+    assert d_tok.tolist() == [80, 90]
+    assert d_pos.tolist() == [6, 15]
+    # Draft step 0 -> draft_0 = [11, 21]
+    h_mtp0 = torch.randn(seqs, H, device="cuda", dtype=torch.bfloat16)
+    d0 = torch.tensor([11, 21], device="cuda", dtype=torch.int64)
+    launch("spec_mtp", "mtp_round_draft_next", (seqs, 1, 1), (256, 1, 1),
+           [d0, h_mtp0, r4_pos, r4_slot, draft_toks4, d_tok, d_pos, d_slot, d_h,
+            ("i32", seqs), ("i32", 4), ("i32", 1)])
+    assert d_tok.tolist() == [11, 21]
+    assert d_pos.tolist() == [7, 16]
+    assert d_slot.tolist() == [87, 64]
+    assert torch.equal(d_h, h_mtp0)
+    # Draft step 1 -> draft_1 = [12, 22]
+    h_mtp1 = torch.randn(seqs, H, device="cuda", dtype=torch.bfloat16)
+    d1 = torch.tensor([12, 22], device="cuda", dtype=torch.int64)
+    launch("spec_mtp", "mtp_round_draft_next", (seqs, 1, 1), (256, 1, 1),
+           [d1, h_mtp1, r4_pos, r4_slot, draft_toks4, d_tok, d_pos, d_slot, d_h,
+            ("i32", seqs), ("i32", 4), ("i32", 2)])
+    assert d_tok.tolist() == [12, 22]
+    assert d_pos.tolist() == [8, 17]
+    assert d_slot.tolist() == [88, 65]
+    assert torch.equal(d_h, h_mtp1)
+    # Draft step 2 -> draft_2 = [13, 23], splice
+    d2 = torch.tensor([13, 23], device="cuda", dtype=torch.int64)
+    ver_ids4 = torch.empty(seqs * 4, device="cuda", dtype=torch.int64)
+    launch("spec_mtp", "mtp_splice_verify", (seqs, 1, 1), (32, 1, 1),
+           [r4_tok, d2, draft_toks4, ver_ids4, ("i32", seqs), ("i32", 4)])
+    assert ver_ids4.tolist() == [80, 11, 12, 13, 90, 21, 22, 23]
+    assert draft_toks4.tolist() == [[11, 12, 13], [21, 22, 23]]
+
+    # Verify: seq0 matches all 3 drafts (nacc=4), seq1 matches 1 draft (nacc=2)
+    ver4 = torch.tensor([11, 12, 13, 14, 21, 999, 23, 24], device="cuda", dtype=torch.int64)
+    h_ver4 = torch.randn(seqs * 4, H, device="cuda", dtype=torch.bfloat16)
+    c4_tok = torch.empty(seqs * 4, device="cuda", dtype=torch.int64)
+    c4_pos = torch.empty(seqs * 4, device="cuda", dtype=torch.int64)
+    c4_slot = torch.empty(seqs * 4, device="cuda", dtype=torch.int64)
+    c4_h = torch.empty(seqs * 4, H, device="cuda", dtype=torch.bfloat16)
+    launch("spec_mtp", "mtp_spec_count_and_commit", (seqs, 1, 1), (256, 1, 1),
+           [draft_toks4, ver4, r4_pos, r4_slot, h_ver4, mtp_carry, mtp_lines,
+            nacc, c4_tok, c4_pos, c4_slot, c4_h, ("i32", seqs), ("i32", 4), ("i32", 4)])
+    assert nacc.tolist() == [4, 2]
+    # seq0 (a=3): catchup slots [87, 88, 89, -1]; seq1 (a=1): catchup slots [64, -1, -1, -1]
+    assert c4_slot.tolist() == [87, 88, 89, -1, 64, -1, -1, -1]
+    assert c4_tok.tolist() == [11, 12, 13, 0, 21, 0, 0, 0]
+    assert torch.equal(carry_bf[1], h_ver4[3])
+    assert torch.equal(carry_bf[2], h_ver4[5])
+    assert torch.equal(c4_h[0], h_ver4[0]) and torch.equal(c4_h[2], h_ver4[2])
+    assert torch.equal(c4_h[4], h_ver4[4])

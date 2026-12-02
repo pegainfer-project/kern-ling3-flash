@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Kimi Delta Attention (KDA) CUDA kernels for Ling-3.0-flash-fp4:
-//   - Depthwise causal short conv1d (W=4, silu, no bias): prefill, decode, verify (rows=2), commit
+//   - Depthwise causal short conv1d (W=4, silu, no bias): prefill, decode, verify (rows=R), commit
 //   - Safe-gate KDA recurrence (H=32, K=128, V=128, FP32 state, lower_bound=-5.0, L2 eps=1e-6):
-//     recurrent prefill (T <= 64), decode (rows=1), verify (rows=2), state commit
+//     recurrent prefill (T <= 64), decode (rows=1), verify (rows=R), state commit
 //
 // KDA per-sequence state layout (per KDA layer line = 2,170,880 bytes):
 //   [0 .. 2,097,152)       : float S[32][128][128]   (H=32, V=128, K=128 contiguous)
@@ -140,17 +140,18 @@ extern "C" __global__ void kda_conv1d_decode(
   hist[2 * KDA_QKV + c] = x_bf;
 }
 
-// Batched speculative verify conv1d (rows = 2 per seq, non-mutating on conv_hist).
-// Saves raw (x0, x1) into conv_raw_step[layer_kda_idx][seq][2][12288] for commit after nacc.
+// Batched speculative verify conv1d (rows = R per seq, 2 <= R <= 8, non-mutating on conv_hist).
+// Saves raw (x_0 .. x_{R-1}) into conv_raw_step[layer_kda_idx][seq][R][12288] for commit after nacc.
 // Grid: [48, seqs, 1], Block: [256, 1, 1]
 extern "C" __global__ void kda_conv1d_verify(
-    const bf16* __restrict__ qkvfg,         // [seqs * 2, 20480] bf16
+    const bf16* __restrict__ qkvfg,         // [seqs * rows, 20480] bf16
     const bf16* __restrict__ conv_w,        // [12288, 4] bf16
     const void* __restrict__ kda_state,
     const int* __restrict__ kda_lines,      // [35, max_seqs] i32
-    bf16* __restrict__ qkv_out,             // [seqs * 2, 12288] bf16
-    bf16* __restrict__ conv_raw_step,       // [35, max_seqs, 2, 12288] bf16
+    bf16* __restrict__ qkv_out,             // [seqs * rows, 12288] bf16
+    bf16* __restrict__ conv_raw_step,       // [35, max_seqs, rows, 12288] bf16
     int seqs,
+    int rows,
     int layer_kda_idx,
     int max_seqs) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -165,59 +166,67 @@ extern "C" __global__ void kda_conv1d_verify(
   const float w2 = __bfloat162float(conv_w[c * 4 + 2]);
   const float w3 = __bfloat162float(conv_w[c * 4 + 3]);
 
-  const float h0 = __bfloat162float(hist[0 * KDA_QKV + c]);
-  const float h1 = __bfloat162float(hist[1 * KDA_QKV + c]);
-  const float h2 = __bfloat162float(hist[2 * KDA_QKV + c]);
+  float h0 = __bfloat162float(hist[0 * KDA_QKV + c]);
+  float h1 = __bfloat162float(hist[1 * KDA_QKV + c]);
+  float h2 = __bfloat162float(hist[2 * KDA_QKV + c]);
 
-  const bf16 x0_bf = qkvfg[(long long)(seq * 2 + 0) * KDA_QKVFG + c];
-  const bf16 x1_bf = qkvfg[(long long)(seq * 2 + 1) * KDA_QKVFG + c];
-  const float x0 = __bfloat162float(x0_bf);
-  const float x1 = __bfloat162float(x1_bf);
-
-  const float acc0 = fmaf(w3, x0, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
-  const float acc1 = fmaf(w3, x1, fmaf(w2, x0, fmaf(w1, h2, w0 * h1)));
-
-  qkv_out[(long long)(seq * 2 + 0) * KDA_QKV + c] = __float2bfloat16_rn(silu_f32(acc0));
-  qkv_out[(long long)(seq * 2 + 1) * KDA_QKV + c] = __float2bfloat16_rn(silu_f32(acc1));
-
-  const long long raw_base = ((long long)layer_kda_idx * max_seqs + seq) * 2LL * KDA_QKV;
-  conv_raw_step[raw_base + c] = x0_bf;
-  conv_raw_step[raw_base + KDA_QKV + c] = x1_bf;
+  const long long raw_base = ((long long)layer_kda_idx * max_seqs + seq) * (long long)rows * KDA_QKV;
+  for (int r = 0; r < rows; ++r) {
+    const long long tok_row = (long long)seq * rows + r;
+    const bf16 x_bf = qkvfg[tok_row * KDA_QKVFG + c];
+    const float x = __bfloat162float(x_bf);
+    const float acc = fmaf(w3, x, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
+    qkv_out[tok_row * KDA_QKV + c] = __float2bfloat16_rn(silu_f32(acc));
+    conv_raw_step[raw_base + (long long)r * KDA_QKV + c] = x_bf;
+    h0 = h1;
+    h1 = h2;
+    h2 = x;
+  }
 }
 
-// Commit conv1d history across all 35 KDA layers given nacc[seq] in {1, 2}.
+// Commit conv1d history across all 35 KDA layers given nacc[seq] in [1 .. rows].
 // Grid: [48, seqs, 35], Block: [256, 1, 1]
 extern "C" __global__ void kda_conv1d_commit(
-    const bf16* __restrict__ conv_raw_step, // [35, max_seqs, 2, 12288] bf16
+    const bf16* __restrict__ conv_raw_step, // [35, max_seqs, rows, 12288] bf16
     void* __restrict__ kda_state,
     const int* __restrict__ kda_lines,      // [35, max_seqs] i32
     const int* __restrict__ nacc,           // [seqs] i32
     int seqs,
+    int rows,
     int max_seqs) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const int seq = blockIdx.y;
   const int lk = blockIdx.z;
   if (c >= KDA_QKV || seq >= seqs) return;
 
-  const int n = nacc[seq];
+  int n = nacc[seq];
+  if (n < 1) n = 1;
+  if (n > rows) n = rows;
+
   const int line = kda_lines[lk * max_seqs + seq];
   bf16* hist = reinterpret_cast<bf16*>(
       reinterpret_cast<char*>(kda_state) + (long long)line * KDA_LINE_BYTES + KDA_STATE_BYTES);
-  const long long raw_base = ((long long)lk * max_seqs + seq) * 2LL * KDA_QKV;
-  const bf16 x0 = conv_raw_step[raw_base + c];
-  const bf16 x1 = conv_raw_step[raw_base + KDA_QKV + c];
+  const long long raw_base = ((long long)lk * max_seqs + seq) * (long long)rows * KDA_QKV;
 
   const bf16 h1 = hist[1 * KDA_QKV + c];
   const bf16 h2 = hist[2 * KDA_QKV + c];
-  if (n >= 2) {
-    hist[0 * KDA_QKV + c] = h2;
-    hist[1 * KDA_QKV + c] = x0;
-    hist[2 * KDA_QKV + c] = x1;
-  } else {
-    hist[0 * KDA_QKV + c] = h1;
-    hist[1 * KDA_QKV + c] = h2;
-    hist[2 * KDA_QKV + c] = x0;
+
+  // Virtual stream [h0, h1, h2, x_0, ..., x_{n-1}]; new history is indices [n, n+1, n+2].
+  bf16 out_h[3];
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    const int idx = n + t;
+    if (idx == 1) {
+      out_h[t] = h1;
+    } else if (idx == 2) {
+      out_h[t] = h2;
+    } else {
+      out_h[t] = conv_raw_step[raw_base + (long long)(idx - 3) * KDA_QKV + c];
+    }
   }
+  hist[0 * KDA_QKV + c] = out_h[0];
+  hist[1 * KDA_QKV + c] = out_h[1];
+  hist[2 * KDA_QKV + c] = out_h[2];
 }
 
 // ============================================================================
@@ -309,21 +318,24 @@ extern "C" __global__ void kda_decode_step(
   }
 }
 
-// Batched speculative verify KDA step (rows = 2 per seq).
-// Reads S_{p-1}, writes S_p back to kda_state (committed for nacc=1),
-// and writes S_{p+1} to kda_state_step1 (committed if nacc=2).
+static constexpr int KDA_MAX_VERIFY_ROWS = 8;
+
+// Batched speculative verify KDA step (rows = R per seq, 2 <= R <= 8).
+// Reads S_{p-1} ONCE, writes S_p back to kda_state (committed for nacc=1),
+// and stages S_{p+1}..S_{p+R-1} into kda_state_steps[lk][seq][0..R-2] for commit if nacc >= 2.
 // Grid: [32, seqs, 1], Block: [128, 1, 1]
 extern "C" __global__ void kda_verify_step(
-    const bf16* __restrict__ qkv,           // [seqs * 2, 12288]
-    const bf16* __restrict__ qkvfg,         // [seqs * 2, 20480]
-    const bf16* __restrict__ b_raw,         // [seqs * 2, 32]
+    const bf16* __restrict__ qkv,           // [seqs * rows, 12288]
+    const bf16* __restrict__ qkvfg,         // [seqs * rows, 20480]
+    const bf16* __restrict__ b_raw,         // [seqs * rows, 32]
     const float* __restrict__ A_log,        // [32]
     const float* __restrict__ dt_bias,      // [4096]
     void* __restrict__ kda_state,
     const int* __restrict__ kda_lines,      // [35, max_seqs]
-    float* __restrict__ kda_state_step1,    // [35, max_seqs, 32, 128, 128] fp32
-    bf16* __restrict__ out,                 // [seqs * 2, 4096]
+    float* __restrict__ kda_state_steps,    // [35, max_seqs, rows - 1, 32, 128, 128] fp32
+    bf16* __restrict__ out,                 // [seqs * rows, 4096]
     int seqs,
+    int rows,
     int layer_kda_idx,
     int max_seqs) {
   const int h = blockIdx.x;
@@ -331,19 +343,18 @@ extern "C" __global__ void kda_verify_step(
   const int tid = threadIdx.x;
   if (h >= KDA_H || seq >= seqs) return;
 
-  __shared__ float s_q[2][KDA_D];
-  __shared__ float s_k[2][KDA_D];
-  __shared__ float s_dec[2][KDA_D];
-  __shared__ float s_v[2][KDA_D];
+  __shared__ float s_q[KDA_MAX_VERIFY_ROWS][KDA_D];
+  __shared__ float s_k[KDA_MAX_VERIFY_ROWS][KDA_D];
+  __shared__ float s_dec[KDA_MAX_VERIFY_ROWS][KDA_D];
+  __shared__ float s_v[KDA_MAX_VERIFY_ROWS][KDA_D];
   __shared__ float smem_red[4];
 
   const float exp_a = expf(A_log[h]);
   const float bias_val = dt_bias[h * KDA_D + tid];
-  float beta_r[2];
+  float beta_r[KDA_MAX_VERIFY_ROWS];
 
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    const long long row = (long long)seq * 2 + r;
+  for (int r = 0; r < rows; ++r) {
+    const long long row = (long long)seq * rows + r;
     const bf16* row_qkv = qkv + row * KDA_QKV;
     const bf16* row_f = qkvfg + row * KDA_QKVFG + 3 * KDA_PROJ;
 
@@ -367,78 +378,78 @@ extern "C" __global__ void kda_verify_step(
   const int line = kda_lines[layer_kda_idx * max_seqs + seq];
   float* S0 = reinterpret_cast<float*>(
       reinterpret_cast<char*>(kda_state) + (long long)line * KDA_LINE_BYTES) + (long long)h * KDA_D * KDA_D;
-  float* S1 = kda_state_step1 + (((long long)layer_kda_idx * max_seqs + seq) * KDA_H + h) * KDA_D * KDA_D;
+  const int n_steps = rows - 1;
+  const long long step_head_stride = (long long)KDA_H * KDA_D * KDA_D;
+  float* S_steps_base = kda_state_steps +
+      (((long long)layer_kda_idx * max_seqs + seq) * n_steps) * step_head_stride +
+      (long long)h * KDA_D * KDA_D;
 
   const int lane = tid & 31;
   const int wid = tid >> 5;
   const int k0 = lane * 4;
 
-  const float4 q0 = *reinterpret_cast<const float4*>(s_q[0] + k0);
-  const float4 k0v = *reinterpret_cast<const float4*>(s_k[0] + k0);
-  const float4 d0 = *reinterpret_cast<const float4*>(s_dec[0] + k0);
-  const float4 q1 = *reinterpret_cast<const float4*>(s_q[1] + k0);
-  const float4 k1v = *reinterpret_cast<const float4*>(s_k[1] + k0);
-  const float4 d1 = *reinterpret_cast<const float4*>(s_dec[1] + k0);
-
-  bf16* out0 = out + (long long)(seq * 2 + 0) * KDA_PROJ + h * KDA_D;
-  bf16* out1 = out + (long long)(seq * 2 + 1) * KDA_PROJ + h * KDA_D;
-
   for (int v = wid; v < KDA_D; v += 4) {
     float4* sp0 = reinterpret_cast<float4*>(S0 + v * KDA_D + k0);
-    float4* sp1 = reinterpret_cast<float4*>(S1 + v * KDA_D + k0);
     float4 s4 = *sp0;
 
-    // Step 0 -> commit S_p into S0
-    s4.x *= d0.x; s4.y *= d0.y; s4.z *= d0.z; s4.w *= d0.w;
-    float pred0 = warp_sum(s4.x * k0v.x + s4.y * k0v.y + s4.z * k0v.z + s4.w * k0v.w);
-    pred0 = __shfl_sync(0xffffffffu, pred0, 0);
-    const float delta0 = beta_r[0] * (s_v[0][v] - pred0);
-    s4.x = fmaf(delta0, k0v.x, s4.x);
-    s4.y = fmaf(delta0, k0v.y, s4.y);
-    s4.z = fmaf(delta0, k0v.z, s4.z);
-    s4.w = fmaf(delta0, k0v.w, s4.w);
-    *sp0 = s4;
+    for (int r = 0; r < rows; ++r) {
+      const float4 qr = *reinterpret_cast<const float4*>(s_q[r] + k0);
+      const float4 kr = *reinterpret_cast<const float4*>(s_k[r] + k0);
+      const float4 dr = *reinterpret_cast<const float4*>(s_dec[r] + k0);
 
-    float ov0 = warp_sum(s4.x * q0.x + s4.y * q0.y + s4.z * q0.z + s4.w * q0.w);
-    if (lane == 0) out0[v] = __float2bfloat16_rn(ov0);
+      s4.x *= dr.x; s4.y *= dr.y; s4.z *= dr.z; s4.w *= dr.w;
+      float pred = warp_sum(s4.x * kr.x + s4.y * kr.y + s4.z * kr.z + s4.w * kr.w);
+      pred = __shfl_sync(0xffffffffu, pred, 0);
+      const float delta = beta_r[r] * (s_v[r][v] - pred);
+      s4.x = fmaf(delta, kr.x, s4.x);
+      s4.y = fmaf(delta, kr.y, s4.y);
+      s4.z = fmaf(delta, kr.z, s4.z);
+      s4.w = fmaf(delta, kr.w, s4.w);
 
-    // Step 1 -> stage S_{p+1} into S1
-    s4.x *= d1.x; s4.y *= d1.y; s4.z *= d1.z; s4.w *= d1.w;
-    float pred1 = warp_sum(s4.x * k1v.x + s4.y * k1v.y + s4.z * k1v.z + s4.w * k1v.w);
-    pred1 = __shfl_sync(0xffffffffu, pred1, 0);
-    const float delta1 = beta_r[1] * (s_v[1][v] - pred1);
-    s4.x = fmaf(delta1, k1v.x, s4.x);
-    s4.y = fmaf(delta1, k1v.y, s4.y);
-    s4.z = fmaf(delta1, k1v.z, s4.z);
-    s4.w = fmaf(delta1, k1v.w, s4.w);
-    *sp1 = s4;
+      if (r == 0) {
+        *sp0 = s4;
+      } else {
+        float4* spr = reinterpret_cast<float4*>(
+            S_steps_base + (long long)(r - 1) * step_head_stride + v * KDA_D + k0);
+        *spr = s4;
+      }
 
-    float ov1 = warp_sum(s4.x * q1.x + s4.y * q1.y + s4.z * q1.z + s4.w * q1.w);
-    if (lane == 0) out1[v] = __float2bfloat16_rn(ov1);
+      float ov = warp_sum(s4.x * qr.x + s4.y * qr.y + s4.z * qr.z + s4.w * qr.w);
+      if (lane == 0) {
+        bf16* out_r = out + (long long)(seq * rows + r) * KDA_PROJ + h * KDA_D;
+        out_r[v] = __float2bfloat16_rn(ov);
+      }
+    }
   }
 }
 
-// Commit KDA recurrent state across all 35 layers when nacc[seq] == 2.
+// Commit KDA recurrent state across all 35 layers when nacc[seq] >= 2.
 // Grid: [32, seqs, 35], Block: [256, 1, 1]
 extern "C" __global__ void kda_state_commit(
-    const float* __restrict__ kda_state_step1, // [35, max_seqs, 32, 128, 128] fp32
+    const float* __restrict__ kda_state_steps, // [35, max_seqs, rows - 1, 32, 128, 128] fp32
     void* __restrict__ kda_state,
     const int* __restrict__ kda_lines,         // [35, max_seqs]
     const int* __restrict__ nacc,              // [seqs]
     int seqs,
+    int rows,
     int max_seqs) {
   const int h = blockIdx.x;
   const int seq = blockIdx.y;
   const int lk = blockIdx.z;
   if (h >= KDA_H || seq >= seqs) return;
-  if (nacc[seq] < 2) return;
+  int n = nacc[seq];
+  if (n < 2) return;
+  if (n > rows) n = rows;
+  const int step_idx = n - 2; // 0 for nacc=2, 1 for nacc=3, ..., rows-2 for nacc=rows
+  const int n_steps = rows - 1;
 
   const int line = kda_lines[lk * max_seqs + seq];
   float4* dst = reinterpret_cast<float4*>(
       reinterpret_cast<float*>(reinterpret_cast<char*>(kda_state) + (long long)line * KDA_LINE_BYTES) +
       (long long)h * KDA_D * KDA_D);
   const float4* src = reinterpret_cast<const float4*>(
-      kda_state_step1 + (((long long)lk * max_seqs + seq) * KDA_H + h) * KDA_D * KDA_D);
+      kda_state_steps +
+      ((((long long)lk * max_seqs + seq) * n_steps + step_idx) * KDA_H + h) * KDA_D * KDA_D);
 
   // 128 * 128 floats = 4096 float4s
   for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
