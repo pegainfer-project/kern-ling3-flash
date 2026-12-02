@@ -423,8 +423,9 @@ def build_manifest(
     for mod in (
         "ops_basic",
         "fp8_gemv",
-        "fp8_act_quant_128",
-        "fp8_w8a8_block128_gemm",
+        "fp8_act_quant_128_bm32",
+        "fp8_w8a8_block128_gemm_64x128_ev",
+        "fp8_w8a8_block128_gemm_64x128_lg",
         "kda_ops",
         "mla_ops",
         "moe_mxfp4",
@@ -433,8 +434,15 @@ def build_manifest(
     ):
         mb.module_from_index(mod, build_index)
 
-    triton_quant_smem = int(build_index["modules"]["fp8_act_quant_128"].get("shared_mem", 128))
-    triton_gemm_smem = int(build_index["modules"]["fp8_w8a8_block128_gemm"].get("shared_mem", 16384))
+    triton_quant_rec = build_index["modules"]["fp8_act_quant_128_bm32"]
+    triton_quant_entry = str(triton_quant_rec.get("entry", "fp8_act_quant_128_vec"))
+    triton_quant_smem = int(triton_quant_rec.get("shared_mem", 128))
+    triton_gemm_ev_rec = build_index["modules"]["fp8_w8a8_block128_gemm_64x128_ev"]
+    triton_gemm_ev_entry = str(triton_gemm_ev_rec.get("entry", "fp8_w8a8_block128_gemm_swizzled"))
+    triton_gemm_ev_smem = int(triton_gemm_ev_rec.get("shared_mem", 49152))
+    triton_gemm_lg_rec = build_index["modules"]["fp8_w8a8_block128_gemm_64x128_lg"]
+    triton_gemm_lg_entry = str(triton_gemm_lg_rec.get("entry", "fp8_w8a8_block128_gemm_swizzled"))
+    triton_gemm_lg_smem = int(triton_gemm_lg_rec.get("shared_mem", 49152))
 
     # ------------------------------------------------------------------------
     # 6. Ops
@@ -570,9 +578,9 @@ def build_manifest(
             [
                 *_fp8_gemv_launches("tokens", N_out, with_params=True, max_m=32),
                 {
-                    "module": "fp8_act_quant_128",
-                    "entry": "fp8_act_quant_128",
-                    "grid": [_ceil_div("tokens", 16), K_in // 128, 1],
+                    "module": "fp8_act_quant_128_bm32",
+                    "entry": triton_quant_entry,
+                    "grid": [_ceil_div("tokens", 32), K_in // 128, 1],
                     "block": [128, 1, 1],
                     "shared_mem": triton_quant_smem,
                     "when": {"var": "tokens", "min": 33},
@@ -580,12 +588,22 @@ def build_manifest(
                     "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 8}, {"i64": 0}, {"i64": 0}],
                 },
                 {
-                    "module": "fp8_w8a8_block128_gemm",
-                    "entry": "fp8_w8a8_block128_gemm",
-                    "grid": [_ceil_div("tokens", 64), (N_out + 63) // 64, 1],
-                    "block": [256, 1, 1],
-                    "shared_mem": triton_gemm_smem,
-                    "when": {"var": "tokens", "min": 33},
+                    "module": "fp8_w8a8_block128_gemm_64x128_ev",
+                    "entry": triton_gemm_ev_entry,
+                    "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
+                    "block": [128, 1, 1],
+                    "shared_mem": triton_gemm_ev_smem,
+                    "when": {"var": "tokens", "min": 33, "max": 512},
+                    "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
+                    "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
+                },
+                {
+                    "module": "fp8_w8a8_block128_gemm_64x128_lg",
+                    "entry": triton_gemm_lg_entry,
+                    "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
+                    "block": [128, 1, 1],
+                    "shared_mem": triton_gemm_lg_smem,
+                    "when": {"var": "tokens", "min": 513},
                     "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
                     "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
                 },
