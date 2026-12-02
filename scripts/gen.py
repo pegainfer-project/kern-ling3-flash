@@ -774,25 +774,87 @@ def build_manifest(
         grid_y = _clamp(_mul(rv, top_k), 0, num_experts)
         mb.op(
             f"moe_route_{rv}",
-            ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "i32"],
-            [{"module": "moe_mxfp4", "entry": "moe_route_noaux_tc", "grid": [rv, 1, 1], "block": [256, 1, 1]}],
-        )
-        mb.op(
-            f"moe_bucket_scan_{rv}",
-            ["in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
-            [{"module": "moe_mxfp4", "entry": "moe_bucket_scan", "grid": [1, 1, 1], "block": [512, 1, 1]}],
-        )
-        mb.op(
-            f"moe_bucket_scatter_{rv}",
-            ["in buffer<i32>", "inout buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
-            [{"module": "moe_mxfp4", "entry": "moe_bucket_scatter", "grid": [_ceil_div(_mul(rv, top_k), 256), 1, 1], "block": [256, 1, 1], "pdl": True}],
+            [
+                "in buffer<f32>",   # 0: router_scores
+                "in buffer<f32>",   # 1: gate_bias
+                "out buffer<i32>",  # 2: topk_ids
+                "out buffer<f32>",  # 3: topk_weights
+                "out buffer<i32>",  # 4: expert_offsets
+                "out buffer<i32>",  # 5: expert_write_pos
+                "out buffer<i32>",  # 6: active_experts
+                "out buffer<i32>",  # 7: sorted_tok_idx
+                "out buffer<i32>",  # 8: sorted_orig_slot
+                "i32",              # 9: T
+            ],
+            [
+                {
+                    "module": "moe_mxfp4",
+                    "entry": "moe_route_bucket_m1",
+                    "grid": [1, 1, 1],
+                    "block": [256, 1, 1],
+                    "when": {"var": rv, "max": 1},
+                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}],
+                },
+                {
+                    "module": "moe_mxfp4",
+                    "entry": "moe_route_noaux_tc_v2",
+                    "grid": [rv, 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "when": {"var": rv, "min": 2, "max": 64},
+                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "i32"],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 9}],
+                },
+                {
+                    "module": "moe_mxfp4",
+                    "entry": "moe_bucket_scan_scatter_fused",
+                    "grid": [1, 1, 1],
+                    "block": [512, 1, 1],
+                    "pdl": True,
+                    "when": {"var": rv, "min": 2, "max": 64},
+                    "params": ["in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+                    "args": [{"param": 2}, {"param": 4}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}],
+                },
+                {
+                    "module": "moe_mxfp4",
+                    "entry": "moe_route_noaux_tc_v2",
+                    "grid": [rv, 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "when": {"var": rv, "min": 65},
+                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "i32"],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 9}],
+                },
+                {
+                    "module": "moe_mxfp4",
+                    "entry": "moe_bucket_scan_v2",
+                    "grid": [1, 1, 1],
+                    "block": [512, 1, 1],
+                    "pdl": True,
+                    "when": {"var": rv, "min": 65},
+                    "params": ["in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+                    "args": [{"param": 2}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 9}],
+                },
+                {
+                    "module": "moe_mxfp4",
+                    "entry": "moe_bucket_scatter_v2",
+                    "grid": [_ceil_div(_mul(rv, top_k), 256), 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "when": {"var": rv, "min": 65},
+                    "params": ["in buffer<i32>", "inout buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+                    "args": [{"param": 2}, {"param": 5}, {"param": 7}, {"param": 8}, {"param": 9}],
+                },
+            ],
         )
         mb.op(
             f"moe_gate_up_swiglu_{rv}",
             ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "f32"],
             [
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v2", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 7}},
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v3", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 8}},
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v2", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "when": {"var": rv, "max": 7}},
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v3", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "when": {"var": rv, "min": 8, "max": 63}},
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v4_nr2_bm6", "grid": [moe_inter // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 64}},
             ],
         )
         mb.op(
@@ -801,13 +863,17 @@ def build_manifest(
             [
                 {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v2", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 7}},
                 {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v3_nr2", "grid": [H // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 8, "max": 64}},
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v3_nr4", "grid": [H // 64, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 65}},
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v3_nr4", "grid": [H // 64, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 65, "max": 512}},
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v4_nr4_bm8", "grid": [H // 64, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 513}},
             ],
         )
         mb.op(
             f"moe_combine_add_{rv}",
             ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<bf16>", "i32"],
-            [{"module": "moe_mxfp4", "entry": "moe_combine_add_residual", "grid": [rv, H // 256, 1], "block": [256, 1, 1]}],
+            [
+                {"module": "moe_mxfp4", "entry": "moe_combine_add_residual_pdl", "grid": [rv, H // 256, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "max": 32}},
+                {"module": "moe_mxfp4", "entry": "moe_combine_add_residual_v2", "grid": [rv, 1, 1], "block": [320, 1, 1], "pdl": True, "when": {"var": rv, "min": 33}},
+            ],
         )
 
     # Sampling ops
@@ -918,15 +984,13 @@ def build_manifest(
         exp_lim = float(expert_swiglu_limits[L]) if L < len(expert_swiglu_limits) else 0.0
         sh_lim = float(share_swiglu_limits[L]) if L < len(share_swiglu_limits) else 0.0
 
-        # Router (FP32) + noaux_tc + bucket prep
+        # Router (FP32) + fused noaux_tc + bucket prep (PDL)
         call(calls, f"{prefix}.router_mm", "gemm_bf16_f32",
              [_b(norm_buf), _b(f"l{L}.moe.gate_w"), _b("router_scores"), _v(rv), _i32(num_experts), _i32(H)])
         call(calls, f"{prefix}.route", f"moe_route_{rv}",
-             [_b("router_scores"), _b(f"l{L}.moe.gate_bias"), _b("topk_ids"), _b("topk_weights"), _v(rv)])
-        call(calls, f"{prefix}.bscan", f"moe_bucket_scan_{rv}",
-             [_b("topk_ids"), _b("expert_offsets"), _b("expert_write_pos"), _b("active_experts"), _v(rv)])
-        call(calls, f"{prefix}.bscatter", f"moe_bucket_scatter_{rv}",
-             [_b("topk_ids"), _b("expert_write_pos"), _b("sorted_tok_idx"), _b("sorted_orig_slot"), _v(rv)])
+             [_b("router_scores"), _b(f"l{L}.moe.gate_bias"), _b("topk_ids"), _b("topk_weights"),
+              _b("expert_offsets"), _b("expert_write_pos"), _b("active_experts"),
+              _b("sorted_tok_idx"), _b("sorted_orig_slot"), _v(rv)])
 
         # Routed MXFP4 experts (GEMM1+SwiGLU -> GEMM2)
         call(calls, f"{prefix}.mxfp4_gu", f"moe_gate_up_swiglu_{rv}",
