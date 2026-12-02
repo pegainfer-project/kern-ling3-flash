@@ -1,17 +1,37 @@
-# Primary `kern bench` workload sweep.
-# Replace with traffic-weighted shapes matching your deployment target
-# (or generate directly from a server trace via `kern workload`).
-samples = 16
+# Primary `kern bench` workload sweep for Ling-3.0-flash-fp4 on NVIDIA GB10 (sm_121a).
+# Weights are balanced across three deployment regimes so low-concurrency interactive
+# latency (including MTP k=1/k=3) is not drowned out by multi-second prefill chunks,
+# while `samples = 12` keeps ABBA `kern-optimize` landing gates fast (prefill CV <= 0.2%).
+#   1. Interactive low-concurrency decode & MTP (groups=1,2; rows=1,2,4)
+#   2. Multi-agent / batch serving throughput (groups=4,8,16; rows=1,2 + g=4,r=4)
+#   3. Long-context agentic prefill TTFT (chunk=512,2048; context=0,8192)
+samples = 12
 seed = 24301
 
+# Interactive single-user / light-concurrency latency (headline GB10 experience)
 [[sweep]]
-groups = [1, 4, 8, 16]
+groups = [1, 2]
+rows = [1, 2, 4]
+context = [1024, 4096]
+weight = 20
+
+# Medium / high-concurrency continuous-batching throughput
+[[sweep]]
+groups = [4, 8, 16]
 rows = [1, 2]
 context = [1024, 4096]
-weight = 4
+weight = 6
 
+# Light-batch MTP k=3 verification point
+[[sweep]]
+groups = [4]
+rows = [4]
+context = [1024, 4096]
+weight = 8
+
+# Prefill TTFT (short & long context)
 [[sweep]]
 groups = [1]
 chunk = [512, 2048]
-context = [0, 4096]
+context = [0, 8192]
 weight = 1
