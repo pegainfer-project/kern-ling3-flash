@@ -182,24 +182,46 @@ def build_cuda_module(
             inc_dirs.append(ROOT / p)
             inc_flags.append(f"-I{p}")
 
+    out_ptx = build_dir / f"{name}.ptx"
     out_cubin = build_dir / f"{name}.cubin"
     ptxas_log = build_dir / f"{name}.ptxas.log"
-    cmd = [
+    ptx_cmd = [
         nvcc,
         *flags,
         f"-arch={arch}",
-        "-cubin",
-        "-Xptxas=-v",
+        "-ptx",
         "-Xcicc",
         f"--orig_src_path_name,{rel_src}",
         *inc_flags,
         "-o",
-        str(out_cubin.relative_to(ROOT)),
+        str(out_ptx.relative_to(ROOT)),
         rel_src,
+    ]
+    asm_flags: list[str] = []
+    i = 0
+    while i < len(flags):
+        fl = flags[i]
+        if fl in ("-lineinfo", "-G") or fl.startswith(("-O", "--maxrregcount", "-maxrregcount")):
+            asm_flags.append(fl)
+        elif fl in ("-Xptxas", "--ptxas-options") and i + 1 < len(flags):
+            asm_flags.extend([fl, flags[i + 1]])
+            i += 1
+        elif fl.startswith(("-Xptxas=", "--ptxas-options=")):
+            asm_flags.append(fl)
+        i += 1
+    cubin_cmd = [
+        nvcc,
+        *asm_flags,
+        f"-arch={arch}",
+        "-cubin",
+        "-Xptxas=-v",
+        "-o",
+        str(out_cubin.relative_to(ROOT)),
+        str(out_ptx.relative_to(ROOT)),
     ]
     probe_rel = entry.get("probe")
     probe_path = (ROOT / probe_rel) if probe_rel else None
-    fp = input_fingerprint(src_path, arch, cmd, inc_dirs, probe_path)
+    fp = input_fingerprint(src_path, arch, ptx_cmd + cubin_cmd, inc_dirs, probe_path)
 
     prev = prev_index.get(name)
     if (
@@ -214,11 +236,31 @@ def build_cuda_module(
         record["artifact"] = str(staged.relative_to(ROOT))
         return name, record
 
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-    ptxas_log.write_text(proc.stderr)
-    if proc.returncode != 0:
+    proc1 = subprocess.run(ptx_cmd, cwd=ROOT, capture_output=True, text=True)
+    if proc1.returncode != 0:
+        ptxas_log.write_text(proc1.stderr)
         raise RuntimeError(
-            f"nvcc failed for {name}:\n{proc.stdout}\n{proc.stderr}"
+            f"nvcc -ptx failed for {name}:\n{proc1.stdout}\n{proc1.stderr}"
+        )
+
+    # Strip absolute repo-root prefixes from PTX `.file` directives so `-lineinfo`
+    # cubin hashes never depend on the clone / worktree directory path.
+    root_prefix = str(ROOT.resolve()) + "/"
+    ptx_text = out_ptx.read_text(encoding="utf-8", errors="surrogateescape")
+    ptx_clean = re.sub(
+        r'^([ \t]*\.file[ \t]+\d+[ \t]+")' + re.escape(root_prefix),
+        r"\1",
+        ptx_text,
+        flags=re.MULTILINE,
+    )
+    if ptx_clean != ptx_text:
+        out_ptx.write_text(ptx_clean, encoding="utf-8", errors="surrogateescape")
+
+    proc2 = subprocess.run(cubin_cmd, cwd=ROOT, capture_output=True, text=True)
+    ptxas_log.write_text(proc1.stderr + proc2.stderr)
+    if proc2.returncode != 0:
+        raise RuntimeError(
+            f"nvcc -cubin failed for {name}:\n{proc2.stdout}\n{proc2.stderr}"
         )
 
     abi_meta: dict[str, Any] = {}

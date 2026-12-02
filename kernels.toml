@@ -26,43 +26,43 @@ cutlass = ["third_party/cutlass/include", "third_party/cutlass/tools/util/includ
 humming = ["third_party/humming/humming/include"]
 
 [kernels.ops_basic]
-sha256 = { sm_121a = "616f02e2643270c5cc0f92eff7f5fba3a2b59a37e2513e8f5d60619eff7d2918" }
+sha256 = { sm_121a = "dd2128d81f689cfe9f5480a5eef89705b27b0ac889a347c2c4980bcd70efe842" }
 source = "source/ops_basic.cu"
 flags = "plain"
 includes = []
 
 [kernels.fp8_gemv]
-sha256 = { sm_121a = "9034db135b91141bdf40ce69eac02675569704ee7fedba819445295d8f6c8b30" }
+sha256 = { sm_121a = "eb688af83e8a09129dd1faa796c4b201b8232c31950e6cb45223aa6666e51a6a" }
 source = "source/fp8_gemv.cu"
 flags = "plain"
 includes = []
 
 [kernels.kda_ops]
-sha256 = { sm_121a = "0dbd294521351c90f71690ab13e77f1cbc80c0ef6828eb899a8890d2b2896dc7" }
+sha256 = { sm_121a = "70c7f54ad0cfc3775624158f763ffd965fdce464024914c0470651147c6de76b" }
 source = "source/kda_ops.cu"
 flags = "plain"
 includes = []
 
 [kernels.mla_ops]
-sha256 = { sm_121a = "738dce2f1e42b15244d15f4fcceda43f47de6576b027e23a936fa37de95872e5" }
+sha256 = { sm_121a = "dccdfe99fa4104d0361f016f5adbeeebe717dddd363651f641d1312a65b2b6e8" }
 source = "source/mla_ops.cu"
 flags = "plain"
 includes = []
 
 [kernels.moe_mxfp4]
-sha256 = { sm_121a = "c07edfea5715a0eb5e60463a03e997834b0696eb4d833ff4999e06cc1c17fec8" }
+sha256 = { sm_121a = "c38000fa0253d34ce6e2c0e5fbe0d564381fcd3e30f3183e237d3ef026276f2d" }
 source = "source/moe_mxfp4.cu"
 flags = "plain"
 includes = []
 
 [kernels.sampling]
-sha256 = { sm_121a = "331382f404d556df2e3f769756d19063ef63163071186c34077bdb5bf0695109" }
+sha256 = { sm_121a = "05c0ef2f2244c8ae0f09b3c602a4ca6aa8018e2655177bb9521d56cc0f84b1ff" }
 source = "source/sampling.cu"
 flags = "plain"
 includes = []
 
 [kernels.spec_mtp]
-sha256 = { sm_121a = "d757634783b54c174764cad27e744ce3f71f7722a97900a5f665c6de15d46247" }
+sha256 = { sm_121a = "2b6420e677b65593f0961fc8d2a19c8c37eaf26554820ca5d2eda412d2caa1aa" }
 source = "source/spec_mtp.cu"
 flags = "plain"
 includes = []
