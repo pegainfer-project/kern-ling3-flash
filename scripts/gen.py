@@ -502,8 +502,47 @@ def build_manifest(
     )
 
     # FP8 block128 UE8M0 linear ops:
-    # - row_var="tokens": W8A16 CUDA GEMV when tokens <= 32, Triton W8A8 GEMM when tokens >= 33
-    # - row_var="seqs"  : W8A16 CUDA GEMV (always seqs <= 16)
+    # - row_var="tokens": bit-exact single-pass SM121 W8A16 GEMV when tokens <= 32,
+    #   Triton W8A8 GEMM when tokens >= 33
+    # - row_var="seqs"  : bit-exact single-pass SM121 W8A16 GEMV (always seqs <= 16)
+    fp8_gemv_params = ["in buffer<bf16>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32"]
+    fp8_gemv_args = [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}]
+
+    def _fp8_gemv_launches(rv: str, N_out: int, with_params: bool, max_m: int) -> list[dict[str, Any]]:
+        g8 = (N_out + 7) // 8
+        specs: list[tuple[str, int, dict[str, Any]]] = [
+            ("fp8_block128_gemv_m1_bf16", 256, {"var": rv, "max": 1}),
+            ("fp8_block128_gemv_m2_bf16", 256, {"var": rv, "min": 2, "max": 2}),
+            ("fp8_block128_gemv_var8_bf16", 256, {"var": rv, "min": 3, "max": 3}),
+            ("fp8_block128_gemv_m4_bf16", 256, {"var": rv, "min": 4, "max": 4}),
+            ("fp8_block128_gemv_var8_bf16", 256, {"var": rv, "min": 5, "max": 7}),
+            ("fp8_block128_gemv_m8_bf16", 128, {"var": rv, "min": 8, "max": 8}),
+            ("fp8_block128_gemv_var16_bf16", 256, {"var": rv, "min": 9, "max": 15}),
+        ]
+        if max_m <= 16:
+            specs.append(("fp8_block128_gemv_m16_bf16", 128, {"var": rv, "min": 16}))
+        else:
+            specs.extend([
+                ("fp8_block128_gemv_m16_bf16", 128, {"var": rv, "min": 16, "max": 16}),
+                ("fp8_block128_gemv_var32_bf16", 256, {"var": rv, "min": 17, "max": 31}),
+                ("fp8_block128_gemv_m32_bf16", 128, {"var": rv, "min": 32, "max": 32}),
+            ])
+        out: list[dict[str, Any]] = []
+        for entry, blk, when in specs:
+            rec: dict[str, Any] = {
+                "module": "fp8_gemv",
+                "entry": entry,
+                "grid": [g8, 1, 1],
+                "block": [blk, 1, 1],
+                "pdl": True,
+                "when": when,
+            }
+            if with_params:
+                rec["params"] = fp8_gemv_params
+                rec["args"] = fp8_gemv_args
+            out.append(rec)
+        return out
+
     fp8_shapes_tokens = [
         (20480, 2560),
         (2560, 4096),
@@ -529,15 +568,7 @@ def build_manifest(
                 "i32",                  # 8: K
             ],
             [
-                {
-                    "module": "fp8_gemv",
-                    "entry": "fp8_block128_gemv_bf16",
-                    "grid": [(N_out + 7) // 8, _ceil_div("tokens", 8), 1],
-                    "block": [256, 1, 1],
-                    "when": {"var": "tokens", "max": 32},
-                    "params": ["in buffer<bf16>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32"],
-                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}],
-                },
+                *_fp8_gemv_launches("tokens", N_out, with_params=True, max_m=32),
                 {
                     "module": "fp8_act_quant_128",
                     "entry": "fp8_act_quant_128",
@@ -571,15 +602,8 @@ def build_manifest(
     for N_out, K_in in fp8_shapes_seqs:
         mb.op(
             f"fp8_mm_{N_out}x{K_in}_seqs",
-            ["in buffer<bf16>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32"],
-            [
-                {
-                    "module": "fp8_gemv",
-                    "entry": "fp8_block128_gemv_bf16",
-                    "grid": [(N_out + 7) // 8, _ceil_div("seqs", 8), 1],
-                    "block": [256, 1, 1],
-                }
-            ],
+            fp8_gemv_params,
+            _fp8_gemv_launches("seqs", N_out, with_params=False, max_m=16),
         )
 
     # KDA ops

@@ -32,7 +32,7 @@ flags = "plain"
 includes = []
 
 [kernels.fp8_gemv]
-sha256 = { sm_121a = "eb688af83e8a09129dd1faa796c4b201b8232c31950e6cb45223aa6666e51a6a" }
+sha256 = { sm_121a = "0eb14d2d260a5fdc70a9d700dc47eed6e6bfd4423a8c5f8d0e8406b0d0b46e0a" }
 source = "source/fp8_gemv.cu"
 flags = "plain"
 includes = []
@@ -50,7 +50,7 @@ flags = "plain"
 includes = []
 
 [kernels.moe_mxfp4]
-sha256 = { sm_121a = "c38000fa0253d34ce6e2c0e5fbe0d564381fcd3e30f3183e237d3ef026276f2d" }
+sha256 = { sm_121a = "3b0725b500435fd20b03e36816cb915d3e304505604e251269d1fe33455eefed" }
 source = "source/moe_mxfp4.cu"
 flags = "plain"
 includes = []
