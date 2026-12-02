@@ -411,6 +411,16 @@ def build_base_specs() -> dict[str, Any]:
         "per_scenario": True,
         "is_fusable_glue": False,
     }
+    ops["lm_head_bf16_f32"] = {
+        "op_class": "gemm",
+        "dtype": "bf16",
+        "bytes_read": f"groups * 2560 * 2 + {V} * 2560 * 2",
+        "bytes_write": f"groups * {V} * 4",
+        "flops": f"2 * groups * {V} * 2560",
+        "mma_m": "groups",
+        "per_scenario": True,
+        "is_fusable_glue": False,
+    }
     ops["gemm_bf16"] = {
         "op_class": "gemm",
         "dtype": "bf16",
@@ -470,14 +480,14 @@ def populate_by_scenario_from_manifest(
         by_op: dict[str, dict[str, float]] = {}
         for c in prog.get("calls", []):
             op = c["op"]
-            if op not in ("gemm_bf16", "gemm_bf16_f32"):
+            if op not in ("gemm_bf16", "gemm_bf16_f32", "lm_head_bf16_f32"):
                 continue
             args = c["args"]
             # Signature: [A, B, C, M, N, K]
             M = _resolve_arg(args[3], vmap)
             N = _resolve_arg(args[4], vmap)
             K = _resolve_arg(args[5], vmap)
-            out_elem = 4 if op == "gemm_bf16_f32" else 2
+            out_elem = 4 if op in ("gemm_bf16_f32", "lm_head_bf16_f32") else 2
             br = M * K * 2 + N * K * 2
             bw = M * N * out_elem
             fl = 2 * M * N * K

@@ -37,6 +37,12 @@ source = "source/fp8_gemv.cu"
 flags = "plain"
 includes = []
 
+[kernels.bf16_gemm]
+sha256 = { sm_121a = "5baa23986e14a2f56c022b6f4da32b606c969042a508fae5b73959773aa17d28" }
+source = "source/bf16_gemm.cu"
+flags = "plain"
+includes = []
+
 [kernels.kda_ops]
 sha256 = { sm_121a = "70c7f54ad0cfc3775624158f763ffd965fdce464024914c0470651147c6de76b" }
 source = "source/kda_ops.cu"
