@@ -414,6 +414,146 @@ def test_kda_prefill_decode_verify_commit():
     torch.testing.assert_close(sc_f, sa_f, atol=1e-5, rtol=1e-5)
 
 
+def test_kda_v2_bit_exact():
+    torch.manual_seed(2027)
+    max_seqs = 4
+    line_bytes = 2170880
+    eps = 1e-6
+
+    conv_w = torch.randn(12288, 4, device="cuda", dtype=torch.bfloat16) * 0.25
+    A_log = torch.randn(32, device="cuda", dtype=torch.float32) * 0.2
+    dt_bias = torch.randn(4096, device="cuda", dtype=torch.float32) * 0.5
+    o_norm_w = torch.randn(128, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+
+    def _rand_kda_state():
+        st = torch.empty(max_seqs * line_bytes, device="cuda", dtype=torch.uint8)
+        for s in range(max_seqs):
+            base = s * line_bytes
+            st[base:base + 2097152].view(torch.float32).copy_(
+                torch.randn(32 * 128 * 128, device="cuda", dtype=torch.float32) * 0.1
+            )
+            st[base + 2097152:base + line_bytes].view(torch.bfloat16).copy_(
+                torch.randn(3 * 12288, device="cuda", dtype=torch.bfloat16) * 0.4
+            )
+        return st
+
+    # 1) Prefill v2 (conv1d_prefill_vec + save_hist + recurrent_prefill_qw8_fused) vs baseline + kda_o_norm_bf16
+    # Test T=1 (edge), T=2 (edge), T=73 (crosses BT=16 & 64-tok tiles), both reset=True and reset=False!
+    lines = torch.zeros(35, max_seqs, device="cuda", dtype=torch.int32)
+    for s in range(max_seqs):
+        lines[0, s] = s
+    for start_pos, T in [(0, 1), (1, 2), (0, 73), (50, 35)]:
+        qkvfg = torch.randn(T, 20480, device="cuda", dtype=torch.bfloat16) * 0.4
+        b_raw = torch.randn(T, 32, device="cuda", dtype=torch.bfloat16) * 0.6
+        positions = torch.arange(start_pos, start_pos + T, device="cuda", dtype=torch.int64)
+
+        state_base = _rand_kda_state()
+        state_v2 = state_base.clone()
+
+        qkv_base = torch.empty(T, 12288, device="cuda", dtype=torch.bfloat16)
+        o_raw_base = torch.empty(T, 4096, device="cuda", dtype=torch.bfloat16)
+        o_norm_base = torch.empty(T, 4096, device="cuda", dtype=torch.bfloat16)
+        launch("kda_ops", "kda_conv1d_prefill", (48, 1, 1), (256, 1, 1),
+               [qkvfg, conv_w, state_base, lines, positions, qkv_base, ("i32", T), ("i32", 0), ("i32", max_seqs)])
+        launch("kda_ops", "kda_recurrent_prefill", (32, 16, 1), (128, 1, 1),
+               [qkv_base, qkvfg, b_raw, A_log, dt_bias, state_base, lines, positions, o_raw_base,
+                ("i32", T), ("i32", 0), ("i32", max_seqs)])
+        launch("ops_basic", "kda_o_norm_bf16", (T, 32, 1), (128, 1, 1),
+               [o_raw_base, qkvfg, o_norm_w, o_norm_base,
+                ("i32", T), ("i32", 32), ("i32", 20480), ("i32", 16384), ("f32", eps)])
+
+        qkv_v2 = torch.empty(T, 12288, device="cuda", dtype=torch.bfloat16)
+        o_norm_v2 = torch.empty(T, 4096, device="cuda", dtype=torch.bfloat16)
+        launch("kda_ops", "kda_conv1d_prefill_vec", (12, _cdiv(T, 64), 1), (128, 1, 1),
+               [qkvfg, conv_w, state_v2, lines, positions, qkv_v2, ("i32", T), ("i32", 0), ("i32", max_seqs)])
+        launch("kda_ops", "kda_conv1d_prefill_save_hist", (12, 1, 1), (128, 1, 1),
+               [qkvfg, state_v2, lines, positions, ("i32", T), ("i32", 0), ("i32", max_seqs)])
+        launch("kda_ops", "kda_recurrent_prefill_qw8_fused", (32, 1, 1), (512, 1, 1),
+               [qkv_v2, qkvfg, b_raw, A_log, dt_bias, o_norm_w, state_v2, lines, positions, o_norm_v2,
+                ("i32", T), ("i32", 0), ("i32", max_seqs), ("f32", eps)])
+
+        qkv_diffs = (qkv_base.view(torch.int16) != qkv_v2.view(torch.int16)).sum().item()
+        out_diffs = (o_norm_base.view(torch.int16) != o_norm_v2.view(torch.int16)).sum().item()
+        st_diffs = (state_base != state_v2).sum().item()
+        assert qkv_diffs == 0 and out_diffs == 0 and st_diffs == 0, (
+            f"prefill start={start_pos} T={T}: qkv_diffs={qkv_diffs}, out_diffs={out_diffs}, st_diffs={st_diffs}"
+        )
+
+    # 2) Decode v2 (kda_decode_fused) vs baseline conv1d_decode + decode_step + o_norm (multi-seq!)
+    nseqs = 3
+    qkvfg_d = torch.randn(nseqs, 20480, device="cuda", dtype=torch.bfloat16) * 0.4
+    b_d = torch.randn(nseqs, 32, device="cuda", dtype=torch.bfloat16) * 0.6
+    state_d_base = _rand_kda_state()
+    state_d_v2 = state_d_base.clone()
+
+    qkv_db = torch.empty(nseqs, 12288, device="cuda", dtype=torch.bfloat16)
+    o_raw_db = torch.empty(nseqs, 4096, device="cuda", dtype=torch.bfloat16)
+    o_norm_db = torch.empty(nseqs, 4096, device="cuda", dtype=torch.bfloat16)
+    launch("kda_ops", "kda_conv1d_decode", (48, nseqs, 1), (256, 1, 1),
+           [qkvfg_d, conv_w, state_d_base, lines, qkv_db, ("i32", nseqs), ("i32", 0), ("i32", max_seqs)])
+    launch("kda_ops", "kda_decode_step", (32, nseqs, 1), (128, 1, 1),
+           [qkv_db, qkvfg_d, b_d, A_log, dt_bias, state_d_base, lines, o_raw_db,
+            ("i32", nseqs), ("i32", 0), ("i32", max_seqs)])
+    launch("ops_basic", "kda_o_norm_bf16", (nseqs, 32, 1), (128, 1, 1),
+           [o_raw_db, qkvfg_d, o_norm_w, o_norm_db,
+            ("i32", nseqs), ("i32", 32), ("i32", 20480), ("i32", 16384), ("f32", eps)])
+
+    o_norm_dv = torch.empty(nseqs, 4096, device="cuda", dtype=torch.bfloat16)
+    launch("kda_ops", "kda_decode_fused", (32, nseqs, 1), (256, 1, 1),
+           [qkvfg_d, conv_w, b_d, A_log, dt_bias, o_norm_w, state_d_v2, lines, o_norm_dv,
+            ("i32", nseqs), ("i32", 0), ("i32", max_seqs), ("f32", eps)])
+    assert (o_norm_db.view(torch.int16) != o_norm_dv.view(torch.int16)).sum().item() == 0
+    assert (state_d_base != state_d_v2).sum().item() == 0
+
+    # 3) Verify + Commit v2 (kda_verify_fused + kda_conv1d_commit_vec + kda_state_commit_replay)
+    # Test both rows=2 (nacc=[1,2,1]) and rows=4 (nacc=[1,2,3,4]) across all 4 sequences!
+    for rows, nacc_vals in [(2, [1, 2, 1, 2]), (4, [1, 2, 3, 4])]:
+        nseqs_v = len(nacc_vals)
+        qkvfg_v = torch.randn(nseqs_v * rows, 20480, device="cuda", dtype=torch.bfloat16) * 0.4
+        b_v = torch.randn(nseqs_v * rows, 32, device="cuda", dtype=torch.bfloat16) * 0.6
+        nacc = torch.tensor(nacc_vals, device="cuda", dtype=torch.int32)
+
+        # Test layer lk=0 with lines[lk, s] = s (only layer 0 committed via grid z=1 or use 1 layer?
+        # Wait: commit kernels launch grid z=35! Map all 35 layers to valid line indices [0..3],
+        # and only verify layer 0 -> set lines[:, s] = s and allocate 4 lines, OR test lk=0 with grid z=1!)
+        state_vb = _rand_kda_state()
+        state_vv = state_vb.clone()
+        conv_raw_b = torch.empty(1, max_seqs, rows, 12288, device="cuda", dtype=torch.bfloat16)
+        conv_raw_v = torch.empty_like(conv_raw_b)
+        s_steps = torch.empty(1, max_seqs, rows - 1, 32, 128, 128, device="cuda", dtype=torch.float32)
+        replay = torch.empty(1, max_seqs, rows - 1, 32, 388, device="cuda", dtype=torch.float32)
+
+        qkv_vb = torch.empty(nseqs_v * rows, 12288, device="cuda", dtype=torch.bfloat16)
+        o_raw_vb = torch.empty(nseqs_v * rows, 4096, device="cuda", dtype=torch.bfloat16)
+        o_norm_vb = torch.empty(nseqs_v * rows, 4096, device="cuda", dtype=torch.bfloat16)
+        launch("kda_ops", "kda_conv1d_verify", (48, nseqs_v, 1), (256, 1, 1),
+               [qkvfg_v, conv_w, state_vb, lines, qkv_vb, conv_raw_b,
+                ("i32", nseqs_v), ("i32", rows), ("i32", 0), ("i32", max_seqs)])
+        launch("kda_ops", "kda_verify_step", (32, nseqs_v, 1), (128, 1, 1),
+               [qkv_vb, qkvfg_v, b_v, A_log, dt_bias, state_vb, lines, s_steps, o_raw_vb,
+                ("i32", nseqs_v), ("i32", rows), ("i32", 0), ("i32", max_seqs)])
+        launch("ops_basic", "kda_o_norm_bf16", (nseqs_v * rows, 32, 1), (128, 1, 1),
+               [o_raw_vb, qkvfg_v, o_norm_w, o_norm_vb,
+                ("i32", nseqs_v * rows), ("i32", 32), ("i32", 20480), ("i32", 16384), ("f32", eps)])
+        launch("kda_ops", "kda_conv1d_commit", (48, nseqs_v, 1), (256, 1, 1),
+               [conv_raw_b, state_vb, lines, nacc, ("i32", nseqs_v), ("i32", rows), ("i32", max_seqs)])
+        launch("kda_ops", "kda_state_commit", (32, nseqs_v, 1), (256, 1, 1),
+               [s_steps, state_vb, lines, nacc, ("i32", nseqs_v), ("i32", rows), ("i32", max_seqs)])
+
+        o_norm_vv = torch.empty(nseqs_v * rows, 4096, device="cuda", dtype=torch.bfloat16)
+        launch("kda_ops", "kda_verify_fused", (32, nseqs_v, 1), (256, 1, 1),
+               [qkvfg_v, conv_w, b_v, A_log, dt_bias, o_norm_w, state_vv, lines, conv_raw_v, replay, o_norm_vv,
+                ("i32", nseqs_v), ("i32", rows), ("i32", 0), ("i32", max_seqs), ("f32", eps)])
+        launch("kda_ops", "kda_conv1d_commit_vec", (12, nseqs_v, 1), (128, 1, 1),
+               [conv_raw_v, state_vv, lines, nacc, ("i32", nseqs_v), ("i32", rows), ("i32", max_seqs)])
+        launch("kda_ops", "kda_state_commit_replay", (32, nseqs_v, 1), (256, 1, 1),
+               [replay, state_vv, lines, nacc, ("i32", nseqs_v), ("i32", rows), ("i32", max_seqs)])
+
+        out_diffs = (o_norm_vb.view(torch.int16) != o_norm_vv.view(torch.int16)).sum().item()
+        st_diffs = (state_vb != state_vv).sum().item()
+        assert out_diffs == 0 and st_diffs == 0, f"verify rows={rows}: out_diffs={out_diffs}, st_diffs={st_diffs}"
+
+
 # ============================================================================
 # 4. mla_ops.cu: Interleaved RoPE + FP8 Paged KV + Absorbed Prefill/Split-KV + V-up Gate
 # ============================================================================
