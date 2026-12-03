@@ -1464,3 +1464,56 @@ def test_mla_split_and_proj_tc():
                [o_lat, kv_b_w, g_raw, v_tc, ("i32", T)])
         assert not torch.isnan(v_tc).any()
         assert (v_tc.float() - v_ref.float()).abs().max().item() < 2e-2
+
+
+def test_lm_head_int4_all():
+    torch.manual_seed(202605)
+    V, H = 517, 2560
+    W_bf16 = torch.randn(V, H, device="cuda", dtype=torch.bfloat16) * 0.05
+    W_i4 = torch.empty((V, H // 2), device="cuda", dtype=torch.uint8)
+    S_bf16 = torch.empty((V, H // 32), device="cuda", dtype=torch.bfloat16)
+    launch("lm_head_int8", "lm_head_quant_int4_g32", (min(_cdiv(V, 8), 1024), 1, 1), (256, 1, 1),
+           [W_bf16, W_i4, S_bf16, ("i32", V), ("i32", H)])
+
+    # Reference dequantization of group-32 symmetric INT4
+    W_cpu = W_bf16.float().cpu().view(V, H // 32, 32)
+    amax = W_cpu.abs().amax(dim=-1, keepdim=True)
+    s_ref = torch.where(amax > 0, amax / 7.0, torch.ones_like(amax)).to(torch.bfloat16)
+    torch.testing.assert_close(S_bf16.cpu(), s_ref.squeeze(-1), atol=0, rtol=0)
+    s_f = s_ref.float()
+    q_ref = torch.where(amax > 0, (W_cpu / s_f).round().clamp(-7, 7), torch.zeros_like(W_cpu))
+    W_deq_f32 = (q_ref * s_f).view(V, H)
+    W_deq_bf16 = (q_ref * s_f).to(torch.bfloat16).float().view(V, H)
+
+    # Verify M=1 (GEMV, FP32 scale), M=2,4,7,8 (MMA m8, BF16 scale), M=9,13,16 (MMA m16, BF16 scale)
+    for entry, m_list, w_ref in [
+        ("lm_head_int4_m1_f32", [1], W_deq_f32),
+        ("lm_head_int4_m8_f32", [2, 4, 7, 8], W_deq_bf16),
+        ("lm_head_int4_m16_f32", [9, 13, 16], W_deq_bf16),
+    ]:
+        for M in m_list:
+            A = torch.randn(M, H, device="cuda", dtype=torch.bfloat16) * 0.5
+            C = torch.full((M, V), -99.0, device="cuda", dtype=torch.float32)
+            launch("lm_head_int8", entry, (64, 1, 1), (256, 1, 1),
+                   [A, W_i4, S_bf16, C, ("i32", M), ("i32", V), ("i32", H)])
+            ref = A.float().cpu() @ w_ref.T
+            torch.testing.assert_close(C.cpu(), ref, atol=5e-3, rtol=2e-3)
+
+    # Verify fallback path (K=96, not multiple of 512 / 64)
+    V_fb, H_fb = 35, 96
+    W_fb_bf16 = torch.randn(V_fb, H_fb, device="cuda", dtype=torch.bfloat16) * 0.05
+    W_fb_i4 = torch.empty((V_fb, H_fb // 2), device="cuda", dtype=torch.uint8)
+    S_fb_bf16 = torch.empty((V_fb, H_fb // 32), device="cuda", dtype=torch.bfloat16)
+    launch("lm_head_int8", "lm_head_quant_int4_g32", (_cdiv(V_fb, 8), 1, 1), (256, 1, 1),
+           [W_fb_bf16, W_fb_i4, S_fb_bf16, ("i32", V_fb), ("i32", H_fb)])
+    W_fb_cpu = W_fb_bf16.float().cpu().view(V_fb, H_fb // 32, 32)
+    amax_fb = W_fb_cpu.abs().amax(dim=-1, keepdim=True)
+    s_fb = torch.where(amax_fb > 0, amax_fb / 7.0, torch.ones_like(amax_fb)).to(torch.bfloat16).float()
+    W_fb_deq = (torch.where(amax_fb > 0, (W_fb_cpu / s_fb).round().clamp(-7, 7), torch.zeros_like(W_fb_cpu)) * s_fb).view(V_fb, H_fb)
+    for entry, M_fb in [("lm_head_int4_m1_f32", 1), ("lm_head_int4_m8_f32", 3), ("lm_head_int4_m16_f32", 11)]:
+        A_fb = torch.randn(M_fb, H_fb, device="cuda", dtype=torch.bfloat16) * 0.5
+        C_fb = torch.full((M_fb, V_fb), -99.0, device="cuda", dtype=torch.float32)
+        launch("lm_head_int8", entry, (8, 1, 1), (256, 1, 1),
+               [A_fb, W_fb_i4, S_fb_bf16, C_fb, ("i32", M_fb), ("i32", V_fb), ("i32", H_fb)])
+        ref_fb = A_fb.float().cpu() @ W_fb_deq.T
+        torch.testing.assert_close(C_fb.cpu(), ref_fb, atol=2e-2, rtol=3e-3)

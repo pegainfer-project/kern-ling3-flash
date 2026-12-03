@@ -44,7 +44,7 @@ flags = "plain"
 includes = []
 
 [kernels.lm_head_int8]
-sha256 = { sm_121a = "49b179ccac84ee42cee1ffbec74832358a6714fde07c4e53fd8078e5eef3050f" }
+sha256 = { sm_121a = "e8d71d4d977d77f71cd5158f45f86982c11d3c6be512c77def897f598bc00a96" }
 source = "source/lm_head_int8.cu"
 flags = "plain"
 includes = []

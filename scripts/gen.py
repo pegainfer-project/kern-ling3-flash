@@ -297,6 +297,8 @@ def build_manifest(
     mb.buffer("lm_head", "bf16", [V, H], "source", bind=[{"tensor": "lm_head.weight"}])
     mb.buffer("lm_head_int8", "i8", [V, H], "carry")
     mb.buffer("lm_head_scale", "f32", [V], "carry")
+    mb.buffer("lm_head_int4", "u8", [V, H // 2], "carry")
+    mb.buffer("lm_head_int4_scale", "bf16", [V, H // 32], "carry")
 
     kda_idx_map: dict[int, int] = {}
     mla_idx_map: dict[int, int] = {}
@@ -481,11 +483,33 @@ def build_manifest(
         ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
         [{"entry": "extern:cublas_bf16_tn_f32"}],
     )
-    # Load-time per-row INT8 lm_head derivation + SM120/SM121 W8A16 INT8 -> FP32 GEMV/MMA
+    # Load-time per-row INT8 (target) + group-32 INT4 (MTP draft) lm_head derivation
     mb.op(
         "lm_head_quant_int8",
         ["in buffer<bf16>", "out buffer<i8>", "out buffer<f32>", "i32", "i32"],
         [{"module": "lm_head_int8", "entry": "lm_head_quant_int8_per_row", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "lm_head_quant_int4",
+        ["in buffer<bf16>", "out buffer<u8>", "out buffer<bf16>", "i32", "i32"],
+        [{"module": "lm_head_int8", "entry": "lm_head_quant_int4_g32", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "lm_head_int4_seqs",
+        [
+            "in buffer<bf16>",
+            "in buffer<u8>",
+            "in buffer<bf16>",
+            "out buffer<f32>",
+            "i32",
+            "i32",
+            "i32",
+        ],
+        [
+            {"module": "lm_head_int8", "entry": "lm_head_int4_m1_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
+            {"module": "lm_head_int8", "entry": "lm_head_int4_m8_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2, "max": 8}},
+            {"module": "lm_head_int8", "entry": "lm_head_int4_m16_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 9, "max": 16}},
+        ],
     )
     lm_head_int8_params = [
         "in buffer<bf16>",
@@ -1261,11 +1285,11 @@ def build_manifest(
              [_b("mtp_hidden"), _b("attn_out"), _b("l42.post_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
         emit_moe_block(calls, f"{pfx}.moe", L, "seqs", "mtp_hidden", "mtp_h_norm")
 
-        # Final MTP layernorm + shared lm_head (FP32) + greedy draft argmax
+        # Final MTP layernorm + group-32 INT4 draft lm_head (FP32) + greedy draft argmax
         call(calls, f"{pfx}.final_norm", "rms_norm_seqs",
              [_b("mtp_hidden"), _b("l42.final_norm"), _b("mtp_final"), _v("seqs"), _i32(H), _f32(eps)])
-        call(calls, f"{pfx}.lm_head", "lm_head_int8_seqs",
-             [_b("mtp_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("mtp_scores"), _v("seqs"), _i32(V), _i32(H)])
+        call(calls, f"{pfx}.lm_head", "lm_head_int4_seqs",
+             [_b("mtp_final"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _b("mtp_scores"), _v("seqs"), _i32(V), _i32(H)])
         call(calls, f"{pfx}.argmax", "argmax_seqs",
              [_b("mtp_scores"), _b("mtp_draft_tok"), _v("seqs"), _i32(V)])
 
@@ -1279,7 +1303,12 @@ def build_manifest(
                 "label": "derive.lm_head_int8",
                 "op": "lm_head_quant_int8",
                 "args": [_b("lm_head"), _b("lm_head_int8"), _b("lm_head_scale"), _i32(V), _i32(H)],
-            }
+            },
+            {
+                "label": "derive.lm_head_int4",
+                "op": "lm_head_quant_int4",
+                "args": [_b("lm_head"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _i32(V), _i32(H)],
+            },
         ],
         derive=True,
     )
