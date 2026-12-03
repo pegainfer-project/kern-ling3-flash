@@ -765,7 +765,7 @@ def build_manifest(
     mb.op(
         "mla_attn_prefill",
         ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
-        [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill_v3", "grid": ["tokens", 1, 1], "block": [256, 1, 1], "shared_mem": 73728}],
+        [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill_tc", "grid": ["tokens", 1, 1], "block": [128, 1, 1], "shared_mem": 47232, "pdl": True}],
     )
     mb.op("mla_attn_split_tokens", mla_split_params, mla_split_r1_launches)
     mb.op("mla_attn_split_seqs", mla_split_params, mla_split_r1_launches)

@@ -790,6 +790,18 @@ def test_mla_v3_bit_exact():
         diffs = (o_base.view(torch.uint16) != o_v3.view(torch.uint16)).sum().item()
         assert diffs == 0, f"mla_attn_fp8_prefill_v3 bit_diffs={diffs} at start={start_pos}, T={T}"
 
+        # Phase 2 Tensor Core prefill attention (FP32 accum + BF16 TC MMA)
+        o_tc = torch.full_like(o_base, float("nan"))
+        launch("mla_ops", "mla_attn_fp8_prefill_tc", (T, 1, 1), (128, 1, 1),
+               [q_abs, kv_cache, block_table[:1].contiguous(), positions, o_tc,
+                ("i32", T), ("i32", mla_idx), ("i32", max_blocks)], smem=47232)
+        assert torch.isnan(o_tc).sum().item() == 0, f"mla_attn_fp8_prefill_tc NaN at start={start_pos}, T={T}"
+        cos_tc = F.cosine_similarity(o_tc.float().flatten(), o_base.float().flatten(), dim=0).item()
+        max_abs_tc = (o_tc.float() - o_base.float()).abs().max().item()
+        assert cos_tc > 0.9999 and max_abs_tc < 0.05, (
+            f"mla_attn_fp8_prefill_tc mismatch at start={start_pos}, T={T}: cos={cos_tc}, max_abs={max_abs_tc}"
+        )
+
     # 2) All 3 mla_attn_fp8_split_v3_* variants + mla_attn_fp8_reduce_pdl vs baseline
     split_cases = [
         ("mla_attn_fp8_split_v3_r1_h32", 2, 1, 32, 16),
