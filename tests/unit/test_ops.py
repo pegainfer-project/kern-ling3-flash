@@ -1240,3 +1240,66 @@ def test_spec_mtp_glue():
     assert torch.equal(carry_bf[2], h_ver4[5])
     assert torch.equal(c4_h[0], h_ver4[0]) and torch.equal(c4_h[2], h_ver4[2])
     assert torch.equal(c4_h[4], h_ver4[4])
+
+
+# ============================================================================
+# 8. lm_head_int8.cu: Per-row INT8 derive + SM121 W8A16 GEMV/MMA -> FP32
+# ============================================================================
+
+def test_lm_head_int8_all():
+    torch.manual_seed(314)
+    K = 2560
+    # Test both production-aligned N and non-multiple-of-16 tail N (plus fallback K)
+    for N in (1024, 275):
+        W_bf16 = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) * 0.25
+        W_bf16[0].zero_()  # test zero-amax row edge case
+        W_i8 = torch.empty(N, K, device="cuda", dtype=torch.int8)
+        S_f32 = torch.empty(N, device="cuda", dtype=torch.float32)
+
+        launch("lm_head_int8", "lm_head_quant_int8_per_row", (min(_cdiv(N, 8), 1024), 1, 1), (256, 1, 1),
+               [W_bf16, W_i8, S_f32, ("i32", N), ("i32", K)])
+
+        # Verify derive quantization against FP32 reference
+        W_f = W_bf16.float()
+        amax = W_f.abs().amax(dim=-1)
+        ref_scale = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
+        inv_scale = torch.where(amax > 0, 127.0 / amax, torch.zeros_like(amax))
+        ref_i8 = torch.round(W_f * inv_scale[:, None]).clamp(-127, 127).to(torch.int8)
+        torch.testing.assert_close(S_f32, ref_scale, atol=1e-7, rtol=1e-6)
+        assert (W_i8.int() - ref_i8.int()).abs().max().item() <= 1
+        W_deq_cpu = (W_i8.float() * S_f32[:, None]).cpu()
+        W_f_cpu = W_f.cpu()
+
+        # Test all 5 matmul entrypoints across exact and boundary M values
+        cases = [
+            ("lm_head_int8_m1_f32", 192, [1]),
+            ("lm_head_int8_m8_f32", 192, [2, 5, 8]),
+            ("lm_head_int8_m16_f32", 144, [9, 13, 16]),
+            ("lm_head_int8_m32_f32", 96, [17, 25, 32]),
+            ("lm_head_int8_m64_f32", 96, [33, 49, 64, 70]),
+        ]
+        for entry, grid_x, m_list in cases:
+            for M in m_list:
+                A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.5
+                C = torch.full((M, N), -999.0, device="cuda", dtype=torch.float32)
+                launch("lm_head_int8", entry, (grid_x, 1, 1), (256, 1, 1),
+                       [A, W_i8, S_f32, C, ("i32", M), ("i32", N), ("i32", K)])
+                A_cpu = A.float().cpu()
+                ref_exact = A_cpu @ W_deq_cpu.T
+                torch.testing.assert_close(C.cpu(), ref_exact, atol=2e-2, rtol=2e-3)
+                # Also verify quantization error vs original BF16 weight is tiny (cos > 0.9999)
+                ref_bf16 = A_cpu @ W_f_cpu.T
+                cos = F.cosine_similarity(C.cpu().flatten(), ref_bf16.flatten(), dim=0).item()
+                assert cos > 0.9999, f"{entry} M={M} N={N} cos={cos}"
+
+    # Exercise fallback path (K not multiple of 64)
+    M_fb, N_fb, K_fb = 3, 67, 192 + 16
+    A_fb = torch.randn(M_fb, K_fb, device="cuda", dtype=torch.bfloat16) * 0.5
+    W_fb = torch.randint(-127, 128, (N_fb, K_fb), device="cuda", dtype=torch.int8)
+    S_fb = torch.rand(N_fb, device="cuda", dtype=torch.float32) * 0.05
+    C_fb = torch.empty(M_fb, N_fb, device="cuda", dtype=torch.float32)
+    ref_fb = A_fb.float().cpu() @ (W_fb.float() * S_fb[:, None]).cpu().T
+    for entry in ("lm_head_int8_m1_f32", "lm_head_int8_m8_f32", "lm_head_int8_m64_f32"):
+        launch("lm_head_int8", entry, (8, 1, 1), (256, 1, 1),
+               [A_fb, W_fb, S_fb, C_fb, ("i32", M_fb), ("i32", N_fb), ("i32", K_fb)])
+        torch.testing.assert_close(C_fb.cpu(), ref_fb, atol=2e-2, rtol=2e-3)

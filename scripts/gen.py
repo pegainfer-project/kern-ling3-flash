@@ -294,7 +294,9 @@ def build_manifest(
     # ------------------------------------------------------------------------
     mb.buffer("word_embeddings", "bf16", [V, H], "weight", bind=[{"tensor": "model.word_embeddings.weight"}])
     mb.buffer("model_norm", "bf16", [H], "weight", bind=[{"tensor": "model.norm.weight"}])
-    mb.buffer("lm_head", "bf16", [V, H], "weight", bind=[{"tensor": "lm_head.weight"}])
+    mb.buffer("lm_head", "bf16", [V, H], "source", bind=[{"tensor": "lm_head.weight"}])
+    mb.buffer("lm_head_int8", "i8", [V, H], "carry")
+    mb.buffer("lm_head_scale", "f32", [V], "carry")
 
     kda_idx_map: dict[int, int] = {}
     mla_idx_map: dict[int, int] = {}
@@ -423,6 +425,7 @@ def build_manifest(
         "ops_basic",
         "fp8_gemv",
         "bf16_gemm",
+        "lm_head_int8",
         "fp8_act_quant_128_bm32",
         "fp8_w8a8_block128_gemm_64x128_ev",
         "fp8_w8a8_block128_gemm_64x128_lg",
@@ -477,22 +480,39 @@ def build_manifest(
         ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
         [{"entry": "extern:cublas_bf16_tn_f32"}],
     )
+    # Load-time per-row INT8 lm_head derivation + SM120/SM121 W8A16 INT8 -> FP32 GEMV/MMA
     mb.op(
-        "lm_head_bf16_f32",
-        ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
+        "lm_head_quant_int8",
+        ["in buffer<bf16>", "out buffer<i8>", "out buffer<f32>", "i32", "i32"],
+        [{"module": "lm_head_int8", "entry": "lm_head_quant_int8_per_row", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
+    )
+    lm_head_int8_params = [
+        "in buffer<bf16>",
+        "in buffer<i8>",
+        "in buffer<f32>",
+        "out buffer<f32>",
+        "i32",
+        "i32",
+        "i32",
+    ]
+    mb.op(
+        "lm_head_int8_seqs",
+        lm_head_int8_params,
         [
-            {
-                "module": "bf16_gemm",
-                "entry": "bf16_gemv_m1_f32",
-                "grid": [(V + 7) // 8, 1, 1],
-                "block": [64, 1, 1],
-                "pdl": True,
-                "when": {"var": "seqs", "max": 1},
-            },
-            {
-                "entry": "extern:cublas_bf16_tn_f32",
-                "when": {"var": "seqs", "min": 2},
-            },
+            {"module": "lm_head_int8", "entry": "lm_head_int8_m1_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
+            {"module": "lm_head_int8", "entry": "lm_head_int8_m8_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2, "max": 8}},
+            {"module": "lm_head_int8", "entry": "lm_head_int8_m16_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 9, "max": 16}},
+        ],
+    )
+    mb.op(
+        "lm_head_int8_tokens",
+        lm_head_int8_params,
+        [
+            {"module": "lm_head_int8", "entry": "lm_head_int8_m1_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 1}},
+            {"module": "lm_head_int8", "entry": "lm_head_int8_m8_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 2, "max": 8}},
+            {"module": "lm_head_int8", "entry": "lm_head_int8_m16_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9, "max": 16}},
+            {"module": "lm_head_int8", "entry": "lm_head_int8_m32_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 17, "max": 32}},
+            {"module": "lm_head_int8", "entry": "lm_head_int8_m64_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 33}},
         ],
     )
 
@@ -1170,19 +1190,31 @@ def build_manifest(
         # Final MTP layernorm + shared lm_head (FP32) + greedy draft argmax
         call(calls, f"{pfx}.final_norm", "rms_norm_seqs",
              [_b("mtp_hidden"), _b("l42.final_norm"), _b("mtp_final"), _v("seqs"), _i32(H), _f32(eps)])
-        call(calls, f"{pfx}.lm_head", "lm_head_bf16_f32",
-             [_b("mtp_final"), _b("lm_head"), _b("mtp_scores"), _v("seqs"), _i32(V), _i32(H)])
+        call(calls, f"{pfx}.lm_head", "lm_head_int8_seqs",
+             [_b("mtp_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("mtp_scores"), _v("seqs"), _i32(V), _i32(H)])
         call(calls, f"{pfx}.argmax", "argmax_seqs",
              [_b("mtp_scores"), _b("mtp_draft_tok"), _v("seqs"), _i32(V)])
 
     # ------------------------------------------------------------------------
-    # 8. Programs: prefill, decode, round
+    # 8. Programs: derive, prefill, decode, round, round_k3
     # ------------------------------------------------------------------------
+    mb.program(
+        "derive",
+        [
+            {
+                "label": "derive.lm_head_int8",
+                "op": "lm_head_quant_int8",
+                "args": [_b("lm_head"), _b("lm_head_int8"), _b("lm_head_scale"), _i32(V), _i32(H)],
+            }
+        ],
+        derive=True,
+    )
+
     # Program 1: prefill (groups = 1, rows = tokens)
     prefill_calls: list[dict[str, Any]] = []
     emit_target_backbone(prefill_calls, "prefill", "token_ids")
     call(prefill_calls, "last_row", "copy_last_row", [_b("h_final"), _b("last_h"), _v("tokens"), _i32(H)])
-    call(prefill_calls, "lm_head", "lm_head_bf16_f32", [_b("last_h"), _b("lm_head"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
+    call(prefill_calls, "lm_head", "lm_head_int8_seqs", [_b("last_h"), _b("lm_head_int8"), _b("lm_head_scale"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
     call(prefill_calls, "sample", "sample_seqs",
          [_b("logits"), _b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
           _b("next_token"), _v("seqs"), _i32(V)])
@@ -1198,7 +1230,7 @@ def build_manifest(
     # Program 2: decode (groups = max_seqs, rows = 1, CUDA Graph)
     decode_calls: list[dict[str, Any]] = []
     emit_target_backbone(decode_calls, "decode", "token_ids")
-    call(decode_calls, "lm_head", "lm_head_bf16_f32", [_b("h_final"), _b("lm_head"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
+    call(decode_calls, "lm_head", "lm_head_int8_seqs", [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
     call(decode_calls, "sample", "sample_seqs",
          [_b("logits"), _b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
           _b("next_token"), _v("seqs"), _i32(V)])
@@ -1235,8 +1267,8 @@ def build_manifest(
         emit_target_backbone(rc, "verify", "verify_ids", verify_rows=spec_rows)
 
         # Step C: Exact target sampling on all spec_rows * seqs verify rows -> tok_out_buf [seqs, spec_rows]
-        call(rc, "verify.lm_head", "gemm_bf16_f32",
-             [_b("h_final"), _b("lm_head"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
+        call(rc, "verify.lm_head", "lm_head_int8_tokens",
+             [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
         call(rc, "verify.expand_samp", "mtp_expand_sampling",
              [_b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
               _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"), _b("row_seed"), _b("row_seq_lens"),

@@ -43,6 +43,12 @@ source = "source/bf16_gemm.cu"
 flags = "plain"
 includes = []
 
+[kernels.lm_head_int8]
+sha256 = { sm_121a = "49b179ccac84ee42cee1ffbec74832358a6714fde07c4e53fd8078e5eef3050f" }
+source = "source/lm_head_int8.cu"
+flags = "plain"
+includes = []
+
 [kernels.kda_ops]
 sha256 = { sm_121a = "2c2b392cc713f643bb18afcb8298278f900567ba5ec8a5f90d38a712f8b333d1" }
 source = "source/kda_ops.cu"
