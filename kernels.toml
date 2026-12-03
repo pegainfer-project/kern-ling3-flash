@@ -67,6 +67,12 @@ source = "source/moe_mxfp4.cu"
 flags = "plain"
 includes = []
 
+[kernels.moe_mxfp4_tc]
+sha256 = { sm_121a = "4683b0da96cce1a27160e575777d66769fa0eb5ecc065b791b4e9a5bed54e6cb" }
+source = "source/moe_mxfp4_tc.cu"
+flags = "plain"
+includes = []
+
 [kernels.sampling]
 sha256 = { sm_121a = "05c0ef2f2244c8ae0f09b3c602a4ca6aa8018e2655177bb9521d56cc0f84b1ff" }
 source = "source/sampling.cu"

@@ -1039,6 +1039,62 @@ def test_moe_mxfp4_full(T: int, limit: float):
     torch.testing.assert_close(residual.float(), ref_out, atol=5e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("T,limit", [(17, 0.0), (65, 4.0)])
+def test_moe_mxfp4_tc_kernels(T: int, limit: float):
+    torch.manual_seed(142 + T)
+    E, H, I, K_top = 512, 2560, 768, 8
+
+    # Skewed routing so experts span cnt=1, partial tiles, and multi-tile (>64)
+    logits = torch.randn(T, E, device="cuda", dtype=torch.float32) * 0.7
+    ranks = torch.arange(E, device="cuda", dtype=torch.float32)
+    bias = 1.6 * torch.exp(-ranks / 30.0) - 0.3
+    topk_ids = torch.empty(T, K_top, device="cuda", dtype=torch.int32)
+    topk_wts = torch.empty(T, K_top, device="cuda", dtype=torch.float32)
+    offsets = torch.empty(E + 1, device="cuda", dtype=torch.int32)
+    write_pos = torch.empty(E, device="cuda", dtype=torch.int32)
+    active_exp = torch.empty(E, device="cuda", dtype=torch.int32)
+    sorted_tok = torch.empty(T * K_top, device="cuda", dtype=torch.int32)
+    sorted_orig = torch.empty(T * K_top, device="cuda", dtype=torch.int32)
+    launch("moe_mxfp4", "moe_route_noaux_tc_v2", (T, 1, 1), (256, 1, 1),
+           [logits, bias, topk_ids, topk_wts, ("i32", T)])
+    launch("moe_mxfp4", "moe_bucket_scan_v2", (1, 1, 1), (512, 1, 1),
+           [topk_ids, offsets, write_pos, active_exp, ("i32", T)])
+    launch("moe_mxfp4", "moe_bucket_scatter_v2", (_cdiv(T * K_top, 256), 1, 1), (256, 1, 1),
+           [topk_ids, write_pos, sorted_tok, sorted_orig, ("i32", T)])
+
+    x = torch.randn(T, H, device="cuda", dtype=torch.bfloat16) * 0.5
+    w13 = torch.randint(-128, 128, (E, 2 * I, H // 2), device="cuda", dtype=torch.int8)
+    s13 = torch.randint(119, 124, (E, 2 * I, H // 32), device="cuda", dtype=torch.uint8)
+    w2 = torch.randint(-128, 128, (E, H, I // 2), device="cuda", dtype=torch.int8)
+    s2 = torch.randint(119, 124, (E, H, I // 32), device="cuda", dtype=torch.uint8)
+
+    inter_ref = torch.empty(T * K_top, I, device="cuda", dtype=torch.bfloat16)
+    eo_ref = torch.empty(T * K_top, H, device="cuda", dtype=torch.bfloat16)
+    grid_y = min(E, T * K_top)
+    launch("moe_mxfp4", "moe_mxfp4_gate_up_swiglu", (I // 8, grid_y, 1), (256, 1, 1),
+           [x, w13, s13, active_exp, offsets, sorted_tok, inter_ref, ("f32", limit)])
+    launch("moe_mxfp4", "moe_mxfp4_down", (H // 8, grid_y, 1), (256, 1, 1),
+           [inter_ref, w2, s2, active_exp, offsets, sorted_orig, eo_ref])
+
+    for entry, grid_x in (("moe_tc_gu_bn64_bm32", 192), ("moe_tc_gu_bn64_bm64", 384)):
+        inter_tc = torch.full_like(inter_ref, float("nan"))
+        launch("moe_mxfp4_tc", entry, (grid_x, 1, 1), (256, 1, 1),
+               [x, w13, s13, active_exp, offsets, sorted_tok, inter_tc, ("f32", limit)])
+        assert torch.isnan(inter_tc).sum().item() == 0, f"{entry}: NaNs found"
+        cos = F.cosine_similarity(inter_tc.float().flatten(), inter_ref.float().flatten(), dim=0).item()
+        assert cos > 0.99995, f"{entry} cosine too low: {cos}"
+        torch.testing.assert_close(inter_tc.float(), inter_ref.float(), atol=1.5e-1, rtol=2e-2)
+
+    for entry, grid_x in (("moe_tc_dn_bn128_bm32", 192), ("moe_tc_dn_bn128_bm64", 384)):
+        eo_tc = torch.full_like(eo_ref, float("nan"))
+        launch("moe_mxfp4_tc", entry, (grid_x, 1, 1), (256, 1, 1),
+               [inter_ref, w2, s2, active_exp, offsets, sorted_orig, eo_tc])
+        assert torch.isnan(eo_tc).sum().item() == 0, f"{entry}: NaNs found"
+        cos = F.cosine_similarity(eo_tc.float().flatten(), eo_ref.float().flatten(), dim=0).item()
+        assert cos > 0.99995, f"{entry} cosine too low: {cos}"
+        torch.testing.assert_close(eo_tc.float(), eo_ref.float(), atol=1.5e-1, rtol=2e-2)
+
+
 # ============================================================================
 # 6. sampling.cu: Greedy + top_k=20 + top_p=0.95 + general top_p + min_p
 # ============================================================================

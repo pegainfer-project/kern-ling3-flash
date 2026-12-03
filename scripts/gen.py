@@ -432,6 +432,7 @@ def build_manifest(
         "kda_ops",
         "mla_ops",
         "moe_mxfp4",
+        "moe_mxfp4_tc",
         "sampling",
         "spec_mtp",
     ):
@@ -874,25 +875,34 @@ def build_manifest(
                 },
             ],
         )
+        gu_launches: list[dict[str, Any]] = [
+            {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v5_smallm", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 7}},
+            {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v5_smallm_nopdl", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 8, "max": 63}},
+        ]
+        if rv == "tokens":
+            gu_launches.extend([
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v6_bm8", "grid": [moe_inter // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 64, "max": 255}},
+                {"module": "moe_mxfp4_tc", "entry": "moe_tc_gu_bn64_bm64", "grid": [384, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 256}},
+            ])
         mb.op(
             f"moe_gate_up_swiglu_{rv}",
             ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "f32"],
-            [
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v5_smallm", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 7}},
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v5_smallm_nopdl", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 8, "max": 63}},
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v6_bm8", "grid": [moe_inter // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 64}},
-            ],
+            gu_launches,
         )
+        dn_launches: list[dict[str, Any]] = [
+            {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v2", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 2}},
+            {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v5_bn16", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 7}},
+            {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v6_smallm_nr2", "grid": [H // 32, grid_y, 1], "block": [128, 1, 1], "when": {"var": rv, "min": 8, "max": 64}},
+        ]
+        if rv == "tokens":
+            dn_launches.extend([
+                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v6_nr4_bm8", "grid": [H // 64, grid_y, 1], "block": [128, 1, 1], "when": {"var": rv, "min": 65, "max": 255}},
+                {"module": "moe_mxfp4_tc", "entry": "moe_tc_dn_bn128_bm64", "grid": [384, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 256}},
+            ])
         mb.op(
             f"moe_down_{rv}",
             ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>"],
-            [
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v2", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 2}},
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v5_bn16", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 7}},
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v6_smallm_nr2", "grid": [H // 32, grid_y, 1], "block": [128, 1, 1], "when": {"var": rv, "min": 8, "max": 64}},
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v6_nr4_bm8", "grid": [H // 64, grid_y, 1], "block": [128, 1, 1], "when": {"var": rv, "min": 65, "max": 1024}},
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v5_nr4_bm12", "grid": [H // 64, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 1025}},
-            ],
+            dn_launches,
         )
         mb.op(
             f"moe_combine_add_{rv}",
