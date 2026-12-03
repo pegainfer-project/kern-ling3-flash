@@ -739,28 +739,24 @@ def build_manifest(
     ]
     mla_split_r1_launches = [
         {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r1_h8",  "grid": [4, "seqs", MLA_SPLITS], "block": [128, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
-        {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r1_h16", "grid": [2, "seqs", MLA_SPLITS], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2, "max": 3}},
-        {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r1_h32", "grid": [1, "seqs", MLA_SPLITS], "block": [512, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 4}},
+        {"module": "mla_ops", "entry": "mla_attn_fp8_split_v3_r1_h32", "grid": [1, "seqs", MLA_SPLITS], "block": [256, 1, 1], "shared_mem": 73760, "pdl": True, "when": {"var": "seqs", "min": 2}},
     ]
     mb.op(
         "mla_attn_prefill",
         ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
-        [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill_v2", "grid": ["tokens", 1, 1], "block": [256, 1, 1], "shared_mem": 73728}],
+        [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill_v3", "grid": ["tokens", 1, 1], "block": [256, 1, 1], "shared_mem": 73728}],
     )
     mb.op("mla_attn_split_tokens", mla_split_params, mla_split_r1_launches)
     mb.op("mla_attn_split_seqs", mla_split_params, mla_split_r1_launches)
     mb.op(
         "mla_attn_split_r2",
         mla_split_params,
-        [
-            {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r2_h8",  "grid": [4, "seqs", MLA_SPLITS], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
-            {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r2_h16", "grid": [2, "seqs", MLA_SPLITS], "block": [512, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2}},
-        ],
+        [{"module": "mla_ops", "entry": "mla_attn_fp8_split_v3_r2_h16", "grid": [2, "seqs", MLA_SPLITS], "block": [256, 1, 1], "shared_mem": 73760, "pdl": True}],
     )
     mb.op(
         "mla_attn_split_r4",
         mla_split_params,
-        [{"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r4_h8", "grid": [4, "seqs", MLA_SPLITS], "block": [512, 1, 1], "pdl": True}],
+        [{"module": "mla_ops", "entry": "mla_attn_fp8_split_v3_r4_h8", "grid": [4, "seqs", MLA_SPLITS], "block": [256, 1, 1], "shared_mem": 73760, "pdl": True}],
     )
     for rv in ("tokens", "seqs"):
         mb.op(

@@ -1797,3 +1797,730 @@ extern "C" __global__ __launch_bounds__(256, 2) void mla_v_up_gate_prefill_v2(
   }
   mla_pdl_launch_dependents();
 }
+
+// ============================================================================
+// 7. Bit-exact 3-Way Pipelined MLA Prefill v3 & Split-KV v3 (SM121):
+//    - 2-token register ping-pong (zero SMEM reload in PV).
+//    - 1-MUFU.EX2 half-lane expf + 2 SHFL.IDX broadcast (bit-identical via
+//      commutative IEEE-754 XOR-butterfly reduction).
+//    - Interleaves 4 SHFL.BFLY stages + 4 PV chunks + spaced LDS.128(t+1)
+//      prefetch with fixed scoreboard ordering (d+=s before LDS).
+//    - L1 cache prefetch (prefetch.global.L1 / CCTL.E.PF1) of page p+1 at t=13.
+//    - Fast 1-EX2 epilogue for token t=15.
+// ============================================================================
+
+__device__ __forceinline__ float4 mla_lds_f4_vol(const float4* ptr) {
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+  float4 v;
+  asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "r"(addr));
+  return v;
+}
+
+__device__ __forceinline__ void mla_prefetch_l1(const void* ptr) {
+  asm volatile("prefetch.global.L1 [%0];" :: "l"(ptr));
+}
+
+__device__ __forceinline__ void mla_prefetch_page_l1_w8(
+    const char* __restrict__ pbase, int t_hi, int wid, int lane) {
+  if (lane < 12) {
+    const int tw = (lane >= 6) ? 1 : 0;
+    const int ln = (lane >= 6) ? (lane - 6) : lane;
+    const int tok = wid + tw * 8;
+    if (tok < t_hi) {
+      mla_prefetch_l1(pbase + (long long)tok * MLA_SLOT_BYTES + ln * 128);
+    }
+  }
+}
+
+__device__ __forceinline__ void mla_prefetch_page_l1_range_w8(
+    const char* __restrict__ pbase, int t_lo, int t_hi, int wid, int lane) {
+  if (lane < 12) {
+    const int tw = (lane >= 6) ? 1 : 0;
+    const int ln = (lane >= 6) ? (lane - 6) : lane;
+    const int tok = wid + tw * 8;
+    if (tok >= t_lo && tok < t_hi) {
+      mla_prefetch_l1(pbase + (long long)tok * MLA_SLOT_BYTES + ln * 128);
+    }
+  }
+}
+
+__device__ __forceinline__ void mla_load_f32_page_range_w8(
+    float4 s_lat[MLA_PAGE][8][16],
+    float4 s_rope[MLA_PAGE][16],
+    const char* __restrict__ pbase,
+    int t_lo,
+    int t_hi,
+    int wid,
+    int lane) {
+  const int k = lane & 15;
+  const int half = lane >> 4;
+#pragma unroll
+  for (int tw = 0; tw < 2; ++tw) {
+    const int tok = wid + tw * 8;
+    if (tok >= t_lo && tok < t_hi) {
+      const char* tslot = pbase + (long long)tok * MLA_SLOT_BYTES;
+      const uint8_t* gp = reinterpret_cast<const uint8_t*>(tslot) + lane;
+      const float4 sc = *reinterpret_cast<const float4*>(tslot + 640);
+      s_lat[tok][half * 4 + 0][k] = mla_fp8x4_scale_to_f4(gp[0],   gp[32],  gp[64],  gp[96],  sc.x);
+      s_lat[tok][half * 4 + 1][k] = mla_fp8x4_scale_to_f4(gp[128], gp[160], gp[192], gp[224], sc.y);
+      s_lat[tok][half * 4 + 2][k] = mla_fp8x4_scale_to_f4(gp[256], gp[288], gp[320], gp[352], sc.z);
+      s_lat[tok][half * 4 + 3][k] = mla_fp8x4_scale_to_f4(gp[384], gp[416], gp[448], gp[480], sc.w);
+      const bf16* k_rp = reinterpret_cast<const bf16*>(tslot + 512);
+      const float r0 = __bfloat162float(k_rp[lane]);
+      const float r1 = __bfloat162float(k_rp[32 + lane]);
+      const float r2 = __shfl_down_sync(0xffffffffu, r0, 16);
+      const float r3 = __shfl_down_sync(0xffffffffu, r1, 16);
+      if (half == 0) s_rope[tok][k] = make_float4(r0, r1, r2, r3);
+    }
+  }
+}
+
+struct MlaSplitV3F32Smem {
+  MlaHW16F32Page pg[2];
+  int meta[6];
+};
+
+// Bit-exact Prefill MLA attention v3 (Grid: [T, 1, 1], Block: [256, 1, 1], Dynamic SMEM: 73728 B)
+extern "C" __global__ __launch_bounds__(256, 1) void mla_attn_fp8_prefill_v3(
+    const bf16* __restrict__ q_abs,          // [T, 32, 576]
+    const void* __restrict__ kv_cache,
+    const int* __restrict__ block_table,     // [seqs, max_blocks] (seq 0)
+    const long long* __restrict__ positions, // [T]
+    bf16* __restrict__ o_lat,                // [T, 32, 512]
+    int T,
+    int mla_idx,
+    int max_blocks) {
+  const int row = (T - 1) - (int)blockIdx.x;
+  if (row < 0 || row >= T) return;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int k = lane & 15;
+  const int sw = lane >> 4;
+  const int h0 = wid * 4 + sw * 2;
+  const int h1 = h0 + 1;
+  const int kv_len = static_cast<int>(positions[row]) + 1;
+
+  float oa0[16], ob0[16], oa1[16], ob1[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    oa0[i] = 0.0f; ob0[i] = 0.0f;
+    oa1[i] = 0.0f; ob1[i] = 0.0f;
+  }
+  float m0 = -__builtin_inff(), l0 = 0.0f;
+  float m1 = -__builtin_inff(), l1 = 0.0f;
+
+  if (kv_len > 0) {
+    float qa0[16], qb0[16], qa1[16], qb1[16];
+    const bf16* qp0 = q_abs + ((long long)row * MLA_H + h0) * MLA_KVDIM;
+    const bf16* qp1 = q_abs + ((long long)row * MLA_H + h1) * MLA_KVDIM;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      qa0[i] = __bfloat162float(qp0[i * 32 + k]);
+      qb0[i] = __bfloat162float(qp0[i * 32 + k + 16]);
+      qa1[i] = __bfloat162float(qp1[i * 32 + k]);
+      qb1[i] = __bfloat162float(qp1[i * 32 + k + 16]);
+    }
+    const float q0ar0 = __bfloat162float(qp0[512 + k]);
+    const float q0ar1 = __bfloat162float(qp0[544 + k]);
+    const float q0br0 = __bfloat162float(qp0[512 + k + 16]);
+    const float q0br1 = __bfloat162float(qp0[544 + k + 16]);
+    const float q1ar0 = __bfloat162float(qp1[512 + k]);
+    const float q1ar1 = __bfloat162float(qp1[544 + k]);
+    const float q1br0 = __bfloat162float(qp1[512 + k + 16]);
+    const float q1br1 = __bfloat162float(qp1[544 + k + 16]);
+
+    auto qk_regs = [&](const float4& na0, const float4& na1, const float4& na2, const float4& na3,
+                       const float4& nb0, const float4& nb1, const float4& nb2, const float4& nb3,
+                       const float4& kr, float& out0, float& out1) {
+      float da0 = 0.0f, db0 = 0.0f, da1 = 0.0f, db1 = 0.0f;
+      da0 = fmaf(qa0[0],  na0.x, da0); da1 = fmaf(qa1[0],  na0.x, da1); db0 = fmaf(qb0[0],  nb0.x, db0); db1 = fmaf(qb1[0],  nb0.x, db1);
+      da0 = fmaf(qa0[1],  na0.y, da0); da1 = fmaf(qa1[1],  na0.y, da1); db0 = fmaf(qb0[1],  nb0.y, db0); db1 = fmaf(qb1[1],  nb0.y, db1);
+      da0 = fmaf(qa0[2],  na0.z, da0); da1 = fmaf(qa1[2],  na0.z, da1); db0 = fmaf(qb0[2],  nb0.z, db0); db1 = fmaf(qb1[2],  nb0.z, db1);
+      da0 = fmaf(qa0[3],  na0.w, da0); da1 = fmaf(qa1[3],  na0.w, da1); db0 = fmaf(qb0[3],  nb0.w, db0); db1 = fmaf(qb1[3],  nb0.w, db1);
+      da0 = fmaf(qa0[4],  na1.x, da0); da1 = fmaf(qa1[4],  na1.x, da1); db0 = fmaf(qb0[4],  nb1.x, db0); db1 = fmaf(qb1[4],  nb1.x, db1);
+      da0 = fmaf(qa0[5],  na1.y, da0); da1 = fmaf(qa1[5],  na1.y, da1); db0 = fmaf(qb0[5],  nb1.y, db0); db1 = fmaf(qb1[5],  nb1.y, db1);
+      da0 = fmaf(qa0[6],  na1.z, da0); da1 = fmaf(qa1[6],  na1.z, da1); db0 = fmaf(qb0[6],  nb1.z, db0); db1 = fmaf(qb1[6],  nb1.z, db1);
+      da0 = fmaf(qa0[7],  na1.w, da0); da1 = fmaf(qa1[7],  na1.w, da1); db0 = fmaf(qb0[7],  nb1.w, db0); db1 = fmaf(qb1[7],  nb1.w, db1);
+      da0 = fmaf(qa0[8],  na2.x, da0); da1 = fmaf(qa1[8],  na2.x, da1); db0 = fmaf(qb0[8],  nb2.x, db0); db1 = fmaf(qb1[8],  nb2.x, db1);
+      da0 = fmaf(qa0[9],  na2.y, da0); da1 = fmaf(qa1[9],  na2.y, da1); db0 = fmaf(qb0[9],  nb2.y, db0); db1 = fmaf(qb1[9],  nb2.y, db1);
+      da0 = fmaf(qa0[10], na2.z, da0); da1 = fmaf(qa1[10], na2.z, da1); db0 = fmaf(qb0[10], nb2.z, db0); db1 = fmaf(qb1[10], nb2.z, db1);
+      da0 = fmaf(qa0[11], na2.w, da0); da1 = fmaf(qa1[11], na2.w, da1); db0 = fmaf(qb0[11], nb2.w, db0); db1 = fmaf(qb1[11], nb2.w, db1);
+      da0 = fmaf(qa0[12], na3.x, da0); da1 = fmaf(qa1[12], na3.x, da1); db0 = fmaf(qb0[12], nb3.x, db0); db1 = fmaf(qb1[12], nb3.x, db1);
+      da0 = fmaf(qa0[13], na3.y, da0); da1 = fmaf(qa1[13], na3.y, da1); db0 = fmaf(qb0[13], nb3.y, db0); db1 = fmaf(qb1[13], nb3.y, db1);
+      da0 = fmaf(qa0[14], na3.z, da0); da1 = fmaf(qa1[14], na3.z, da1); db0 = fmaf(qb0[14], nb3.z, db0); db1 = fmaf(qb1[14], nb3.z, db1);
+      da0 = fmaf(qa0[15], na3.w, da0); da1 = fmaf(qa1[15], na3.w, da1); db0 = fmaf(qb0[15], nb3.w, db0); db1 = fmaf(qb1[15], nb3.w, db1);
+      da0 = fmaf(q0ar0, kr.x, fmaf(q0ar1, kr.y, da0));
+      db0 = fmaf(q0br0, kr.z, fmaf(q0br1, kr.w, db0));
+      da1 = fmaf(q1ar0, kr.x, fmaf(q1ar1, kr.y, da1));
+      db1 = fmaf(q1br0, kr.z, fmaf(q1br1, kr.w, db1));
+      out0 = da0 + db0;
+      out1 = da1 + db1;
+    };
+
+    auto step_3way = [&](const MlaHW16F32Page& pg, int t_next, bool do_prefetch,
+                         float4& pa0, float4& pa1, float4& pa2, float4& pa3,
+                         float4& pb0, float4& pb1, float4& pb2, float4& pb3,
+                         const float4& na0, const float4& na1, const float4& na2, const float4& na3,
+                         const float4& nb0, const float4& nb1, const float4& nb2, const float4& nb3,
+                         float4& kr, float& dot0_prev, float& dot1_prev) {
+      const bool fast = (m0 >= dot0_prev && m1 >= dot1_prev && m0 > -__builtin_inff() && m1 > -__builtin_inff());
+      if (__all_sync(0xffffffffu, fast)) {
+        const float e_val = expf((k < 8) ? (dot0_prev - m0) : (dot1_prev - m1));
+        float d0, d1;
+        qk_regs(na0, na1, na2, na3, nb0, nb1, nb2, nb3, kr, d0, d1);
+        const float pv0 = __shfl_sync(0xffffffffu, e_val, (sw << 4) + 0);
+        const float pv1 = __shfl_sync(0xffffffffu, e_val, (sw << 4) + 8);
+        l0 += pv0;
+        l1 += pv1;
+
+        float s0 = __shfl_xor_sync(0xffffffffu, d0, 8), s1 = __shfl_xor_sync(0xffffffffu, d1, 8);
+        oa0[0] = fmaf(pv0, pa0.x, oa0[0]); oa1[0] = fmaf(pv1, pa0.x, oa1[0]); ob0[0] = fmaf(pv0, pb0.x, ob0[0]); ob1[0] = fmaf(pv1, pb0.x, ob1[0]);
+        oa0[1] = fmaf(pv0, pa0.y, oa0[1]); oa1[1] = fmaf(pv1, pa0.y, oa1[1]); ob0[1] = fmaf(pv0, pb0.y, ob0[1]); ob1[1] = fmaf(pv1, pb0.y, ob1[1]);
+        oa0[2] = fmaf(pv0, pa0.z, oa0[2]); oa1[2] = fmaf(pv1, pa0.z, oa1[2]); ob0[2] = fmaf(pv0, pb0.z, ob0[2]); ob1[2] = fmaf(pv1, pb0.z, ob1[2]);
+        oa0[3] = fmaf(pv0, pa0.w, oa0[3]); oa1[3] = fmaf(pv1, pa0.w, oa1[3]); ob0[3] = fmaf(pv0, pb0.w, ob0[3]); ob1[3] = fmaf(pv1, pb0.w, ob1[3]);
+        d0 += s0; d1 += s1;
+        s0 = __shfl_xor_sync(0xffffffffu, d0, 4); s1 = __shfl_xor_sync(0xffffffffu, d1, 4);
+        if (do_prefetch) { pa0 = mla_lds_f4_vol(&pg.lat[t_next][0][k]); pb0 = mla_lds_f4_vol(&pg.lat[t_next][4][k]); }
+
+        oa0[4] = fmaf(pv0, pa1.x, oa0[4]); oa1[4] = fmaf(pv1, pa1.x, oa1[4]); ob0[4] = fmaf(pv0, pb1.x, ob0[4]); ob1[4] = fmaf(pv1, pb1.x, ob1[4]);
+        oa0[5] = fmaf(pv0, pa1.y, oa0[5]); oa1[5] = fmaf(pv1, pa1.y, oa1[5]); ob0[5] = fmaf(pv0, pb1.y, ob0[5]); ob1[5] = fmaf(pv1, pb1.y, ob1[5]);
+        oa0[6] = fmaf(pv0, pa1.z, oa0[6]); oa1[6] = fmaf(pv1, pa1.z, oa1[6]); ob0[6] = fmaf(pv0, pb1.z, ob0[6]); ob1[6] = fmaf(pv1, pb1.z, ob1[6]);
+        oa0[7] = fmaf(pv0, pa1.w, oa0[7]); oa1[7] = fmaf(pv1, pa1.w, oa1[7]); ob0[7] = fmaf(pv0, pb1.w, ob0[7]); ob1[7] = fmaf(pv1, pb1.w, ob1[7]);
+        d0 += s0; d1 += s1;
+        s0 = __shfl_xor_sync(0xffffffffu, d0, 2); s1 = __shfl_xor_sync(0xffffffffu, d1, 2);
+        if (do_prefetch) { pa1 = mla_lds_f4_vol(&pg.lat[t_next][1][k]); pb1 = mla_lds_f4_vol(&pg.lat[t_next][5][k]); }
+
+        oa0[8]  = fmaf(pv0, pa2.x, oa0[8]);  oa1[8]  = fmaf(pv1, pa2.x, oa1[8]);  ob0[8]  = fmaf(pv0, pb2.x, ob0[8]);  ob1[8]  = fmaf(pv1, pb2.x, ob1[8]);
+        oa0[9]  = fmaf(pv0, pa2.y, oa0[9]);  oa1[9]  = fmaf(pv1, pa2.y, oa1[9]);  ob0[9]  = fmaf(pv0, pb2.y, ob0[9]);  ob1[9]  = fmaf(pv1, pb2.y, ob1[9]);
+        oa0[10] = fmaf(pv0, pa2.z, oa0[10]); oa1[10] = fmaf(pv1, pa2.z, oa1[10]); ob0[10] = fmaf(pv0, pb2.z, ob0[10]); ob1[10] = fmaf(pv1, pb2.z, ob1[10]);
+        oa0[11] = fmaf(pv0, pa2.w, oa0[11]); oa1[11] = fmaf(pv1, pa2.w, oa1[11]); ob0[11] = fmaf(pv0, pb2.w, ob0[11]); ob1[11] = fmaf(pv1, pb2.w, ob1[11]);
+        d0 += s0; d1 += s1;
+        s0 = __shfl_xor_sync(0xffffffffu, d0, 1); s1 = __shfl_xor_sync(0xffffffffu, d1, 1);
+        if (do_prefetch) { pa2 = mla_lds_f4_vol(&pg.lat[t_next][2][k]); pb2 = mla_lds_f4_vol(&pg.lat[t_next][6][k]); }
+
+        oa0[12] = fmaf(pv0, pa3.x, oa0[12]); oa1[12] = fmaf(pv1, pa3.x, oa1[12]); ob0[12] = fmaf(pv0, pb3.x, ob0[12]); ob1[12] = fmaf(pv1, pb3.x, ob1[12]);
+        oa0[13] = fmaf(pv0, pa3.y, oa0[13]); oa1[13] = fmaf(pv1, pa3.y, oa1[13]); ob0[13] = fmaf(pv0, pb3.y, ob0[13]); ob1[13] = fmaf(pv1, pb3.y, ob1[13]);
+        oa0[14] = fmaf(pv0, pa3.z, oa0[14]); oa1[14] = fmaf(pv1, pa3.z, oa1[14]); ob0[14] = fmaf(pv0, pb3.z, ob0[14]); ob1[14] = fmaf(pv1, pb3.z, ob1[14]);
+        oa0[15] = fmaf(pv0, pa3.w, oa0[15]); oa1[15] = fmaf(pv1, pa3.w, oa1[15]); ob0[15] = fmaf(pv0, pb3.w, ob0[15]); ob1[15] = fmaf(pv1, pb3.w, ob1[15]);
+        dot0_prev = (d0 + s0) * MLA_SCALE;
+        dot1_prev = (d1 + s1) * MLA_SCALE;
+        if (do_prefetch) {
+          pa3 = mla_lds_f4_vol(&pg.lat[t_next][3][k]);
+          pb3 = mla_lds_f4_vol(&pg.lat[t_next][7][k]);
+          kr  = mla_lds_f4_vol(&pg.rope[t_next][k]);
+        }
+      } else {
+        mla_hw16_f32_slow_update(pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3, dot0_prev, oa0, ob0, m0, l0);
+        mla_hw16_f32_slow_update(pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3, dot1_prev, oa1, ob1, m1, l1);
+        qk_regs(na0, na1, na2, na3, nb0, nb1, nb2, nb3, kr, dot0_prev, dot1_prev);
+        subwarp16_sum_xor2(dot0_prev, dot1_prev);
+        dot0_prev *= MLA_SCALE;
+        dot1_prev *= MLA_SCALE;
+        if (do_prefetch) {
+          pa0 = pg.lat[t_next][0][k]; pb0 = pg.lat[t_next][4][k];
+          pa1 = pg.lat[t_next][1][k]; pb1 = pg.lat[t_next][5][k];
+          pa2 = pg.lat[t_next][2][k]; pb2 = pg.lat[t_next][6][k];
+          pa3 = pg.lat[t_next][3][k]; pb3 = pg.lat[t_next][7][k];
+          kr  = pg.rope[t_next][k];
+        }
+      }
+    };
+
+    auto epilogue_fast_or_slow = [&](const float4& a0, const float4& a1, const float4& a2, const float4& a3,
+                                     const float4& b0, const float4& b1, const float4& b2, const float4& b3,
+                                     float dot0, float dot1) {
+      const bool fast = (m0 >= dot0 && m1 >= dot1 && m0 > -__builtin_inff() && m1 > -__builtin_inff());
+      if (__all_sync(0xffffffffu, fast)) {
+        const float e_val = expf((k < 8) ? (dot0 - m0) : (dot1 - m1));
+        const float pv0 = __shfl_sync(0xffffffffu, e_val, (sw << 4) + 0);
+        const float pv1 = __shfl_sync(0xffffffffu, e_val, (sw << 4) + 8);
+        l0 += pv0;
+        l1 += pv1;
+        oa0[0]  = fmaf(pv0, a0.x, oa0[0]);  oa1[0]  = fmaf(pv1, a0.x, oa1[0]);  ob0[0]  = fmaf(pv0, b0.x, ob0[0]);  ob1[0]  = fmaf(pv1, b0.x, ob1[0]);
+        oa0[1]  = fmaf(pv0, a0.y, oa0[1]);  oa1[1]  = fmaf(pv1, a0.y, oa1[1]);  ob0[1]  = fmaf(pv0, b0.y, ob0[1]);  ob1[1]  = fmaf(pv1, b0.y, ob1[1]);
+        oa0[2]  = fmaf(pv0, a0.z, oa0[2]);  oa1[2]  = fmaf(pv1, a0.z, oa1[2]);  ob0[2]  = fmaf(pv0, b0.z, ob0[2]);  ob1[2]  = fmaf(pv1, b0.z, ob1[2]);
+        oa0[3]  = fmaf(pv0, a0.w, oa0[3]);  oa1[3]  = fmaf(pv1, a0.w, oa1[3]);  ob0[3]  = fmaf(pv0, b0.w, ob0[3]);  ob1[3]  = fmaf(pv1, b0.w, ob1[3]);
+        oa0[4]  = fmaf(pv0, a1.x, oa0[4]);  oa1[4]  = fmaf(pv1, a1.x, oa1[4]);  ob0[4]  = fmaf(pv0, b1.x, ob0[4]);  ob1[4]  = fmaf(pv1, b1.x, ob1[4]);
+        oa0[5]  = fmaf(pv0, a1.y, oa0[5]);  oa1[5]  = fmaf(pv1, a1.y, oa1[5]);  ob0[5]  = fmaf(pv0, b1.y, ob0[5]);  ob1[5]  = fmaf(pv1, b1.y, ob1[5]);
+        oa0[6]  = fmaf(pv0, a1.z, oa0[6]);  oa1[6]  = fmaf(pv1, a1.z, oa1[6]);  ob0[6]  = fmaf(pv0, b1.z, ob0[6]);  ob1[6]  = fmaf(pv1, b1.z, ob1[6]);
+        oa0[7]  = fmaf(pv0, a1.w, oa0[7]);  oa1[7]  = fmaf(pv1, a1.w, oa1[7]);  ob0[7]  = fmaf(pv0, b1.w, ob0[7]);  ob1[7]  = fmaf(pv1, b1.w, ob1[7]);
+        oa0[8]  = fmaf(pv0, a2.x, oa0[8]);  oa1[8]  = fmaf(pv1, a2.x, oa1[8]);  ob0[8]  = fmaf(pv0, b2.x, ob0[8]);  ob1[8]  = fmaf(pv1, b2.x, ob1[8]);
+        oa0[9]  = fmaf(pv0, a2.y, oa0[9]);  oa1[9]  = fmaf(pv1, a2.y, oa1[9]);  ob0[9]  = fmaf(pv0, b2.y, ob0[9]);  ob1[9]  = fmaf(pv1, b2.y, ob1[9]);
+        oa0[10] = fmaf(pv0, a2.z, oa0[10]); oa1[10] = fmaf(pv1, a2.z, oa1[10]); ob0[10] = fmaf(pv0, b2.z, ob0[10]); ob1[10] = fmaf(pv1, b2.z, ob1[10]);
+        oa0[11] = fmaf(pv0, a2.w, oa0[11]); oa1[11] = fmaf(pv1, a2.w, oa1[11]); ob0[11] = fmaf(pv0, b2.w, ob0[11]); ob1[11] = fmaf(pv1, b2.w, ob1[11]);
+        oa0[12] = fmaf(pv0, a3.x, oa0[12]); oa1[12] = fmaf(pv1, a3.x, oa1[12]); ob0[12] = fmaf(pv0, b3.x, ob0[12]); ob1[12] = fmaf(pv1, b3.x, ob1[12]);
+        oa0[13] = fmaf(pv0, a3.y, oa0[13]); oa1[13] = fmaf(pv1, a3.y, oa1[13]); ob0[13] = fmaf(pv0, b3.y, ob0[13]); ob1[13] = fmaf(pv1, b3.y, ob1[13]);
+        oa0[14] = fmaf(pv0, a3.z, oa0[14]); oa1[14] = fmaf(pv1, a3.z, oa1[14]); ob0[14] = fmaf(pv0, b3.z, ob0[14]); ob1[14] = fmaf(pv1, b3.z, ob1[14]);
+        oa0[15] = fmaf(pv0, a3.w, oa0[15]); oa1[15] = fmaf(pv1, a3.w, oa1[15]); ob0[15] = fmaf(pv0, b3.w, ob0[15]); ob1[15] = fmaf(pv1, b3.w, ob1[15]);
+      } else {
+        mla_hw16_f32_slow_update(a0, a1, a2, a3, b0, b1, b2, b3, dot0, oa0, ob0, m0, l0);
+        mla_hw16_f32_slow_update(a0, a1, a2, a3, b0, b1, b2, b3, dot1, oa1, ob1, m1, l1);
+      }
+    };
+
+    extern __shared__ char mla_v3_smem[];
+    MlaHW16F32Page* pg = reinterpret_cast<MlaHW16F32Page*>(mla_v3_smem);
+    const int p_last = (kv_len - 1) >> 4;
+    mla_load_f32_page_w8(
+        pg[0].lat, pg[0].rope,
+        mla_page_ptr(kv_cache, block_table[0], mla_idx),
+        min(MLA_PAGE, kv_len), wid, lane);
+    __syncthreads();
+
+    for (int p = 0; p <= p_last; ++p) {
+      const int cur = p & 1;
+      const int t_hi = min(MLA_PAGE, kv_len - (p << 4));
+      const int nxt_t_hi = (p + 1 <= p_last) ? min(MLA_PAGE, kv_len - ((p + 1) << 4)) : 0;
+      if (t_hi == MLA_PAGE) {
+        const char* nxt_pbase = (p + 1 <= p_last) ? mla_page_ptr(kv_cache, block_table[p + 1], mla_idx) : nullptr;
+        float4 aa0 = pg[cur].lat[0][0][k], ab0 = pg[cur].lat[0][4][k];
+        float4 aa1 = pg[cur].lat[0][1][k], ab1 = pg[cur].lat[0][5][k];
+        float4 aa2 = pg[cur].lat[0][2][k], ab2 = pg[cur].lat[0][6][k];
+        float4 aa3 = pg[cur].lat[0][3][k], ab3 = pg[cur].lat[0][7][k];
+        float4 kr  = pg[cur].rope[0][k];
+        float dot0_prev, dot1_prev;
+        qk_regs(aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3, kr, dot0_prev, dot1_prev);
+        float4 ba0 = pg[cur].lat[1][0][k], bb0 = pg[cur].lat[1][4][k];
+        float4 ba1 = pg[cur].lat[1][1][k], bb1 = pg[cur].lat[1][5][k];
+        float4 ba2 = pg[cur].lat[1][2][k], bb2 = pg[cur].lat[1][6][k];
+        float4 ba3 = pg[cur].lat[1][3][k], bb3 = pg[cur].lat[1][7][k];
+        kr = pg[cur].rope[1][k];
+        subwarp16_sum_xor2(dot0_prev, dot1_prev);
+        dot0_prev *= MLA_SCALE;
+        dot1_prev *= MLA_SCALE;
+
+        for (int t = 1; t < 13; t += 2) {
+          step_3way(pg[cur], t + 1, true, aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3,
+                                          ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3, kr, dot0_prev, dot1_prev);
+          step_3way(pg[cur], t + 2, true, ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3,
+                                          aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3, kr, dot0_prev, dot1_prev);
+        }
+        if (nxt_pbase) {
+          mla_prefetch_page_l1_w8(nxt_pbase, nxt_t_hi, wid, lane);
+        }
+        step_3way(pg[cur], 14, true,  aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3,
+                                      ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3, kr, dot0_prev, dot1_prev);
+        step_3way(pg[cur], 15, true,  ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3,
+                                      aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3, kr, dot0_prev, dot1_prev);
+        step_3way(pg[cur], 0,  false, aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3,
+                                      ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3, kr, dot0_prev, dot1_prev);
+        epilogue_fast_or_slow(ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3, dot0_prev, dot1_prev);
+
+        if (nxt_pbase) {
+          mla_load_f32_page_w8(
+              pg[(p + 1) & 1].lat, pg[(p + 1) & 1].rope,
+              nxt_pbase, nxt_t_hi, wid, lane);
+        }
+      } else {
+        for (int t = 0; t < t_hi; ++t) {
+          const float4 a0 = pg[cur].lat[t][0][k], b0 = pg[cur].lat[t][4][k];
+          const float4 a1 = pg[cur].lat[t][1][k], b1 = pg[cur].lat[t][5][k];
+          const float4 a2 = pg[cur].lat[t][2][k], b2 = pg[cur].lat[t][6][k];
+          const float4 a3 = pg[cur].lat[t][3][k], b3 = pg[cur].lat[t][7][k];
+          const float4 kr = pg[cur].rope[t][k];
+          float dot0, dot1;
+          qk_regs(a0, a1, a2, a3, b0, b1, b2, b3, kr, dot0, dot1);
+          subwarp16_sum_xor2(dot0, dot1);
+          dot0 *= MLA_SCALE;
+          dot1 *= MLA_SCALE;
+          mla_hw16_f32_slow_update(a0, a1, a2, a3, b0, b1, b2, b3, dot0, oa0, ob0, m0, l0);
+          mla_hw16_f32_slow_update(a0, a1, a2, a3, b0, b1, b2, b3, dot1, oa1, ob1, m1, l1);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+  const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+  bf16* dst0 = o_lat + ((long long)row * MLA_H + h0) * MLA_LAT;
+  bf16* dst1 = o_lat + ((long long)row * MLA_H + h1) * MLA_LAT;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    dst0[i * 32 + k] = __float2bfloat16_rn(oa0[i] * inv_l0);
+    dst0[i * 32 + k + 16] = __float2bfloat16_rn(ob0[i] * inv_l0);
+    dst1[i * 32 + k] = __float2bfloat16_rn(oa1[i] * inv_l1);
+    dst1[i * 32 + k + 16] = __float2bfloat16_rn(ob1[i] * inv_l1);
+  }
+}
+
+// Bit-exact 2-head/subwarp 3-way pipelined Split-KV MLA v3 (256T, Dynamic SMEM: 73760 B, PDL).
+template <int RPS, int H_TILE>
+__device__ __forceinline__ void mla_split_v3_2h_impl(
+    const bf16* __restrict__ q_abs,
+    const void* __restrict__ kv_cache,
+    const int* __restrict__ block_table,
+    const long long* __restrict__ positions,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int seqs,
+    int mla_idx,
+    int max_blocks,
+    int num_splits) {
+  constexpr int H_GRPS = MLA_H / H_TILE;
+  constexpr int H_PAIRS = H_TILE / 2;
+  const int hg = blockIdx.x;
+  const int seq = blockIdx.y;
+  const int sp = blockIdx.z;
+  if (hg >= H_GRPS || seq >= seqs || sp >= num_splits) return;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int k = lane & 15;
+  const int sw = lane >> 4;
+  const int flat = wid * 2 + sw;
+  const int rq = flat / H_PAIRS;
+  const int lp = flat % H_PAIRS;
+  const int my_row = seq * RPS + rq;
+  const int h0 = hg * H_TILE + lp * 2;
+  const int h1 = h0 + 1;
+
+  mla_pdl_wait();
+
+  extern __shared__ char mla_v3_smem[];
+  MlaSplitV3F32Smem* sm = reinterpret_cast<MlaSplitV3F32Smem*>(mla_v3_smem);
+  if (tid == 0) {
+    int p_ulo = 0x7fffffff, p_uhi = -1;
+    int t_ulo = 0x7fffffff, t_uhi = 0;
+    int p_flo = 0, p_fhi = 0x7fffffff;
+    bool any_empty = false;
+#pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+      const int kl = static_cast<int>(positions[seq * RPS + r]) + 1;
+      const int tp = (kl + MLA_PAGE - 1) >> 4;
+      const int pps = (tp + num_splits - 1) / num_splits;
+      const int p0 = sp * pps;
+      const int p1 = min(tp, p0 + pps);
+      const int ts = min(kl, p0 << 4);
+      const int te = min(kl, p1 << 4);
+      if (ts < te) {
+        p_ulo = min(p_ulo, ts >> 4);
+        p_uhi = max(p_uhi, (te - 1) >> 4);
+        t_ulo = min(t_ulo, ts);
+        t_uhi = max(t_uhi, te);
+        p_flo = max(p_flo, (ts + MLA_PAGE - 1) >> 4);
+        p_fhi = min(p_fhi, te >> 4);
+      } else {
+        any_empty = true;
+      }
+    }
+    if (any_empty) { p_flo = p_uhi + 1; p_fhi = -1; }
+    sm->meta[0] = p_ulo; sm->meta[1] = p_uhi;
+    sm->meta[2] = t_ulo; sm->meta[3] = t_uhi;
+    sm->meta[4] = p_flo; sm->meta[5] = p_fhi;
+  }
+  __syncthreads();
+
+  const int p_union_lo = sm->meta[0];
+  const int p_union_hi = sm->meta[1];
+  const int tok_union_lo = sm->meta[2];
+  const int tok_union_hi = sm->meta[3];
+  const int p_fast_lo = sm->meta[4];
+  const int p_fast_hi = sm->meta[5];
+
+  int my_tok_start = 0, my_tok_end = 0;
+  if constexpr (RPS > 1) {
+    const int kl = static_cast<int>(positions[my_row]) + 1;
+    const int tp = (kl + MLA_PAGE - 1) >> 4;
+    const int pps = (tp + num_splits - 1) / num_splits;
+    const int p0 = sp * pps;
+    const int p1 = min(tp, p0 + pps);
+    my_tok_start = min(kl, p0 << 4);
+    my_tok_end = min(kl, p1 << 4);
+  }
+
+  float oa0[16], ob0[16], oa1[16], ob1[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    oa0[i] = 0.0f; ob0[i] = 0.0f;
+    oa1[i] = 0.0f; ob1[i] = 0.0f;
+  }
+  float m0 = -__builtin_inff(), l0 = 0.0f;
+  float m1 = -__builtin_inff(), l1 = 0.0f;
+
+  if (p_union_lo <= p_union_hi) {
+    float qa0[16], qb0[16], qa1[16], qb1[16];
+    const bf16* qp0 = q_abs + ((long long)my_row * MLA_H + h0) * MLA_KVDIM;
+    const bf16* qp1 = q_abs + ((long long)my_row * MLA_H + h1) * MLA_KVDIM;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      qa0[i] = __bfloat162float(qp0[i * 32 + k]);
+      qb0[i] = __bfloat162float(qp0[i * 32 + k + 16]);
+      qa1[i] = __bfloat162float(qp1[i * 32 + k]);
+      qb1[i] = __bfloat162float(qp1[i * 32 + k + 16]);
+    }
+    const float q0ar0 = __bfloat162float(qp0[512 + k]);
+    const float q0ar1 = __bfloat162float(qp0[544 + k]);
+    const float q0br0 = __bfloat162float(qp0[512 + k + 16]);
+    const float q0br1 = __bfloat162float(qp0[544 + k + 16]);
+    const float q1ar0 = __bfloat162float(qp1[512 + k]);
+    const float q1ar1 = __bfloat162float(qp1[544 + k]);
+    const float q1br0 = __bfloat162float(qp1[512 + k + 16]);
+    const float q1br1 = __bfloat162float(qp1[544 + k + 16]);
+
+    auto qk_regs = [&](const float4& na0, const float4& na1, const float4& na2, const float4& na3,
+                       const float4& nb0, const float4& nb1, const float4& nb2, const float4& nb3,
+                       const float4& kr, float& out0, float& out1) {
+      float da0 = 0.0f, db0 = 0.0f, da1 = 0.0f, db1 = 0.0f;
+      da0 = fmaf(qa0[0],  na0.x, da0); da1 = fmaf(qa1[0],  na0.x, da1); db0 = fmaf(qb0[0],  nb0.x, db0); db1 = fmaf(qb1[0],  nb0.x, db1);
+      da0 = fmaf(qa0[1],  na0.y, da0); da1 = fmaf(qa1[1],  na0.y, da1); db0 = fmaf(qb0[1],  nb0.y, db0); db1 = fmaf(qb1[1],  nb0.y, db1);
+      da0 = fmaf(qa0[2],  na0.z, da0); da1 = fmaf(qa1[2],  na0.z, da1); db0 = fmaf(qb0[2],  nb0.z, db0); db1 = fmaf(qb1[2],  nb0.z, db1);
+      da0 = fmaf(qa0[3],  na0.w, da0); da1 = fmaf(qa1[3],  na0.w, da1); db0 = fmaf(qb0[3],  nb0.w, db0); db1 = fmaf(qb1[3],  nb0.w, db1);
+      da0 = fmaf(qa0[4],  na1.x, da0); da1 = fmaf(qa1[4],  na1.x, da1); db0 = fmaf(qb0[4],  nb1.x, db0); db1 = fmaf(qb1[4],  nb1.x, db1);
+      da0 = fmaf(qa0[5],  na1.y, da0); da1 = fmaf(qa1[5],  na1.y, da1); db0 = fmaf(qb0[5],  nb1.y, db0); db1 = fmaf(qb1[5],  nb1.y, db1);
+      da0 = fmaf(qa0[6],  na1.z, da0); da1 = fmaf(qa1[6],  na1.z, da1); db0 = fmaf(qb0[6],  nb1.z, db0); db1 = fmaf(qb1[6],  nb1.z, db1);
+      da0 = fmaf(qa0[7],  na1.w, da0); da1 = fmaf(qa1[7],  na1.w, da1); db0 = fmaf(qb0[7],  nb1.w, db0); db1 = fmaf(qb1[7],  nb1.w, db1);
+      da0 = fmaf(qa0[8],  na2.x, da0); da1 = fmaf(qa1[8],  na2.x, da1); db0 = fmaf(qb0[8],  nb2.x, db0); db1 = fmaf(qb1[8],  nb2.x, db1);
+      da0 = fmaf(qa0[9],  na2.y, da0); da1 = fmaf(qa1[9],  na2.y, da1); db0 = fmaf(qb0[9],  nb2.y, db0); db1 = fmaf(qb1[9],  nb2.y, db1);
+      da0 = fmaf(qa0[10], na2.z, da0); da1 = fmaf(qa1[10], na2.z, da1); db0 = fmaf(qb0[10], nb2.z, db0); db1 = fmaf(qb1[10], nb2.z, db1);
+      da0 = fmaf(qa0[11], na2.w, da0); da1 = fmaf(qa1[11], na2.w, da1); db0 = fmaf(qb0[11], nb2.w, db0); db1 = fmaf(qb1[11], nb2.w, db1);
+      da0 = fmaf(qa0[12], na3.x, da0); da1 = fmaf(qa1[12], na3.x, da1); db0 = fmaf(qb0[12], nb3.x, db0); db1 = fmaf(qb1[12], nb3.x, db1);
+      da0 = fmaf(qa0[13], na3.y, da0); da1 = fmaf(qa1[13], na3.y, da1); db0 = fmaf(qb0[13], nb3.y, db0); db1 = fmaf(qb1[13], nb3.y, db1);
+      da0 = fmaf(qa0[14], na3.z, da0); da1 = fmaf(qa1[14], na3.z, da1); db0 = fmaf(qb0[14], nb3.z, db0); db1 = fmaf(qb1[14], nb3.z, db1);
+      da0 = fmaf(qa0[15], na3.w, da0); da1 = fmaf(qa1[15], na3.w, da1); db0 = fmaf(qb0[15], nb3.w, db0); db1 = fmaf(qb1[15], nb3.w, db1);
+      da0 = fmaf(q0ar0, kr.x, fmaf(q0ar1, kr.y, da0));
+      db0 = fmaf(q0br0, kr.z, fmaf(q0br1, kr.w, db0));
+      da1 = fmaf(q1ar0, kr.x, fmaf(q1ar1, kr.y, da1));
+      db1 = fmaf(q1br0, kr.z, fmaf(q1br1, kr.w, db1));
+      out0 = da0 + db0;
+      out1 = da1 + db1;
+    };
+
+    auto step_3way = [&](const MlaHW16F32Page& pg, int t_next, bool do_prefetch,
+                         float4& pa0, float4& pa1, float4& pa2, float4& pa3,
+                         float4& pb0, float4& pb1, float4& pb2, float4& pb3,
+                         const float4& na0, const float4& na1, const float4& na2, const float4& na3,
+                         const float4& nb0, const float4& nb1, const float4& nb2, const float4& nb3,
+                         float4& kr, float& dot0_prev, float& dot1_prev) {
+      const bool fast = (m0 >= dot0_prev && m1 >= dot1_prev && m0 > -__builtin_inff() && m1 > -__builtin_inff());
+      if (__all_sync(0xffffffffu, fast)) {
+        const float e_val = expf((k < 8) ? (dot0_prev - m0) : (dot1_prev - m1));
+        float d0, d1;
+        qk_regs(na0, na1, na2, na3, nb0, nb1, nb2, nb3, kr, d0, d1);
+        const float pv0 = __shfl_sync(0xffffffffu, e_val, (sw << 4) + 0);
+        const float pv1 = __shfl_sync(0xffffffffu, e_val, (sw << 4) + 8);
+        l0 += pv0;
+        l1 += pv1;
+
+        float s0 = __shfl_xor_sync(0xffffffffu, d0, 8), s1 = __shfl_xor_sync(0xffffffffu, d1, 8);
+        oa0[0] = fmaf(pv0, pa0.x, oa0[0]); oa1[0] = fmaf(pv1, pa0.x, oa1[0]); ob0[0] = fmaf(pv0, pb0.x, ob0[0]); ob1[0] = fmaf(pv1, pb0.x, ob1[0]);
+        oa0[1] = fmaf(pv0, pa0.y, oa0[1]); oa1[1] = fmaf(pv1, pa0.y, oa1[1]); ob0[1] = fmaf(pv0, pb0.y, ob0[1]); ob1[1] = fmaf(pv1, pb0.y, ob1[1]);
+        oa0[2] = fmaf(pv0, pa0.z, oa0[2]); oa1[2] = fmaf(pv1, pa0.z, oa1[2]); ob0[2] = fmaf(pv0, pb0.z, ob0[2]); ob1[2] = fmaf(pv1, pb0.z, ob1[2]);
+        oa0[3] = fmaf(pv0, pa0.w, oa0[3]); oa1[3] = fmaf(pv1, pa0.w, oa1[3]); ob0[3] = fmaf(pv0, pb0.w, ob0[3]); ob1[3] = fmaf(pv1, pb0.w, ob1[3]);
+        d0 += s0; d1 += s1;
+        s0 = __shfl_xor_sync(0xffffffffu, d0, 4); s1 = __shfl_xor_sync(0xffffffffu, d1, 4);
+        if (do_prefetch) { pa0 = mla_lds_f4_vol(&pg.lat[t_next][0][k]); pb0 = mla_lds_f4_vol(&pg.lat[t_next][4][k]); }
+
+        oa0[4] = fmaf(pv0, pa1.x, oa0[4]); oa1[4] = fmaf(pv1, pa1.x, oa1[4]); ob0[4] = fmaf(pv0, pb1.x, ob0[4]); ob1[4] = fmaf(pv1, pb1.x, ob1[4]);
+        oa0[5] = fmaf(pv0, pa1.y, oa0[5]); oa1[5] = fmaf(pv1, pa1.y, oa1[5]); ob0[5] = fmaf(pv0, pb1.y, ob0[5]); ob1[5] = fmaf(pv1, pb1.y, ob1[5]);
+        oa0[6] = fmaf(pv0, pa1.z, oa0[6]); oa1[6] = fmaf(pv1, pa1.z, oa1[6]); ob0[6] = fmaf(pv0, pb1.z, ob0[6]); ob1[6] = fmaf(pv1, pb1.z, ob1[6]);
+        oa0[7] = fmaf(pv0, pa1.w, oa0[7]); oa1[7] = fmaf(pv1, pa1.w, oa1[7]); ob0[7] = fmaf(pv0, pb1.w, ob0[7]); ob1[7] = fmaf(pv1, pb1.w, ob1[7]);
+        d0 += s0; d1 += s1;
+        s0 = __shfl_xor_sync(0xffffffffu, d0, 2); s1 = __shfl_xor_sync(0xffffffffu, d1, 2);
+        if (do_prefetch) { pa1 = mla_lds_f4_vol(&pg.lat[t_next][1][k]); pb1 = mla_lds_f4_vol(&pg.lat[t_next][5][k]); }
+
+        oa0[8]  = fmaf(pv0, pa2.x, oa0[8]);  oa1[8]  = fmaf(pv1, pa2.x, oa1[8]);  ob0[8]  = fmaf(pv0, pb2.x, ob0[8]);  ob1[8]  = fmaf(pv1, pb2.x, ob1[8]);
+        oa0[9]  = fmaf(pv0, pa2.y, oa0[9]);  oa1[9]  = fmaf(pv1, pa2.y, oa1[9]);  ob0[9]  = fmaf(pv0, pb2.y, ob0[9]);  ob1[9]  = fmaf(pv1, pb2.y, ob1[9]);
+        oa0[10] = fmaf(pv0, pa2.z, oa0[10]); oa1[10] = fmaf(pv1, pa2.z, oa1[10]); ob0[10] = fmaf(pv0, pb2.z, ob0[10]); ob1[10] = fmaf(pv1, pb2.z, ob1[10]);
+        oa0[11] = fmaf(pv0, pa2.w, oa0[11]); oa1[11] = fmaf(pv1, pa2.w, oa1[11]); ob0[11] = fmaf(pv0, pb2.w, ob0[11]); ob1[11] = fmaf(pv1, pb2.w, ob1[11]);
+        d0 += s0; d1 += s1;
+        s0 = __shfl_xor_sync(0xffffffffu, d0, 1); s1 = __shfl_xor_sync(0xffffffffu, d1, 1);
+        if (do_prefetch) { pa2 = mla_lds_f4_vol(&pg.lat[t_next][2][k]); pb2 = mla_lds_f4_vol(&pg.lat[t_next][6][k]); }
+
+        oa0[12] = fmaf(pv0, pa3.x, oa0[12]); oa1[12] = fmaf(pv1, pa3.x, oa1[12]); ob0[12] = fmaf(pv0, pb3.x, ob0[12]); ob1[12] = fmaf(pv1, pb3.x, ob1[12]);
+        oa0[13] = fmaf(pv0, pa3.y, oa0[13]); oa1[13] = fmaf(pv1, pa3.y, oa1[13]); ob0[13] = fmaf(pv0, pb3.y, ob0[13]); ob1[13] = fmaf(pv1, pb3.y, ob1[13]);
+        oa0[14] = fmaf(pv0, pa3.z, oa0[14]); oa1[14] = fmaf(pv1, pa3.z, oa1[14]); ob0[14] = fmaf(pv0, pb3.z, ob0[14]); ob1[14] = fmaf(pv1, pb3.z, ob1[14]);
+        oa0[15] = fmaf(pv0, pa3.w, oa0[15]); oa1[15] = fmaf(pv1, pa3.w, oa1[15]); ob0[15] = fmaf(pv0, pb3.w, ob0[15]); ob1[15] = fmaf(pv1, pb3.w, ob1[15]);
+        dot0_prev = (d0 + s0) * MLA_SCALE;
+        dot1_prev = (d1 + s1) * MLA_SCALE;
+        if (do_prefetch) {
+          pa3 = mla_lds_f4_vol(&pg.lat[t_next][3][k]);
+          pb3 = mla_lds_f4_vol(&pg.lat[t_next][7][k]);
+          kr  = mla_lds_f4_vol(&pg.rope[t_next][k]);
+        }
+      } else {
+        mla_hw16_f32_slow_update(pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3, dot0_prev, oa0, ob0, m0, l0);
+        mla_hw16_f32_slow_update(pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3, dot1_prev, oa1, ob1, m1, l1);
+        qk_regs(na0, na1, na2, na3, nb0, nb1, nb2, nb3, kr, dot0_prev, dot1_prev);
+        subwarp16_sum_xor2(dot0_prev, dot1_prev);
+        dot0_prev *= MLA_SCALE;
+        dot1_prev *= MLA_SCALE;
+        if (do_prefetch) {
+          pa0 = pg.lat[t_next][0][k]; pb0 = pg.lat[t_next][4][k];
+          pa1 = pg.lat[t_next][1][k]; pb1 = pg.lat[t_next][5][k];
+          pa2 = pg.lat[t_next][2][k]; pb2 = pg.lat[t_next][6][k];
+          pa3 = pg.lat[t_next][3][k]; pb3 = pg.lat[t_next][7][k];
+          kr  = pg.rope[t_next][k];
+        }
+      }
+    };
+
+    auto epilogue_fast_or_slow = [&](const float4& a0, const float4& a1, const float4& a2, const float4& a3,
+                                     const float4& b0, const float4& b1, const float4& b2, const float4& b3,
+                                     float dot0, float dot1) {
+      const bool fast = (m0 >= dot0 && m1 >= dot1 && m0 > -__builtin_inff() && m1 > -__builtin_inff());
+      if (__all_sync(0xffffffffu, fast)) {
+        const float e_val = expf((k < 8) ? (dot0 - m0) : (dot1 - m1));
+        const float pv0 = __shfl_sync(0xffffffffu, e_val, (sw << 4) + 0);
+        const float pv1 = __shfl_sync(0xffffffffu, e_val, (sw << 4) + 8);
+        l0 += pv0;
+        l1 += pv1;
+        oa0[0]  = fmaf(pv0, a0.x, oa0[0]);  oa1[0]  = fmaf(pv1, a0.x, oa1[0]);  ob0[0]  = fmaf(pv0, b0.x, ob0[0]);  ob1[0]  = fmaf(pv1, b0.x, ob1[0]);
+        oa0[1]  = fmaf(pv0, a0.y, oa0[1]);  oa1[1]  = fmaf(pv1, a0.y, oa1[1]);  ob0[1]  = fmaf(pv0, b0.y, ob0[1]);  ob1[1]  = fmaf(pv1, b0.y, ob1[1]);
+        oa0[2]  = fmaf(pv0, a0.z, oa0[2]);  oa1[2]  = fmaf(pv1, a0.z, oa1[2]);  ob0[2]  = fmaf(pv0, b0.z, ob0[2]);  ob1[2]  = fmaf(pv1, b0.z, ob1[2]);
+        oa0[3]  = fmaf(pv0, a0.w, oa0[3]);  oa1[3]  = fmaf(pv1, a0.w, oa1[3]);  ob0[3]  = fmaf(pv0, b0.w, ob0[3]);  ob1[3]  = fmaf(pv1, b0.w, ob1[3]);
+        oa0[4]  = fmaf(pv0, a1.x, oa0[4]);  oa1[4]  = fmaf(pv1, a1.x, oa1[4]);  ob0[4]  = fmaf(pv0, b1.x, ob0[4]);  ob1[4]  = fmaf(pv1, b1.x, ob1[4]);
+        oa0[5]  = fmaf(pv0, a1.y, oa0[5]);  oa1[5]  = fmaf(pv1, a1.y, oa1[5]);  ob0[5]  = fmaf(pv0, b1.y, ob0[5]);  ob1[5]  = fmaf(pv1, b1.y, ob1[5]);
+        oa0[6]  = fmaf(pv0, a1.z, oa0[6]);  oa1[6]  = fmaf(pv1, a1.z, oa1[6]);  ob0[6]  = fmaf(pv0, b1.z, ob0[6]);  ob1[6]  = fmaf(pv1, b1.z, ob1[6]);
+        oa0[7]  = fmaf(pv0, a1.w, oa0[7]);  oa1[7]  = fmaf(pv1, a1.w, oa1[7]);  ob0[7]  = fmaf(pv0, b1.w, ob0[7]);  ob1[7]  = fmaf(pv1, b1.w, ob1[7]);
+        oa0[8]  = fmaf(pv0, a2.x, oa0[8]);  oa1[8]  = fmaf(pv1, a2.x, oa1[8]);  ob0[8]  = fmaf(pv0, b2.x, ob0[8]);  ob1[8]  = fmaf(pv1, b2.x, ob1[8]);
+        oa0[9]  = fmaf(pv0, a2.y, oa0[9]);  oa1[9]  = fmaf(pv1, a2.y, oa1[9]);  ob0[9]  = fmaf(pv0, b2.y, ob0[9]);  ob1[9]  = fmaf(pv1, b2.y, ob1[9]);
+        oa0[10] = fmaf(pv0, a2.z, oa0[10]); oa1[10] = fmaf(pv1, a2.z, oa1[10]); ob0[10] = fmaf(pv0, b2.z, ob0[10]); ob1[10] = fmaf(pv1, b2.z, ob1[10]);
+        oa0[11] = fmaf(pv0, a2.w, oa0[11]); oa1[11] = fmaf(pv1, a2.w, oa1[11]); ob0[11] = fmaf(pv0, b2.w, ob0[11]); ob1[11] = fmaf(pv1, b2.w, ob1[11]);
+        oa0[12] = fmaf(pv0, a3.x, oa0[12]); oa1[12] = fmaf(pv1, a3.x, oa1[12]); ob0[12] = fmaf(pv0, b3.x, ob0[12]); ob1[12] = fmaf(pv1, b3.x, ob1[12]);
+        oa0[13] = fmaf(pv0, a3.y, oa0[13]); oa1[13] = fmaf(pv1, a3.y, oa1[13]); ob0[13] = fmaf(pv0, b3.y, ob0[13]); ob1[13] = fmaf(pv1, b3.y, ob1[13]);
+        oa0[14] = fmaf(pv0, a3.z, oa0[14]); oa1[14] = fmaf(pv1, a3.z, oa1[14]); ob0[14] = fmaf(pv0, b3.z, ob0[14]); ob1[14] = fmaf(pv1, b3.z, ob1[14]);
+        oa0[15] = fmaf(pv0, a3.w, oa0[15]); oa1[15] = fmaf(pv1, a3.w, oa1[15]); ob0[15] = fmaf(pv0, b3.w, ob0[15]); ob1[15] = fmaf(pv1, b3.w, ob1[15]);
+      } else {
+        mla_hw16_f32_slow_update(a0, a1, a2, a3, b0, b1, b2, b3, dot0, oa0, ob0, m0, l0);
+        mla_hw16_f32_slow_update(a0, a1, a2, a3, b0, b1, b2, b3, dot1, oa1, ob1, m1, l1);
+      }
+    };
+
+    const int* bt_row = block_table + (long long)seq * max_blocks;
+    {
+      const int p0_tok0 = p_union_lo << 4;
+      mla_load_f32_page_range_w8(
+          sm->pg[0].lat, sm->pg[0].rope,
+          mla_page_ptr(kv_cache, bt_row[p_union_lo], mla_idx),
+          max(0, tok_union_lo - p0_tok0), min(MLA_PAGE, tok_union_hi - p0_tok0), wid, lane);
+      __syncthreads();
+    }
+
+    for (int p = p_union_lo; p <= p_union_hi; ++p) {
+      const int cur = (p - p_union_lo) & 1;
+      const int page_tok0 = p << 4;
+      const int t_lo = max(0, tok_union_lo - page_tok0);
+      const int t_hi = min(MLA_PAGE, tok_union_hi - page_tok0);
+      const bool fast_page = ((RPS == 1) || (p >= p_fast_lo && p < p_fast_hi)) && (t_lo == 0) && (t_hi == MLA_PAGE);
+
+      if (fast_page) {
+        const char* nxt_pbase = (p + 1 <= p_union_hi) ? mla_page_ptr(kv_cache, bt_row[p + 1], mla_idx) : nullptr;
+        const int nxt_tok0 = (p + 1) << 4;
+        const int nxt_t_lo = (p + 1 <= p_union_hi) ? max(0, tok_union_lo - nxt_tok0) : 0;
+        const int nxt_t_hi = (p + 1 <= p_union_hi) ? min(MLA_PAGE, tok_union_hi - nxt_tok0) : 0;
+        float4 aa0 = sm->pg[cur].lat[0][0][k], ab0 = sm->pg[cur].lat[0][4][k];
+        float4 aa1 = sm->pg[cur].lat[0][1][k], ab1 = sm->pg[cur].lat[0][5][k];
+        float4 aa2 = sm->pg[cur].lat[0][2][k], ab2 = sm->pg[cur].lat[0][6][k];
+        float4 aa3 = sm->pg[cur].lat[0][3][k], ab3 = sm->pg[cur].lat[0][7][k];
+        float4 kr  = sm->pg[cur].rope[0][k];
+        float dot0_prev, dot1_prev;
+        qk_regs(aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3, kr, dot0_prev, dot1_prev);
+        float4 ba0 = sm->pg[cur].lat[1][0][k], bb0 = sm->pg[cur].lat[1][4][k];
+        float4 ba1 = sm->pg[cur].lat[1][1][k], bb1 = sm->pg[cur].lat[1][5][k];
+        float4 ba2 = sm->pg[cur].lat[1][2][k], bb2 = sm->pg[cur].lat[1][6][k];
+        float4 ba3 = sm->pg[cur].lat[1][3][k], bb3 = sm->pg[cur].lat[1][7][k];
+        kr = sm->pg[cur].rope[1][k];
+        subwarp16_sum_xor2(dot0_prev, dot1_prev);
+        dot0_prev *= MLA_SCALE;
+        dot1_prev *= MLA_SCALE;
+
+        for (int t = 1; t < 13; t += 2) {
+          step_3way(sm->pg[cur], t + 1, true, aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3,
+                                              ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3, kr, dot0_prev, dot1_prev);
+          step_3way(sm->pg[cur], t + 2, true, ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3,
+                                              aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3, kr, dot0_prev, dot1_prev);
+        }
+        if (nxt_pbase) {
+          mla_prefetch_page_l1_range_w8(nxt_pbase, nxt_t_lo, nxt_t_hi, wid, lane);
+        }
+        step_3way(sm->pg[cur], 14, true,  aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3,
+                                          ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3, kr, dot0_prev, dot1_prev);
+        step_3way(sm->pg[cur], 15, true,  ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3,
+                                          aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3, kr, dot0_prev, dot1_prev);
+        step_3way(sm->pg[cur], 0,  false, aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3,
+                                          ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3, kr, dot0_prev, dot1_prev);
+        epilogue_fast_or_slow(ba0, ba1, ba2, ba3, bb0, bb1, bb2, bb3, dot0_prev, dot1_prev);
+
+        if (nxt_pbase) {
+          mla_load_f32_page_range_w8(
+              sm->pg[(p + 1 - p_union_lo) & 1].lat, sm->pg[(p + 1 - p_union_lo) & 1].rope,
+              nxt_pbase, nxt_t_lo, nxt_t_hi, wid, lane);
+        }
+      } else {
+        const bool fast = (RPS == 1) || (p >= p_fast_lo && p < p_fast_hi);
+        for (int t = t_lo; t < t_hi; ++t) {
+          const float4 a0 = sm->pg[cur].lat[t][0][k], b0 = sm->pg[cur].lat[t][4][k];
+          const float4 a1 = sm->pg[cur].lat[t][1][k], b1 = sm->pg[cur].lat[t][5][k];
+          const float4 a2 = sm->pg[cur].lat[t][2][k], b2 = sm->pg[cur].lat[t][6][k];
+          const float4 a3 = sm->pg[cur].lat[t][3][k], b3 = sm->pg[cur].lat[t][7][k];
+          const float4 kr = sm->pg[cur].rope[t][k];
+          float dot0, dot1;
+          qk_regs(a0, a1, a2, a3, b0, b1, b2, b3, kr, dot0, dot1);
+          subwarp16_sum_xor2(dot0, dot1);
+          dot0 *= MLA_SCALE;
+          dot1 *= MLA_SCALE;
+          const int abs_t = page_tok0 + t;
+          if (fast || (abs_t >= my_tok_start && abs_t < my_tok_end)) {
+            mla_hw16_f32_slow_update(a0, a1, a2, a3, b0, b1, b2, b3, dot0, oa0, ob0, m0, l0);
+            mla_hw16_f32_slow_update(a0, a1, a2, a3, b0, b1, b2, b3, dot1, oa1, ob1, m1, l1);
+          }
+        }
+        if (p + 1 <= p_union_hi) {
+          const int nxt_tok0 = (p + 1) << 4;
+          mla_load_f32_page_range_w8(
+              sm->pg[(p + 1 - p_union_lo) & 1].lat, sm->pg[(p + 1 - p_union_lo) & 1].rope,
+              mla_page_ptr(kv_cache, bt_row[p + 1], mla_idx),
+              max(0, tok_union_lo - nxt_tok0), min(MLA_PAGE, tok_union_hi - nxt_tok0), wid, lane);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  const long long base0 = ((long long)my_row * MLA_H + h0) * num_splits + sp;
+  const long long base1 = ((long long)my_row * MLA_H + h1) * num_splits + sp;
+  if (k == 0) {
+    partial_m[base0] = m0; partial_l[base0] = l0;
+    partial_m[base1] = m1; partial_l[base1] = l1;
+  }
+  float* po0 = partial_o + base0 * MLA_LAT;
+  float* po1 = partial_o + base1 * MLA_LAT;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    po0[i * 32 + k] = oa0[i]; po0[i * 32 + k + 16] = ob0[i];
+    po1[i * 32 + k] = oa1[i]; po1[i * 32 + k + 16] = ob1[i];
+  }
+  mla_pdl_launch_dependents();
+}
+
+#define DEFINE_MLA_SPLIT_V3(NAME, RPS, H_TILE)                                                \
+  extern "C" __global__ __launch_bounds__(256, 1) void NAME(                                  \
+      const bf16* __restrict__ q_abs,                                                         \
+      const void* __restrict__ kv_cache,                                                      \
+      const int* __restrict__ block_table,                                                    \
+      const long long* __restrict__ positions,                                                \
+      float* __restrict__ partial_o,                                                          \
+      float* __restrict__ partial_m,                                                          \
+      float* __restrict__ partial_l,                                                          \
+      int seqs,                                                                               \
+      int rows_per_seq,                                                                       \
+      int mla_idx,                                                                            \
+      int max_blocks,                                                                         \
+      int num_splits) {                                                                       \
+    mla_split_v3_2h_impl<RPS, H_TILE>(                                                        \
+        q_abs, kv_cache, block_table, positions,                                              \
+        partial_o, partial_m, partial_l,                                                      \
+        seqs, mla_idx, max_blocks, num_splits);                                               \
+  }
+
+DEFINE_MLA_SPLIT_V3(mla_attn_fp8_split_v3_r1_h32, 1, 32)
+DEFINE_MLA_SPLIT_V3(mla_attn_fp8_split_v3_r2_h16, 2, 16)
+DEFINE_MLA_SPLIT_V3(mla_attn_fp8_split_v3_r4_h8,  4,  8)
+#undef DEFINE_MLA_SPLIT_V3
