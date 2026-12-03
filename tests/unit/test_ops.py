@@ -1371,3 +1371,96 @@ def test_lm_head_int8_all():
         launch("lm_head_int8", entry, (8, 1, 1), (256, 1, 1),
                [A_fb, W_fb, S_fb, C_fb, ("i32", M_fb), ("i32", N_fb), ("i32", K_fb)])
         torch.testing.assert_close(C_fb.cpu(), ref_fb, atol=2e-2, rtol=2e-3)
+
+
+def test_mla_split_and_proj_tc():
+    """Verify Phase 2 Tensor Core MLA split-KV (r1/r2/r4), reduce_vec_pdl, and projections."""
+    torch.manual_seed(123)
+    kv_cache = torch.zeros(64, 8, 16, 672, device="cuda", dtype=torch.uint8)
+    c_fp8 = (torch.randn(64, 16, 512, device="cuda") * 20.0).clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+    k_rope = (torch.randn(64, 16, 64, device="cuda", dtype=torch.bfloat16) * 0.5).view(torch.uint8)
+    scales = (torch.rand(64, 16, 4, device="cuda", dtype=torch.float32) * 0.05 + 0.01).view(torch.uint8)
+    kv_cache[:, 2, :, :512] = c_fp8
+    kv_cache[:, 2, :, 512:640] = k_rope
+    kv_cache[:, 2, :, 640:656] = scales
+
+    partial_o = torch.empty(64, 32, 8, 512, device="cuda", dtype=torch.float32)
+    partial_m = torch.empty(64, 32, 8, device="cuda", dtype=torch.float32)
+    partial_l = torch.empty(64, 32, 8, device="cuda", dtype=torch.float32)
+    max_blocks = 32
+
+    for seqs, rps, kv_lens, sp in [
+        (1, 1, [1], 48),
+        (1, 1, [33], 48),
+        (2, 1, [16, 177], 24),
+        (1, 2, [17], 48),
+        (2, 2, [31, 145], 24),
+        (1, 4, [19], 24),
+        (2, 4, [34, 193], 12),
+    ]:
+        rows = seqs * rps
+        q_abs = torch.randn(rows, 32, 576, device="cuda", dtype=torch.bfloat16) * 0.4
+        bt = torch.arange(max_blocks, device="cuda", dtype=torch.int32).unsqueeze(0).repeat(seqs, 1)
+        for s in range(seqs):
+            bt[s] = (bt[s] + s * 17) % 64
+        pos = torch.empty(rows, device="cuda", dtype=torch.int64)
+        for s in range(seqs):
+            for r in range(rps):
+                pos[s * rps + r] = max(0, kv_lens[s] - rps + r)
+        o_ref = torch.empty(rows, 32, 512, device="cuda", dtype=torch.bfloat16)
+        o_tc = torch.empty(rows, 32, 512, device="cuda", dtype=torch.bfloat16)
+
+        if rps == 1:
+            launch("mla_ops", "mla_attn_fp8_split_v3_r1_h32", (1, seqs, 8), (256, 1, 1),
+                   [q_abs, kv_cache, bt, pos, partial_o, partial_m, partial_l,
+                    ("i32", seqs), ("i32", 1), ("i32", 2), ("i32", max_blocks), ("i32", 8)], smem=73760)
+        elif rps == 2:
+            launch("mla_ops", "mla_attn_fp8_split_v3_r2_h16", (2, seqs, 8), (256, 1, 1),
+                   [q_abs, kv_cache, bt, pos, partial_o, partial_m, partial_l,
+                    ("i32", seqs), ("i32", 2), ("i32", 2), ("i32", max_blocks), ("i32", 8)], smem=73760)
+        else:
+            launch("mla_ops", "mla_attn_fp8_split_v3_r4_h8", (4, seqs, 8), (256, 1, 1),
+                   [q_abs, kv_cache, bt, pos, partial_o, partial_m, partial_l,
+                    ("i32", seqs), ("i32", 4), ("i32", 2), ("i32", max_blocks), ("i32", 8)], smem=73760)
+        launch("mla_ops", "mla_attn_fp8_reduce_pdl", (rows, 32, 1), (256, 1, 1),
+               [partial_o, partial_m, partial_l, o_ref, ("i32", rows), ("i32", 8)])
+
+        if rps == 1:
+            launch("mla_ops", "mla_attn_fp8_split_tc_r1", (seqs, 1, sp), (128, 1, 1),
+                   [q_abs, kv_cache, bt, pos, partial_o, partial_m, partial_l,
+                    ("i32", seqs), ("i32", 1), ("i32", 2), ("i32", max_blocks), ("i32", sp)], smem=47232)
+        else:
+            launch("mla_ops", "mla_attn_fp8_split_tc_m64", (rps // 2, seqs, sp), (256, 1, 1),
+                   [q_abs, kv_cache, bt, pos, partial_o, partial_m, partial_l,
+                    ("i32", seqs), ("i32", rps), ("i32", 2), ("i32", max_blocks), ("i32", sp)], smem=94464)
+        launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (rows, 32, 1), (128, 1, 1),
+               [partial_o, partial_m, partial_l, o_tc, ("i32", rows), ("i32", sp)])
+
+        assert not torch.isnan(o_tc).any()
+        diff = (o_tc.float() - o_ref.float()).abs()
+        assert diff.max().item() < 2e-2, f"split_tc ({seqs},{rps},{kv_lens}) max_abs={diff.max().item()}"
+        assert diff.pow(2).mean().sqrt().item() < 2e-3
+
+    # TC MLA projections (T=9, 17, 73 non-multiple of 64)
+    kv_b_w = torch.randn(32, 256, 512, device="cuda", dtype=torch.bfloat16) * 0.1
+    for T in (9, 17, 73):
+        q_proj = torch.randn(T, 32, 192, device="cuda", dtype=torch.bfloat16) * 0.5
+        q_ref = torch.zeros(T, 32, 576, device="cuda", dtype=torch.bfloat16)
+        q_tc = torch.zeros(T, 32, 576, device="cuda", dtype=torch.bfloat16)
+        launch("mla_ops", "mla_q_absorb_tiled_v2", (32, 8, _cdiv(T, 64)), (128, 1, 1),
+               [q_proj, kv_b_w, q_ref, ("i32", T)])
+        launch("mla_ops", "mla_q_absorb_tc", (4, _cdiv(T, 64), 32), (256, 1, 1),
+               [q_proj, kv_b_w, q_tc, ("i32", T)])
+        assert not torch.isnan(q_tc).any()
+        assert (q_tc[:, :, :512].float() - q_ref[:, :, :512].float()).abs().max().item() < 2e-2
+
+        o_lat = torch.randn(T, 32, 512, device="cuda", dtype=torch.bfloat16) * 0.5
+        g_raw = torch.randn(T, 32, device="cuda", dtype=torch.bfloat16)
+        v_ref = torch.empty(T, 32, 128, device="cuda", dtype=torch.bfloat16)
+        v_tc = torch.empty(T, 32, 128, device="cuda", dtype=torch.bfloat16)
+        launch("mla_ops", "mla_v_up_gate_prefill_v2", (32, 2, _cdiv(T, 32)), (256, 1, 1),
+               [o_lat, kv_b_w, g_raw, v_ref, ("i32", T)])
+        launch("mla_ops", "mla_v_up_gate_tc", (2, _cdiv(T, 64), 32), (256, 1, 1),
+               [o_lat, kv_b_w, g_raw, v_tc, ("i32", T)])
+        assert not torch.isnan(v_tc).any()
+        assert (v_tc.float() - v_ref.float()).abs().max().item() < 2e-2

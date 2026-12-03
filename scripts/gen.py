@@ -723,19 +723,21 @@ def build_manifest(
         )
         if rv == "seqs":
             q_abs_launches = [
-                {"module": "mla_ops", "entry": "mla_q_absorb_small_v2", "grid": [32, 4, 1], "block": [64, 1, 1], "pdl": True},
+                {"module": "mla_ops", "entry": "mla_q_absorb_small_v2", "grid": [32, 4, 1], "block": [64, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 8}},
+                {"module": "mla_ops", "entry": "mla_q_absorb_tc", "grid": [4, _ceil_div("seqs", 64), 32], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 9}},
             ]
             v_up_launches = [
-                {"module": "mla_ops", "entry": "mla_v_up_gate_small_v2", "grid": [32, 16, 1], "block": [256, 1, 1], "pdl": True},
+                {"module": "mla_ops", "entry": "mla_v_up_gate_small_v2", "grid": [32, 16, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 8}},
+                {"module": "mla_ops", "entry": "mla_v_up_gate_tc", "grid": [2, _ceil_div("seqs", 64), 32], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 9}},
             ]
         else:
             q_abs_launches = [
-                {"module": "mla_ops", "entry": "mla_q_absorb_small_v2", "grid": [32, 4, 1], "block": [64, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 16}},
-                {"module": "mla_ops", "entry": "mla_q_absorb_tiled_v2", "grid": [32, 8, _ceil_div("tokens", 64)], "block": [128, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 17}},
+                {"module": "mla_ops", "entry": "mla_q_absorb_small_v2", "grid": [32, 4, 1], "block": [64, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 8}},
+                {"module": "mla_ops", "entry": "mla_q_absorb_tc", "grid": [4, _ceil_div("tokens", 64), 32], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9}},
             ]
             v_up_launches = [
-                {"module": "mla_ops", "entry": "mla_v_up_gate_small_v2", "grid": [32, 16, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 16}},
-                {"module": "mla_ops", "entry": "mla_v_up_gate_prefill_v2", "grid": [32, 2, _ceil_div("tokens", 32)], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 17}},
+                {"module": "mla_ops", "entry": "mla_v_up_gate_small_v2", "grid": [32, 16, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 8}},
+                {"module": "mla_ops", "entry": "mla_v_up_gate_tc", "grid": [2, _ceil_div("tokens", 64), 32], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9}},
             ]
         mb.op(
             f"mla_q_absorb_{rv}",
@@ -758,33 +760,90 @@ def build_manifest(
         "out buffer<f32>", "out buffer<f32>", "out buffer<f32>",
         "i32", "i32", "i32", "i32", "i32",
     ]
-    mla_split_r1_launches = [
-        {"module": "mla_ops", "entry": "mla_attn_fp8_split_v2_r1_h8",  "grid": [4, "seqs", MLA_SPLITS], "block": [128, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
-        {"module": "mla_ops", "entry": "mla_attn_fp8_split_v3_r1_h32", "grid": [1, "seqs", MLA_SPLITS], "block": [256, 1, 1], "shared_mem": 73760, "pdl": True, "when": {"var": "seqs", "min": 2}},
+    mla_red_params = ["in buffer<f32>", "in buffer<f32>", "in buffer<f32>", "out buffer<bf16>", "i32", "i32"]
+
+    mla_buckets_r1 = [
+        ({"var": "seqs", "max": 1}, 48),
+        ({"var": "seqs", "min": 2, "max": 2}, 24),
+        ({"var": "seqs", "min": 3, "max": 4}, 12),
+        ({"var": "seqs", "min": 5, "max": 8}, 12),
+        ({"var": "seqs", "min": 9}, 6),
     ]
+    mla_buckets_r2 = [
+        ({"var": "seqs", "max": 1}, 48),
+        ({"var": "seqs", "min": 2, "max": 2}, 24),
+        ({"var": "seqs", "min": 3, "max": 4}, 12),
+        ({"var": "seqs", "min": 5, "max": 8}, 6),
+        ({"var": "seqs", "min": 9}, 3),
+    ]
+    mla_buckets_r4 = [
+        ({"var": "seqs", "max": 1}, 24),
+        ({"var": "seqs", "min": 2, "max": 2}, 12),
+        ({"var": "seqs", "min": 3, "max": 4}, 6),
+        ({"var": "seqs", "min": 5, "max": 8}, 3),
+        ({"var": "seqs", "min": 9}, 2),
+    ]
+
+    def _mla_split_r1_launches(buckets: list[tuple[dict[str, Any], int]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "module": "mla_ops",
+                "entry": "mla_attn_fp8_split_tc_r1",
+                "grid": ["seqs", 1, s_val],
+                "block": [128, 1, 1],
+                "shared_mem": 47232,
+                "pdl": True,
+                "when": when_cond,
+                "params": mla_split_params,
+                "args": [{"param": i} for i in range(11)] + [{"i32": s_val}],
+            }
+            for when_cond, s_val in buckets
+        ]
+
+    def _mla_split_m64_launches(r_grps: int, buckets: list[tuple[dict[str, Any], int]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "module": "mla_ops",
+                "entry": "mla_attn_fp8_split_tc_m64",
+                "grid": [r_grps, "seqs", s_val],
+                "block": [256, 1, 1],
+                "shared_mem": 94464,
+                "pdl": True,
+                "when": when_cond,
+                "params": mla_split_params,
+                "args": [{"param": i} for i in range(11)] + [{"i32": s_val}],
+            }
+            for when_cond, s_val in buckets
+        ]
+
+    def _mla_red_launches(rv: str, buckets: list[tuple[dict[str, Any], int]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "module": "mla_ops",
+                "entry": "mla_attn_fp8_reduce_vec_pdl",
+                "grid": [rv, 32, 1],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "when": when_cond,
+                "params": mla_red_params,
+                "args": [{"param": i} for i in range(5)] + [{"i32": s_val}],
+            }
+            for when_cond, s_val in buckets
+        ]
+
     mb.op(
         "mla_attn_prefill",
         ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
         [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill_tc", "grid": ["tokens", 1, 1], "block": [128, 1, 1], "shared_mem": 47232, "pdl": True}],
     )
-    mb.op("mla_attn_split_tokens", mla_split_params, mla_split_r1_launches)
-    mb.op("mla_attn_split_seqs", mla_split_params, mla_split_r1_launches)
-    mb.op(
-        "mla_attn_split_r2",
-        mla_split_params,
-        [{"module": "mla_ops", "entry": "mla_attn_fp8_split_v3_r2_h16", "grid": [2, "seqs", MLA_SPLITS], "block": [256, 1, 1], "shared_mem": 73760, "pdl": True}],
-    )
-    mb.op(
-        "mla_attn_split_r4",
-        mla_split_params,
-        [{"module": "mla_ops", "entry": "mla_attn_fp8_split_v3_r4_h8", "grid": [4, "seqs", MLA_SPLITS], "block": [256, 1, 1], "shared_mem": 73760, "pdl": True}],
-    )
-    for rv in ("tokens", "seqs"):
-        mb.op(
-            f"mla_attn_reduce_{rv}",
-            ["in buffer<f32>", "in buffer<f32>", "in buffer<f32>", "out buffer<bf16>", "i32", "i32"],
-            [{"module": "mla_ops", "entry": "mla_attn_fp8_reduce_pdl", "grid": [rv, 32, 1], "block": [256, 1, 1], "pdl": True}],
-        )
+    mb.op("mla_attn_split_tokens", mla_split_params, _mla_split_r1_launches(mla_buckets_r1))
+    mb.op("mla_attn_split_seqs", mla_split_params, _mla_split_r1_launches(mla_buckets_r1))
+    mb.op("mla_attn_split_r2", mla_split_params, _mla_split_m64_launches(1, mla_buckets_r2))
+    mb.op("mla_attn_split_r4", mla_split_params, _mla_split_m64_launches(2, mla_buckets_r4))
+    mb.op("mla_attn_reduce_tokens", mla_red_params, _mla_red_launches("tokens", mla_buckets_r1))
+    mb.op("mla_attn_reduce_seqs", mla_red_params, _mla_red_launches("seqs", mla_buckets_r1))
+    mb.op("mla_attn_reduce_r2", mla_red_params, _mla_red_launches("tokens", mla_buckets_r2))
+    mb.op("mla_attn_reduce_r4", mla_red_params, _mla_red_launches("tokens", mla_buckets_r4))
 
     # MoE ops (parameterized by row_var)
     for rv in ("tokens", "seqs"):
@@ -1116,7 +1175,12 @@ def build_manifest(
                          [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"),
                           _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
                           _v("seqs"), _i32(rps), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
-                    call(calls, f"{lp}.mla.attn_red", "mla_attn_reduce_tokens",
+                    red_op = (
+                        "mla_attn_reduce_tokens" if rps == 1
+                        else "mla_attn_reduce_r2" if rps == 2
+                        else "mla_attn_reduce_r4"
+                    )
+                    call(calls, f"{lp}.mla.attn_red", red_op,
                          [_b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"), _b("mla_o_lat"),
                           _v("tokens"), _i32(MLA_SPLITS)])
 
