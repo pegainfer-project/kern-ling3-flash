@@ -983,17 +983,7 @@ def build_manifest(
             _fp8_gemv_launches("seqs", N_out, with_params=False, max_m=16),
         )
 
-    # KDA ops (bit-exact vectorized conv1d, quarter-warp fused prefill, zero-spill fused decode/verify + replay commit)
-    mb.op(
-        "kda_conv1d_prefill",
-        ["in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
-        [{"module": "kda_ops", "entry": "kda_conv1d_prefill_vec", "grid": [12, _ceil_div("tokens", 64), 1], "block": [128, 1, 1], "pdl": True}],
-    )
-    mb.op(
-        "kda_conv1d_prefill_save_hist",
-        ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i64>", "i32", "i32", "i32"],
-        [{"module": "kda_ops", "entry": "kda_conv1d_prefill_save_hist", "grid": [12, 1, 1], "block": [128, 1, 1], "pdl": True}],
-    )
+    # KDA ops (single-kernel zero-workspace fused WY TC prefill for T>=9, bit-exact qw8 for T<=8, zero-spill decode/verify/commit)
     mb.op(
         "kda_conv1d_commit",
         ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "i32", "i32", "i32"],
@@ -1001,8 +991,66 @@ def build_manifest(
     )
     mb.op(
         "kda_recurrent_prefill",
-        ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32", "f32"],
-        [{"module": "kda_ops", "entry": "kda_recurrent_prefill_qw8_fused", "grid": [32, 1, 1], "block": [512, 1, 1], "pdl": True}],
+        [
+            "in buffer<bf16>",   # 0: kda_qkvfg
+            "in buffer<bf16>",   # 1: conv_w
+            "in buffer<bf16>",   # 2: kda_b
+            "in buffer<f32>",    # 3: A_log
+            "in buffer<f32>",    # 4: dt_bias
+            "in buffer<bf16>",   # 5: o_norm_w
+            "inout state",       # 6: kda state
+            "in buffer<i32>",    # 7: kda_lines
+            "in buffer<i64>",    # 8: positions
+            "out buffer<bf16>",  # 9: kda_o_normed
+            "i32",               # 10: T
+            "i32",               # 11: layer_kda_idx
+            "i32",               # 12: max_seqs
+            "f32",               # 13: eps
+            "out buffer<bf16>",  # 14: kda_qkv_conv (T<=8 scratch)
+        ],
+        [
+            {
+                "module": "kda_ops",
+                "entry": "kda_conv1d_prefill_vec",
+                "grid": [12, _ceil_div("tokens", 64), 1],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "max": 511},
+                "params": ["in buffer<bf16>", "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
+                "args": [{"param": 0}, {"param": 1}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 14}, {"param": 10}, {"param": 11}, {"param": 12}],
+            },
+            {
+                "module": "kda_ops",
+                "entry": "kda_conv1d_prefill_save_hist",
+                "grid": [12, 1, 1],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "max": 511},
+                "params": ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i64>", "i32", "i32", "i32"],
+                "args": [{"param": 0}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 10}, {"param": 11}, {"param": 12}],
+            },
+            {
+                "module": "kda_ops",
+                "entry": "kda_recurrent_prefill_qw8_fused",
+                "grid": [32, 1, 1],
+                "block": [512, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "max": 511},
+                "params": ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32", "f32"],
+                "args": [{"param": 14}, {"param": 0}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}, {"param": 11}, {"param": 12}, {"param": 13}],
+            },
+            {
+                "module": "kda_ops",
+                "entry": "kda_wy_prefill_tc_tf32",
+                "grid": [32, 1, 1],
+                "block": [512, 1, 1],
+                "shared_mem": 101248,
+                "pdl": True,
+                "when": {"var": "tokens", "min": 512},
+                "params": ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32", "f32"],
+                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}, {"param": 11}, {"param": 12}, {"param": 13}],
+            },
+        ],
     )
     mb.op(
         "kda_decode_step",
@@ -1424,16 +1472,10 @@ def build_manifest(
                      [_b("h_norm"), _b(f"{lp}.kda.b_w"), _b("kda_b"), _v("tokens"), _i32(32), _i32(H)])
 
                 if mode == "prefill":
-                    call(calls, f"{lp}.kda.conv", "kda_conv1d_prefill",
-                         [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _s("kda"), _b("kda_lines"), _b("positions"),
-                          _b("kda_qkv_conv"), _v("tokens"), _i32(lk), _i32(max_seqs)])
-                    call(calls, f"{lp}.kda.conv_hist", "kda_conv1d_prefill_save_hist",
-                         [_b("kda_qkvfg"), _s("kda"), _b("kda_lines"), _b("positions"),
-                          _v("tokens"), _i32(lk), _i32(max_seqs)])
                     call(calls, f"{lp}.kda.core", "kda_recurrent_prefill",
-                         [_b("kda_qkv_conv"), _b("kda_qkvfg"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
+                         [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
                           _b(f"{lp}.kda.o_norm_w"), _s("kda"), _b("kda_lines"), _b("positions"), _b("kda_o_normed"),
-                          _v("tokens"), _i32(lk), _i32(max_seqs), _f32(eps)])
+                          _v("tokens"), _i32(lk), _i32(max_seqs), _f32(eps), _b("kda_qkv_conv")])
                 elif mode == "decode":
                     call(calls, f"{lp}.kda.core", "kda_decode_step",
                          [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),

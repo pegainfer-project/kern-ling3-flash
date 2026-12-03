@@ -1759,3 +1759,68 @@ def test_bf16_router_f32():
         launch("bf16_gemm", entry, (N, 1, 1), (160, 1, 1),
                [A_fb, W_fb, C_fb, ("i32", 4), ("i32", N), ("i32", 768)])
         torch.testing.assert_close(C_fb.cpu(), ref_fb, atol=2e-5, rtol=2e-5)
+
+
+def test_kda_wy_prefill_tc():
+    """Verify single-kernel zero-workspace fused Chunkwise WY TF32 TC KDA prefill."""
+    torch.manual_seed(202607)
+    H, D, QKV = 32, 128, 12288
+    STATE_BYTES = H * D * D * 4
+    LINE_BYTES = STATE_BYTES + 3 * QKV * 2
+    SMEM = 101248
+    dev = torch.device("cuda")
+
+    conv_w = torch.randn(QKV, 4, device=dev, dtype=torch.bfloat16) * 0.3
+    A_log = torch.randn(H, device=dev, dtype=torch.float32) * 0.3
+    dt_bias = torch.randn(H * D, device=dev, dtype=torch.float32) * 0.3
+    o_norm_w = torch.randn(D, device=dev, dtype=torch.bfloat16)
+    kda_lines = torch.zeros(35, 16, device=dev, dtype=torch.int32)
+
+    for T, start_pos, a_shift, dt_shift in [
+        (1, 0, 0.0, 0.0),
+        (9, 0, 0.0, 0.0),
+        (16, 0, 0.0, 0.0),
+        (33, 0, 0.0, 0.0),
+        (73, 19, 0.0, 0.0),
+        (128, 64, 0.0, 0.0),
+        (128, 32, 1.5, 2.0),  # strong decay (g -> -5, would underflow in FP16)
+    ]:
+        qkvfg = torch.randn(T, 20480, device=dev, dtype=torch.bfloat16) * 0.3
+        b_raw = torch.randn(T, H, device=dev, dtype=torch.bfloat16) * 0.5
+        positions = torch.arange(start_pos, start_pos + T, device=dev, dtype=torch.int64)
+        a_l = A_log + a_shift
+        dt_b = dt_bias + dt_shift
+
+        st_init = torch.zeros(LINE_BYTES, device=dev, dtype=torch.uint8)
+        if start_pos > 0:
+            st_init[:STATE_BYTES].view(torch.float32).copy_(torch.randn(H * D * D, device=dev) * 0.1)
+            st_init[STATE_BYTES:].view(torch.bfloat16).copy_(torch.randn(3 * QKV, device=dev, dtype=torch.bfloat16) * 0.3)
+
+        st_ref = st_init.clone()
+        qkv_conv = torch.empty(T, QKV, device=dev, dtype=torch.bfloat16)
+        o_ref = torch.empty(T, H * D, device=dev, dtype=torch.bfloat16)
+        launch("kda_ops", "kda_conv1d_prefill_vec", (12, _cdiv(T, 64), 1), (128, 1, 1),
+               [qkvfg, conv_w, st_ref, kda_lines, positions, qkv_conv, ("i32", T), ("i32", 0), ("i32", 16)])
+        launch("kda_ops", "kda_conv1d_prefill_save_hist", (12, 1, 1), (128, 1, 1),
+               [qkvfg, st_ref, kda_lines, positions, ("i32", T), ("i32", 0), ("i32", 16)])
+        launch("kda_ops", "kda_recurrent_prefill_qw8_fused", (32, 1, 1), (512, 1, 1),
+               [qkv_conv, qkvfg, b_raw, a_l, dt_b, o_norm_w, st_ref, kda_lines, positions, o_ref,
+                ("i32", T), ("i32", 0), ("i32", 16), ("f32", 1e-6)])
+        S_ref = st_ref[:STATE_BYTES].view(torch.float32)
+        H_ref = st_ref[STATE_BYTES:].view(torch.bfloat16)
+
+        st_c = st_init.clone()
+        o_c = torch.empty(T, H * D, device=dev, dtype=torch.bfloat16)
+        launch("kda_ops", "kda_wy_prefill_tc_tf32", (32, 1, 1), (512, 1, 1),
+               [qkvfg, conv_w, b_raw, a_l, dt_b, o_norm_w, st_c, kda_lines, positions, o_c,
+                ("i32", T), ("i32", 0), ("i32", 16), ("f32", 1e-6)],
+               smem=SMEM)
+        S_c = st_c[:STATE_BYTES].view(torch.float32)
+        H_c = st_c[STATE_BYTES:].view(torch.bfloat16)
+        assert (H_ref.view(torch.int16) != H_c.view(torch.int16)).sum().item() == 0, f"hist mismatch T={T}"
+        rel_o = (o_ref.float() - o_c.float()).norm().item() / (o_ref.float().norm().item() + 1e-12)
+        rel_s = (S_ref - S_c).norm().item() / (S_ref.norm().item() + 1e-12)
+        max_s = (S_ref - S_c).abs().max().item()
+        assert rel_o < 4e-4, f"T={T} pos={start_pos} rel_o={rel_o}"
+        assert rel_s < 5e-6, f"T={T} pos={start_pos} rel_s={rel_s}"
+        assert max_s < 5e-6, f"T={T} pos={start_pos} max_s={max_s}"
