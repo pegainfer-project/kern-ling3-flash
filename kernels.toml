@@ -32,13 +32,20 @@ flags = "plain"
 includes = []
 
 [kernels.fp8_gemv]
-sha256 = { sm_121a = "0eb14d2d260a5fdc70a9d700dc47eed6e6bfd4423a8c5f8d0e8406b0d0b46e0a" }
+sha256 = { sm_121a = "634ddd937e8a574302553cce1ee7786a517f24bb74c4e0a52ca116a6371002e9" }
 source = "source/fp8_gemv.cu"
 flags = "plain"
 includes = []
 
+[kernels.fp8_gemm_sm120]
+sha256 = { sm_121a = "e0dcb5439f1865f95f40a91d8e44e3b6e51f86947c947e823f14d71fa755aa34" }
+source = "source/fp8_gemm_sm120.cu"
+probe = "source/fp8_gemm_sm120.cu"
+flags = "cutlass_sm120"
+includes = ["cutlass"]
+
 [kernels.bf16_gemm]
-sha256 = { sm_121a = "2e4801812c521010000b54430d63b8655ce3d4d1a35503acc2479fd152bd0dfd" }
+sha256 = { sm_121a = "4e76aa6e3b3138b6fe2d2fb45f755b8221d34e3f12395988c1c55ba6d367551a" }
 source = "source/bf16_gemm.cu"
 flags = "plain"
 includes = []

@@ -426,6 +426,7 @@ def build_manifest(
     for mod in (
         "ops_basic",
         "fp8_gemv",
+        "fp8_gemm_sm120",
         "bf16_gemm",
         "lm_head_int8",
         "fp8_act_quant_128_bm32",
@@ -439,6 +440,89 @@ def build_manifest(
         "spec_mtp",
     ):
         mb.module_from_index(mod, build_index)
+
+    fp8_sm120_rec = build_index["modules"]["fp8_gemm_sm120"]
+    fp8_sm120_abi = fp8_sm120_rec["abi"]
+    fp8_sm120_entries = list(fp8_sm120_rec.get("entries", {}).keys())
+    fp8_coop_entry = next(e for e in fp8_sm120_entries if "KernelCoop128" in e)
+    fp8_ping_entry = next(e for e in fp8_sm120_entries if "KernelPing64" in e)
+
+    def _build_fp8_sm120_pack(variant: dict[str, Any], sm_count: int) -> dict[str, Any]:
+        abi = variant["abi"]
+        off = abi["offsets"]
+        tile_m = int(variant["tile_m"])
+        fields: list[dict[str, Any]] = []
+        covered: set[int] = set()
+
+        def add_field(at: int, width: int, **kv: Any) -> None:
+            covered.update(range(at, at + width))
+            fields.append({"at": at, **kv})
+
+        add_field(off["problem_shapes"], 8, scratch="problem_sizes")
+        add_field(off["scheduler_problem_shapes"], 8, scratch="problem_sizes")
+        add_field(off["ptr_A"], 8, scratch="A_ptr")
+        add_field(off["dA"], 8, scratch="stride_A")
+        add_field(off["ptr_B"], 8, scratch="B_ptr")
+        add_field(off["dB"], 8, scratch="stride_B")
+        add_field(off["ptr_SFA"], 8, scratch="SFA_ptr")
+        add_field(off["layout_SFA"], 8, scratch="layout_SFA")
+        add_field(off["ptr_SFB"], 8, scratch="SFB_ptr")
+        add_field(off["layout_SFB"], 8, scratch="layout_SFB")
+        add_field(off["ptr_D"], 8, scratch="D_ptr")
+        add_field(off["dD"], 8, scratch="stride_D")
+        add_field(off["mainloop_tensormaps"], 8, scratch="main_ws")
+        add_field(off["epilogue_tensormaps"], 8, scratch="epi_ws")
+        add_field(off["hw_info_sm_count"], 4, i32=int(sm_count))
+        add_field(off["scheduler_blocks_across_problem"], 8, i64=int(sm_count))
+
+        # 3 static template TMA descriptors (dims/strides/ptrs overwritten on-device via
+        # tensormap.replace; param 1 is W [N, K] >= 1.97 MB, valid for all tokens >= 1).
+        add_field(
+            off["tma_load_a"],
+            128,
+            tensormap={
+                "param": 1,
+                "dtype": "u8",
+                "dims": [128, 128],
+                "strides": [128],
+                "box": [128, tile_m],
+                "swizzle": 128,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_load_b"],
+            128,
+            tensormap={
+                "param": 1,
+                "dtype": "u8",
+                "dims": [128, 128],
+                "strides": [128],
+                "box": [128, 128],
+                "swizzle": 128,
+                "l2_promotion": 128,
+            },
+        )
+        add_field(
+            off["tma_store_d"],
+            128,
+            tensormap={
+                "param": 1,
+                "dtype": "bf16",
+                "dims": [128, tile_m],
+                "strides": [256],
+                "box": [32, 64],
+                "swizzle": 64,
+                "l2_promotion": 128,
+            },
+        )
+
+        static_fields = [
+            {"at": at, "u8": val}
+            for at, val in enumerate(abi["bytes"])
+            if val and at not in covered
+        ]
+        return {"size": int(abi["size"]), "fields": static_fields + fields}
 
     triton_quant_rec = build_index["modules"]["fp8_act_quant_128_bm32"]
     triton_quant_entry = str(triton_quant_rec.get("entry", "fp8_act_quant_128_vec"))
@@ -462,15 +546,15 @@ def build_manifest(
     for rv, max_m in (("tokens", 2048), ("seqs", 16)):
         launches_32: list[dict[str, Any]] = [
             {"entry": "extern:cublaslt_bf16_tn", "when": {"var": rv, "max": 1}},
-            {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m2", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 21120, "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
-            {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m4", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 25344, "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
-            {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m8", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 33792, "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
+            {"module": "bf16_gemm", "entry": "bf16_hmma_n1_m2", "grid": [32, 1, 1], "block": [128, 1, 1], "shared_mem": 15408, "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
+            {"module": "bf16_gemm", "entry": "bf16_hmma_n2_m4", "grid": [16, 1, 1], "block": [128, 1, 1], "shared_mem": 30816, "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
+            {"module": "bf16_gemm", "entry": "bf16_hmma_n2_m8", "grid": [16, 1, 1], "block": [128, 1, 1], "shared_mem": 51360, "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
         ]
         if max_m <= 16:
-            launches_32.append({"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 74880, "pdl": True, "when": {"var": rv, "min": 9}})
+            launches_32.append({"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [256, 1, 1], "shared_mem": 82560, "pdl": True, "when": {"var": rv, "min": 9}})
         else:
             launches_32.extend([
-                {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [128, 1, 1], "shared_mem": 74880, "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
+                {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [256, 1, 1], "shared_mem": 82560, "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
                 {"entry": "extern:cublaslt_bf16_tn", "when": {"var": rv, "min": 17}},
             ])
         mb.op(
@@ -587,37 +671,92 @@ def build_manifest(
     )
 
     # FP8 block128 UE8M0 linear ops:
-    # - row_var="tokens": bit-exact single-pass SM121 W8A16 GEMV when tokens <= 32,
-    #   Triton W8A8 GEMM when tokens >= 33
+    # - row_var="tokens": bit-exact SM121 GEMV (M<=16), W8A16 MMA (M=17..32),
+    #   tuned Triton W8A8 GEMM (M=33..768 / 1536), CUTLASS SM120 TMA blockwise FP8 GEMM (M>=769 / 1537)
     # - row_var="seqs"  : bit-exact single-pass SM121 W8A16 GEMV (always seqs <= 16)
     fp8_gemv_params = ["in buffer<bf16>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32"]
     fp8_gemv_args = [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}]
+    fp8_prep_params = [
+        "in buffer<bf16>",      # A
+        "in buffer<fp8e4m3>",   # W
+        "in buffer<fp8e8m0>",   # S_W
+        "out buffer<bf16>",     # C
+        "out buffer<fp8e4m3>",  # AQ
+        "out buffer<f32>",      # SA
+        "out buffer<f32>",      # SW_f32 (scratch)
+        "out buffer<u8>",       # problem_sizes
+        "out buffer<u64>",      # A_ptr
+        "out buffer<u64>",      # B_ptr
+        "out buffer<u64>",      # SFA_ptr
+        "out buffer<u64>",      # SFB_ptr
+        "out buffer<u64>",      # D_ptr
+        "out buffer<u8>",       # stride_A
+        "out buffer<u8>",       # stride_B
+        "out buffer<u8>",       # stride_D
+        "out buffer<u8>",       # layout_SFA
+        "out buffer<u8>",       # layout_SFB
+        "i32", "i32", "i32",    # M, N, K
+    ]
+    fp8_prep_args = [
+        {"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5},
+        {"scratch": "sw_f32"},
+        {"scratch": "problem_sizes"},
+        {"scratch": "A_ptr"}, {"scratch": "B_ptr"}, {"scratch": "SFA_ptr"}, {"scratch": "SFB_ptr"}, {"scratch": "D_ptr"},
+        {"scratch": "stride_A"}, {"scratch": "stride_B"}, {"scratch": "stride_D"},
+        {"scratch": "layout_SFA"}, {"scratch": "layout_SFB"},
+        {"param": 6}, {"param": 7}, {"param": 8},
+    ]
+    coop_v = fp8_sm120_abi["coop128"]
+    ping_v = fp8_sm120_abi["ping64"]
+    fp8_sm_count = int(coop_v["sm_count"])
+    fp8_sz = coop_v["sizeof"]
+    coop_pack = _build_fp8_sm120_pack(coop_v, fp8_sm_count)
+    ping_pack = _build_fp8_sm120_pack(ping_v, fp8_sm_count)
+    epi_ws_bytes = max(int(coop_v["epi_ws_bytes"]), int(ping_v["epi_ws_bytes"]))
+    main_ws_bytes = max(int(coop_v["main_ws_bytes"]), int(ping_v["main_ws_bytes"]))
 
-    def _fp8_gemv_launches(rv: str, N_out: int, with_params: bool, max_m: int) -> list[dict[str, Any]]:
+    def _fp8_cutlass_launch(entry: str, variant: dict[str, Any], pack: dict[str, Any], when: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "module": "fp8_gemm_sm120",
+            "entry": entry,
+            "grid": [fp8_sm_count, 1, 1],
+            "block": [int(variant["max_threads"]), 1, 1],
+            "shared_mem": int(variant["shared_mem"]),
+            "when": when,
+            "params": [f"bytes<{int(variant['abi']['size'])}>"],
+            "args": [{"pack": pack}],
+        }
+
+    def _fp8_gemv_launches(rv: str, N_out: int, with_params: bool, max_m: int, use_mma_n16: bool = False) -> list[dict[str, Any]]:
         g8 = (N_out + 7) // 8
-        specs: list[tuple[str, int, dict[str, Any]]] = [
-            ("fp8_block128_gemv_m1_bf16", 256, {"var": rv, "max": 1}),
-            ("fp8_block128_gemv_m2_bf16", 256, {"var": rv, "min": 2, "max": 2}),
-            ("fp8_block128_gemv_var8_bf16", 256, {"var": rv, "min": 3, "max": 3}),
-            ("fp8_block128_gemv_m4_bf16", 256, {"var": rv, "min": 4, "max": 4}),
-            ("fp8_block128_gemv_var8_bf16", 256, {"var": rv, "min": 5, "max": 7}),
-            ("fp8_block128_gemv_m8_bf16", 128, {"var": rv, "min": 8, "max": 8}),
-            ("fp8_block128_gemv_var16_bf16", 256, {"var": rv, "min": 9, "max": 15}),
+        g16 = (N_out + 15) // 16
+        specs: list[tuple[str, int, int, dict[str, Any]]] = [
+            ("fp8_block128_gemv_m1_bf16", g8, 256, {"var": rv, "max": 1}),
+            ("fp8_block128_gemv_m2_bf16", g8, 256, {"var": rv, "min": 2, "max": 2}),
+            ("fp8_block128_gemv_var8_bf16", g8, 256, {"var": rv, "min": 3, "max": 3}),
+            ("fp8_block128_gemv_m4_bf16", g8, 256, {"var": rv, "min": 4, "max": 4}),
+            ("fp8_block128_gemv_var8_bf16", g8, 256, {"var": rv, "min": 5, "max": 7}),
+            ("fp8_block128_gemv_m8_bf16", g8, 128, {"var": rv, "min": 8, "max": 8}),
+            ("fp8_block128_gemv_var16_bf16", g8, 256, {"var": rv, "min": 9, "max": 15}),
         ]
         if max_m <= 16:
-            specs.append(("fp8_block128_gemv_m16_bf16", 128, {"var": rv, "min": 16}))
+            specs.append(("fp8_block128_gemv_m16_bf16", g8, 128, {"var": rv, "min": 16}))
         else:
+            mma_entry, mma_g = (
+                ("fp8_block128_mma_m32_bf16", g16)
+                if use_mma_n16
+                else ("fp8_block128_mma_m32_n8_bf16", g8)
+            )
             specs.extend([
-                ("fp8_block128_gemv_m16_bf16", 128, {"var": rv, "min": 16, "max": 16}),
-                ("fp8_block128_gemv_var32_bf16", 256, {"var": rv, "min": 17, "max": 31}),
-                ("fp8_block128_gemv_m32_bf16", 128, {"var": rv, "min": 32, "max": 32}),
+                ("fp8_block128_gemv_m16_bf16", g8, 128, {"var": rv, "min": 16, "max": 16}),
+                (mma_entry, mma_g, 128, {"var": rv, "min": 17, "max": 32}),
             ])
         out: list[dict[str, Any]] = []
-        for entry, blk, when in specs:
+        for entry, gx, blk, when in specs:
             rec: dict[str, Any] = {
                 "module": "fp8_gemv",
                 "entry": entry,
-                "grid": [g8, 1, 1],
+                "grid": [gx, 1, 1],
                 "block": [blk, 1, 1],
                 "pdl": True,
                 "when": when,
@@ -639,28 +778,35 @@ def build_manifest(
         (2560, 5120),
     ]
     for N_out, K_in in fp8_shapes_tokens:
-        mb.op(
-            f"fp8_mm_{N_out}x{K_in}_tokens",
-            [
-                "in buffer<bf16>",      # 0: A
-                "in buffer<fp8e4m3>",   # 1: W
-                "in buffer<fp8e8m0>",   # 2: S
-                "out buffer<bf16>",     # 3: C
-                "out buffer<fp8e4m3>",  # 4: AQ scratch
-                "out buffer<f32>",      # 5: SA scratch
-                "i32",                  # 6: M
-                "i32",                  # 7: N
-                "i32",                  # 8: K
-            ],
-            [
-                *_fp8_gemv_launches("tokens", N_out, with_params=True, max_m=32),
+        fp8_scratch = {
+            "sw_f32": {"dtype": "f32", "shape": [(N_out // 128) * (K_in // 128)]},
+            "problem_sizes": {"dtype": "u8", "shape": [int(fp8_sz["problem_shape"])]},
+            "A_ptr": {"dtype": "u64", "shape": [1]},
+            "B_ptr": {"dtype": "u64", "shape": [1]},
+            "SFA_ptr": {"dtype": "u64", "shape": [1]},
+            "SFB_ptr": {"dtype": "u64", "shape": [1]},
+            "D_ptr": {"dtype": "u64", "shape": [1]},
+            "stride_A": {"dtype": "u8", "shape": [int(fp8_sz["stride_a"])]},
+            "stride_B": {"dtype": "u8", "shape": [int(fp8_sz["stride_b"])]},
+            "stride_D": {"dtype": "u8", "shape": [int(fp8_sz["stride_d"])]},
+            "layout_SFA": {"dtype": "u8", "shape": [int(fp8_sz["layout_sfa"])]},
+            "layout_SFB": {"dtype": "u8", "shape": [int(fp8_sz["layout_sfb"])]},
+            "epi_ws": {"dtype": "u8", "shape": [epi_ws_bytes]},
+            "main_ws": {"dtype": "u8", "shape": [main_ws_bytes]},
+        }
+        launches: list[dict[str, Any]] = _fp8_gemv_launches(
+            "tokens", N_out, with_params=True, max_m=32, use_mma_n16=((N_out, K_in) == (2560, 4096))
+        )
+        triton_min = 33
+        if (N_out, K_in) == (2560, 768):
+            launches.extend([
                 {
                     "module": "fp8_act_quant_128_bm32",
                     "entry": triton_quant_entry,
                     "grid": [_ceil_div("tokens", 32), K_in // 128, 1],
                     "block": [128, 1, 1],
                     "shared_mem": triton_quant_smem,
-                    "when": {"var": "tokens", "min": 33},
+                    "when": {"var": "tokens", "min": triton_min},
                     "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
                     "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 8}, {"i64": 0}, {"i64": 0}],
                 },
@@ -670,7 +816,7 @@ def build_manifest(
                     "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
                     "block": [128, 1, 1],
                     "shared_mem": triton_gemm_ev_smem,
-                    "when": {"var": "tokens", "min": 33, "max": 512},
+                    "when": {"var": "tokens", "min": triton_min, "max": 512},
                     "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
                     "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
                 },
@@ -684,7 +830,77 @@ def build_manifest(
                     "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
                     "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
                 },
+            ])
+        else:
+            cutlass_min = 769 if (N_out, K_in) == (1536, 2560) else 512
+            triton_max = cutlass_min - 1
+            launches.extend([
+                {
+                    "module": "fp8_act_quant_128_bm32",
+                    "entry": triton_quant_entry,
+                    "grid": [_ceil_div("tokens", 32), K_in // 128, 1],
+                    "block": [128, 1, 1],
+                    "shared_mem": triton_quant_smem,
+                    "when": {"var": "tokens", "min": triton_min, "max": triton_max},
+                    "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
+                    "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 8}, {"i64": 0}, {"i64": 0}],
+                },
+                {
+                    "module": "fp8_w8a8_block128_gemm_64x128_ev",
+                    "entry": triton_gemm_ev_entry,
+                    "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
+                    "block": [128, 1, 1],
+                    "shared_mem": triton_gemm_ev_smem,
+                    "when": {"var": "tokens", "min": triton_min, "max": min(512, triton_max)},
+                    "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
+                    "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
+                },
+            ])
+            if triton_max > 512:
+                launches.append({
+                    "module": "fp8_w8a8_block128_gemm_64x128_lg",
+                    "entry": triton_gemm_lg_entry,
+                    "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
+                    "block": [128, 1, 1],
+                    "shared_mem": triton_gemm_lg_smem,
+                    "when": {"var": "tokens", "min": 513, "max": triton_max},
+                    "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
+                    "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
+                })
+            launches.append({
+                "module": "fp8_gemm_sm120",
+                "entry": "fp8_quant_and_prep_sm120",
+                "grid": [_ceil_div("tokens", 8), K_in // 128, 1],
+                "block": [128, 1, 1],
+                "when": {"var": "tokens", "min": cutlass_min},
+                "params": fp8_prep_params,
+                "args": fp8_prep_args,
+            })
+            if (N_out, K_in) == (20480, 2560):
+                launches.extend([
+                    _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack, {"var": "tokens", "min": cutlass_min, "max": 1536}),
+                    _fp8_cutlass_launch(fp8_ping_entry, ping_v, ping_pack, {"var": "tokens", "min": 1537}),
+                ])
+            else:
+                launches.append(
+                    _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack, {"var": "tokens", "min": cutlass_min})
+                )
+
+        mb.op(
+            f"fp8_mm_{N_out}x{K_in}_tokens",
+            [
+                "in buffer<bf16>",      # 0: A
+                "in buffer<fp8e4m3>",   # 1: W
+                "in buffer<fp8e8m0>",   # 2: S
+                "out buffer<bf16>",     # 3: C
+                "out buffer<fp8e4m3>",  # 4: AQ scratch
+                "out buffer<f32>",      # 5: SA scratch
+                "i32",                  # 6: M
+                "i32",                  # 7: N
+                "i32",                  # 8: K
             ],
+            launches,
+            scratch=None if (N_out, K_in) == (2560, 768) else fp8_scratch,
         )
 
     fp8_shapes_seqs = [

@@ -1517,3 +1517,160 @@ def test_lm_head_int4_all():
                [A_fb, W_fb_i4, S_fb_bf16, C_fb, ("i32", M_fb), ("i32", V_fb), ("i32", H_fb)])
         ref_fb = A_fb.float().cpu() @ W_fb_deq.T
         torch.testing.assert_close(C_fb.cpu(), ref_fb, atol=2e-2, rtol=3e-3)
+
+
+# ============================================================================
+# 9. fp8_gemv.cu W8A16 MMA & fp8_gemm_sm120.cu CUTLASS SM120 TMA
+# ============================================================================
+
+def test_fp8_mma_and_cutlass_sm120():
+    torch.manual_seed(202603)
+    # 1) W8A16 MMA m32 (n8 + n16, aligned + tail M)
+    for M, entry, grid_fn, blk in [
+        (17, "fp8_block128_mma_m32_n8_bf16", lambda n: _cdiv(n, 8), 128),
+        (32, "fp8_block128_mma_m32_n8_bf16", lambda n: _cdiv(n, 8), 128),
+        (32, "fp8_block128_mma_m32_bf16", lambda n: _cdiv(n, 16), 128),
+    ]:
+        N, K = 512, 768
+        A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.5
+        W = (torch.randn(N, K, device="cuda") * 10.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+        S = torch.randint(116, 123, (N // 128, K // 128), device="cuda", dtype=torch.uint8)
+        C = torch.full((M, N), -99.0, device="cuda", dtype=torch.bfloat16)
+        launch("fp8_gemv", entry, (grid_fn(N), 1, 1), (blk, 1, 1),
+               [A, W, S, C, ("i32", M), ("i32", N), ("i32", K)])
+        S_f32 = (2.0 ** (S.float() - 127.0)).repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+        ref = (A.float().cpu() @ (W.float() * S_f32).cpu().T).to(torch.bfloat16)
+        cos = F.cosine_similarity(C.float().cpu().flatten(), ref.float().flatten(), dim=0).item()
+        assert cos > 0.9998, f"{entry} M={M} cos={cos}"
+        torch.testing.assert_close(C.float().cpu(), ref.float(), atol=6e-2, rtol=2e-2)
+
+    # 2) CUTLASS SM120 TMA KernelPing64 & KernelCoop128 + fp8_quant_and_prep_sm120
+    idx = json.loads(BUILD_INDEX.read_text())["modules"]["fp8_gemm_sm120"]
+    entries = list(idx["entries"].keys())
+    coop_entry = next(e for e in entries if "KernelCoop128" in e)
+    ping_entry = next(e for e in entries if "KernelPing64" in e)
+    lib = _cuda()
+    lib.cuTensorMapEncodeTiled.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    lib.cuTensorMapEncodeTiled.restype = ctypes.c_int
+
+    def _tma(ptr, fmt, dims, strides, box, swizzle, l2):
+        buf = (ctypes.c_uint8 * 128)()
+        rk = len(dims)
+        rc = lib.cuTensorMapEncodeTiled(
+            ctypes.byref(buf), fmt, rk, ctypes.c_void_p(ptr),
+            (ctypes.c_uint64 * rk)(*dims), (ctypes.c_uint64 * (rk - 1))(*strides),
+            (ctypes.c_uint32 * rk)(*box), (ctypes.c_uint32 * rk)(*([1] * rk)),
+            0, swizzle, l2, 0,
+        )
+        assert rc == 0, f"cuTensorMapEncodeTiled rc={rc}"
+        return bytes(buf)
+
+    for M, N, K in [(67, 256, 512), (256, 512, 768)]:
+        A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.5
+        W = (torch.randn(N, K, device="cuda") * 10.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+        S = torch.randint(116, 123, (N // 128, K // 128), device="cuda", dtype=torch.uint8)
+        AQ = torch.empty(M, K, device="cuda", dtype=torch.float8_e4m3fn)
+        SA = torch.empty(M, K // 128, device="cuda", dtype=torch.float32)
+        S_f32 = (2.0 ** (S.float() - 127.0)).repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+        ref = (A.float().cpu() @ (W.float() * S_f32).cpu().T).to(torch.bfloat16)
+
+        for vkey, ventry in [("ping64", ping_entry), ("coop128", coop_entry)]:
+            v = idx["abi"][vkey]
+            sz = v["sizeof"]
+            ws = {
+                "sw_f32": torch.empty((N // 128) * (K // 128), device="cuda", dtype=torch.float32),
+                "problem_sizes": torch.empty(sz["problem_shape"], device="cuda", dtype=torch.uint8),
+                "A_ptr": torch.empty(1, device="cuda", dtype=torch.int64),
+                "B_ptr": torch.empty(1, device="cuda", dtype=torch.int64),
+                "SFA_ptr": torch.empty(1, device="cuda", dtype=torch.int64),
+                "SFB_ptr": torch.empty(1, device="cuda", dtype=torch.int64),
+                "D_ptr": torch.empty(1, device="cuda", dtype=torch.int64),
+                "stride_A": torch.empty(sz["stride_a"], device="cuda", dtype=torch.uint8),
+                "stride_B": torch.empty(sz["stride_b"], device="cuda", dtype=torch.uint8),
+                "stride_D": torch.empty(sz["stride_d"], device="cuda", dtype=torch.uint8),
+                "layout_SFA": torch.empty(sz["layout_sfa"], device="cuda", dtype=torch.uint8),
+                "layout_SFB": torch.empty(sz["layout_sfb"], device="cuda", dtype=torch.uint8),
+                "epi_ws": torch.empty(v["epi_ws_bytes"], device="cuda", dtype=torch.uint8),
+                "main_ws": torch.empty(v["main_ws_bytes"], device="cuda", dtype=torch.uint8),
+            }
+            C = torch.full((M, N), -99.0, device="cuda", dtype=torch.bfloat16)
+            launch("fp8_gemm_sm120", "fp8_quant_and_prep_sm120", (_cdiv(M, 8), K // 128, 1), (128, 1, 1),
+                   [A, W, S, C, AQ, SA, ws["sw_f32"], ws["problem_sizes"],
+                    ws["A_ptr"], ws["B_ptr"], ws["SFA_ptr"], ws["SFB_ptr"], ws["D_ptr"],
+                    ws["stride_A"], ws["stride_B"], ws["stride_D"], ws["layout_SFA"], ws["layout_SFB"],
+                    ("i32", M), ("i32", N), ("i32", K)])
+            abi = v["abi"]
+            off = abi["offsets"]
+            tm = int(v["tile_m"])
+            buf = bytearray(abi["bytes"])
+            for fk, wk in [
+                ("problem_shapes", "problem_sizes"), ("scheduler_problem_shapes", "problem_sizes"),
+                ("ptr_A", "A_ptr"), ("dA", "stride_A"), ("ptr_B", "B_ptr"), ("dB", "stride_B"),
+                ("ptr_SFA", "SFA_ptr"), ("layout_SFA", "layout_SFA"),
+                ("ptr_SFB", "SFB_ptr"), ("layout_SFB", "layout_SFB"),
+                ("ptr_D", "D_ptr"), ("dD", "stride_D"),
+                ("mainloop_tensormaps", "main_ws"), ("epilogue_tensormaps", "epi_ws"),
+            ]:
+                o = off[fk]
+                buf[o:o + 8] = int(ws[wk].data_ptr()).to_bytes(8, "little")
+            o_sm = off["hw_info_sm_count"]
+            buf[o_sm:o_sm + 4] = int(v["sm_count"]).to_bytes(4, "little", signed=True)
+            o_blk = off["scheduler_blocks_across_problem"]
+            buf[o_blk:o_blk + 8] = int(v["sm_count"]).to_bytes(8, "little")
+            buf[off["tma_load_a"]:off["tma_load_a"] + 128] = _tma(W.data_ptr(), 0, [128, 128], [128], [128, tm], 3, 2)
+            buf[off["tma_load_b"]:off["tma_load_b"] + 128] = _tma(W.data_ptr(), 0, [128, 128], [128], [128, 128], 3, 2)
+            buf[off["tma_store_d"]:off["tma_store_d"] + 128] = _tma(W.data_ptr(), 9, [128, tm], [256], [32, 64], 2, 2)
+            c_param = (ctypes.c_uint8 * len(buf))(*buf)
+            fn, _ = _get_func("fp8_gemm_sm120", ventry)
+            smem = int(v["shared_mem"])
+            if smem > 49152:
+                assert lib.cuFuncSetAttribute(fn, 8, smem) == 0
+            ptrs = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(c_param), ctypes.c_void_p))
+            stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+            rc = lib.cuLaunchKernel(fn, int(v["sm_count"]), 1, 1, int(v["max_threads"]), 1, 1, smem, stream, ptrs, None)
+            assert rc == 0, f"cuLaunchKernel({vkey}) rc={rc}"
+            torch.cuda.synchronize()
+            cos = F.cosine_similarity(C.float().cpu().flatten(), ref.float().flatten(), dim=0).item()
+            assert cos > 0.998, f"CUTLASS {vkey} M={M} N={N} K={K} cos={cos}"
+
+
+def test_bf16_hmma_n8_bitexact():
+    torch.manual_seed(202606)
+    N, K = 32, 2560
+    W = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) * 0.1
+    for entry, gx, blk, smem, m_list in [
+        ("bf16_hmma_n8_m2", N // 8, 256, 51360, [2]),
+        ("bf16_hmma_n8_m4", N // 8, 256, 61632, [3, 4]),
+        ("bf16_hmma_n8_m8", N // 8, 256, 82176, [5, 8]),
+        ("bf16_hmma_n8_m16", N // 8, 256, 82560, [9, 13, 16]),
+        ("bf16_hmma_n1_m2", N, 128, 15408, [2]),
+        ("bf16_hmma_n2_m4", N // 2, 128, 30816, [3, 4]),
+        ("bf16_hmma_n2_m8", N // 2, 128, 51360, [5, 8]),
+        ("bf16_hmma_n2_m16", N // 2, 128, 92448, [9, 16]),
+    ]:
+        for M in m_list:
+            A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.5
+            C = torch.full((M, N), -99.0, device="cuda", dtype=torch.bfloat16)
+            launch("bf16_gemm", entry, (gx, 1, 1), (blk, 1, 1),
+                   [A, W, C, ("i32", M), ("i32", N), ("i32", K)], smem=smem)
+            ref = torch.matmul(A, W.T)
+            bit_diffs = int((C.view(torch.uint16) != ref.view(torch.uint16)).sum().item())
+            assert bit_diffs == 0, f"{entry} M={M} bit_diffs={bit_diffs}"
+    # Fallback paths (K=768 != 2560)
+    W_fb = torch.randn(N, 768, device="cuda", dtype=torch.bfloat16) * 0.1
+    A_fb = torch.randn(4, 768, device="cuda", dtype=torch.bfloat16) * 0.5
+    ref_fb = torch.matmul(A_fb, W_fb.T)
+    for entry, gx, blk, smem in [
+        ("bf16_hmma_n8_m4", N // 8, 256, 61632),
+        ("bf16_hmma_n1_m2", N, 128, 15408),
+        ("bf16_hmma_n2_m4", N // 2, 128, 30816),
+    ]:
+        C_fb = torch.full((4, N), -99.0, device="cuda", dtype=torch.bfloat16)
+        launch("bf16_gemm", entry, (gx, 1, 1), (blk, 1, 1),
+               [A_fb, W_fb, C_fb, ("i32", 4), ("i32", N), ("i32", 768)], smem=smem)
+        assert int((C_fb.view(torch.uint16) != ref_fb.view(torch.uint16)).sum().item()) == 0
