@@ -1674,3 +1674,88 @@ def test_bf16_hmma_n8_bitexact():
         launch("bf16_gemm", entry, (gx, 1, 1), (blk, 1, 1),
                [A_fb, W_fb, C_fb, ("i32", 4), ("i32", N), ("i32", 768)], smem=smem)
         assert int((C_fb.view(torch.uint16) != ref_fb.view(torch.uint16)).sum().item()) == 0
+
+
+def test_lm_head_int4_g128_argmax_all():
+    torch.manual_seed(202607)
+    V, H = 1027, 2560
+    W_bf16 = torch.randn(V, H, device="cuda", dtype=torch.bfloat16) * 0.03
+    W_i4 = torch.empty(V, H // 2, device="cuda", dtype=torch.uint8)
+    S_bf16 = torch.empty(V, H // 128, device="cuda", dtype=torch.bfloat16)
+    launch("lm_head_int8", "lm_head_quant_int4_g128", (min(_cdiv(V, 8), 1024), 1, 1), (256, 1, 1),
+           [W_bf16, W_i4, S_bf16, ("i32", V), ("i32", H)])
+
+    Wf = W_bf16.float().cpu().view(V, H // 128, 128)
+    s_ref = (Wf.abs().amax(dim=2) / 15.0).to(torch.bfloat16)
+    torch.testing.assert_close(S_bf16.float().cpu(), s_ref.float(), atol=1e-6, rtol=1e-4)
+    # Unpack exact GPU-packed W_i4 nibbles so reference matches exact quantized weights
+    w_u32 = W_i4.cpu().view(torch.int32).view(V, H // 8)
+    qs = []
+    for p in range(4):
+        q_e = (w_u32 >> (p * 4)) & 0xF
+        q_o = (w_u32 >> (16 + p * 4)) & 0xF
+        qs.append(q_e)
+        qs.append(q_o)
+    q_unpacked = torch.stack(qs, dim=-1).view(V, H // 128, 128).float()
+    s_f = S_bf16.float().cpu()[:, :, None]
+    W_deq = ((2.0 * q_unpacked - 15.0) * s_f).view(V, H)
+    assert F.cosine_similarity(W_deq.flatten(), W_bf16.float().cpu().flatten(), dim=0).item() > 0.99
+
+    for M, entry, gx in [
+        (1, "lm_head_int4_g128_m1_argmax_part", 144),
+        (2, "lm_head_int4_g128_m8_argmax_part", 144),
+        (5, "lm_head_int4_g128_m8_argmax_part", 144),
+        (8, "lm_head_int4_g128_m8_argmax_part", 144),
+        (9, "lm_head_int4_g128_m16_argmax_part", 144),
+        (16, "lm_head_int4_g128_m16_argmax_part", 144),
+    ]:
+        A = torch.randn(M, H, device="cuda", dtype=torch.bfloat16) * 1.5
+        pv = torch.full((M, gx), -1e30, device="cuda", dtype=torch.float32)
+        pi = torch.full((M, gx), -1, device="cuda", dtype=torch.int32)
+        out = torch.full((M,), -1, device="cuda", dtype=torch.int64)
+        launch("lm_head_int8", entry, (gx, 1, 1), (256, 1, 1),
+               [A, W_i4, S_bf16, pv, pi, ("i32", M), ("i32", V), ("i32", H)])
+        launch("lm_head_int8", "lm_head_argmax_finalize", (M, 1, 1), (256, 1, 1),
+               [pv, pi, out, ("i32", M), ("i32", gx)])
+        ref_logits = A.float().cpu() @ W_deq.T
+        assert torch.equal(out.cpu(), ref_logits.argmax(dim=1))
+        torch.testing.assert_close(pv.max(dim=1).values.cpu(), ref_logits.max(dim=1).values, atol=2e-3, rtol=1e-3)
+
+    # Fallback path (M=3 passed to m1 entry -> triggers fallback_w4a16_g128_argmax_part)
+    A_fb = torch.randn(3, H, device="cuda", dtype=torch.bfloat16) * 1.5
+    pv_fb = torch.full((3, 16), -1e30, device="cuda", dtype=torch.float32)
+    pi_fb = torch.full((3, 16), -1, device="cuda", dtype=torch.int32)
+    out_fb = torch.full((3,), -1, device="cuda", dtype=torch.int64)
+    launch("lm_head_int8", "lm_head_int4_g128_m1_argmax_part", (16, 1, 1), (256, 1, 1),
+           [A_fb, W_i4, S_bf16, pv_fb, pi_fb, ("i32", 3), ("i32", V), ("i32", H)])
+    launch("lm_head_int8", "lm_head_argmax_finalize", (3, 1, 1), (256, 1, 1),
+           [pv_fb, pi_fb, out_fb, ("i32", 3), ("i32", 16)])
+    assert torch.equal(out_fb.cpu(), (A_fb.float().cpu() @ W_deq.T).argmax(dim=1))
+
+
+def test_bf16_router_f32():
+    torch.manual_seed(202608)
+    N, K = 256, 2560
+    W = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) * 0.1
+    for entry, m_list in [
+        ("bf16_router_f32_n1_m1", [1]),
+        ("bf16_router_f32_n1_m2", [2]),
+        ("bf16_router_f32_n1_m4", [3, 4]),
+        ("bf16_router_f32_n1_m8", [5, 7, 8]),
+    ]:
+        for M in m_list:
+            A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.5
+            C = torch.full((M, N), -99.0, device="cuda", dtype=torch.float32)
+            launch("bf16_gemm", entry, (N, 1, 1), (160, 1, 1),
+                   [A, W, C, ("i32", M), ("i32", N), ("i32", K)])
+            ref = A.float().cpu() @ W.float().cpu().T
+            torch.testing.assert_close(C.cpu(), ref, atol=2e-5, rtol=2e-5)
+    # Fallback path (K=768 != 2560)
+    W_fb = torch.randn(N, 768, device="cuda", dtype=torch.bfloat16) * 0.1
+    A_fb = torch.randn(4, 768, device="cuda", dtype=torch.bfloat16) * 0.5
+    ref_fb = A_fb.float().cpu() @ W_fb.float().cpu().T
+    for entry in ("bf16_router_f32_n1_m1", "bf16_router_f32_n1_m4"):
+        C_fb = torch.full((4, N), -99.0, device="cuda", dtype=torch.float32)
+        launch("bf16_gemm", entry, (N, 1, 1), (160, 1, 1),
+               [A_fb, W_fb, C_fb, ("i32", 4), ("i32", N), ("i32", 768)])
+        torch.testing.assert_close(C_fb.cpu(), ref_fb, atol=2e-5, rtol=2e-5)

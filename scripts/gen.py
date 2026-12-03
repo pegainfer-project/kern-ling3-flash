@@ -287,7 +287,6 @@ def build_manifest(
     # ONLY `logits` ends in `logits*` so `kern test e2e-logits` unambiguously binds to it!
     mb.buffer("logits", "f32", ["seqs", V], "workspace")
     mb.buffer("verify_scores", "f32", [max_round_rows, V], "workspace")
-    mb.buffer("mtp_scores", "f32", ["seqs", V], "workspace")
 
     # ------------------------------------------------------------------------
     # 4. Weights (direct safetensors bind, zero load-time duplication!)
@@ -298,7 +297,7 @@ def build_manifest(
     mb.buffer("lm_head_int8", "i8", [V, H], "carry")
     mb.buffer("lm_head_scale", "f32", [V], "carry")
     mb.buffer("lm_head_int4", "u8", [V, H // 2], "carry")
-    mb.buffer("lm_head_int4_scale", "bf16", [V, H // 32], "carry")
+    mb.buffer("lm_head_int4_scale", "bf16", [V, H // 128], "carry")
 
     kda_idx_map: dict[int, int] = {}
     mla_idx_map: dict[int, int] = {}
@@ -562,38 +561,105 @@ def build_manifest(
             ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
             launches_32,
         )
-    mb.op(
-        "gemm_bf16_f32",
-        ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
-        [{"entry": "extern:cublas_bf16_tn_f32"}],
-    )
-    # Load-time per-row INT8 (target) + group-32 INT4 (MTP draft) lm_head derivation
+    for rv in ("tokens", "seqs"):
+        mb.op(
+            f"gemm_bf16_f32_{rv}",
+            ["in buffer<bf16>", "in buffer<bf16>", "out buffer<f32>", "i32", "i32", "i32"],
+            [
+                {"module": "bf16_gemm", "entry": "bf16_router_f32_n1_m1", "grid": [num_experts, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "max": 1}},
+                {"module": "bf16_gemm", "entry": "bf16_router_f32_n1_m2", "grid": [num_experts, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
+                {"module": "bf16_gemm", "entry": "bf16_router_f32_n1_m4", "grid": [num_experts, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
+                {"module": "bf16_gemm", "entry": "bf16_router_f32_n1_m8", "grid": [num_experts, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
+                {"entry": "extern:cublas_bf16_tn_f32", "when": {"var": rv, "min": 9}},
+            ],
+        )
+    # Load-time per-row INT8 (target) + group-128 16-level INT4 (MTP draft) lm_head derivation
     mb.op(
         "lm_head_quant_int8",
         ["in buffer<bf16>", "out buffer<i8>", "out buffer<f32>", "i32", "i32"],
         [{"module": "lm_head_int8", "entry": "lm_head_quant_int8_per_row", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
     )
     mb.op(
-        "lm_head_quant_int4",
+        "lm_head_quant_int4_g128",
         ["in buffer<bf16>", "out buffer<u8>", "out buffer<bf16>", "i32", "i32"],
-        [{"module": "lm_head_int8", "entry": "lm_head_quant_int4_g32", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
+        [{"module": "lm_head_int8", "entry": "lm_head_quant_int4_g128", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
     )
+    lm_head_int4_part_params = [
+        "in buffer<bf16>",
+        "in buffer<u8>",
+        "in buffer<bf16>",
+        "out buffer<f32>",
+        "out buffer<i32>",
+        "i32",
+        "i32",
+        "i32",
+    ]
+    lm_head_int4_part_args = [
+        {"param": 0},
+        {"param": 1},
+        {"param": 2},
+        {"scratch": "part_val"},
+        {"scratch": "part_idx"},
+        {"param": 4},
+        {"param": 5},
+        {"param": 6},
+    ]
     mb.op(
-        "lm_head_int4_seqs",
+        "lm_head_int4_argmax_seqs",
         [
             "in buffer<bf16>",
             "in buffer<u8>",
             "in buffer<bf16>",
-            "out buffer<f32>",
+            "out buffer<i64>",
             "i32",
             "i32",
             "i32",
         ],
         [
-            {"module": "lm_head_int8", "entry": "lm_head_int4_m1_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
-            {"module": "lm_head_int8", "entry": "lm_head_int4_m8_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2, "max": 8}},
-            {"module": "lm_head_int8", "entry": "lm_head_int4_m16_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 9, "max": 16}},
+            {
+                "module": "lm_head_int8",
+                "entry": "lm_head_int4_g128_m1_argmax_part",
+                "grid": [144, 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "seqs", "max": 1},
+                "params": lm_head_int4_part_params,
+                "args": lm_head_int4_part_args,
+            },
+            {
+                "module": "lm_head_int8",
+                "entry": "lm_head_int4_g128_m8_argmax_part",
+                "grid": [144, 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "seqs", "min": 2, "max": 8},
+                "params": lm_head_int4_part_params,
+                "args": lm_head_int4_part_args,
+            },
+            {
+                "module": "lm_head_int8",
+                "entry": "lm_head_int4_g128_m16_argmax_part",
+                "grid": [144, 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "seqs", "min": 9, "max": 16},
+                "params": lm_head_int4_part_params,
+                "args": lm_head_int4_part_args,
+            },
+            {
+                "module": "lm_head_int8",
+                "entry": "lm_head_argmax_finalize",
+                "grid": ["seqs", 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "params": ["in buffer<f32>", "in buffer<i32>", "out buffer<i64>", "i32", "i32"],
+                "args": [{"scratch": "part_val"}, {"scratch": "part_idx"}, {"param": 3}, {"param": 4}, {"i32": 144}],
+            },
         ],
+        scratch={
+            "part_val": {"dtype": "f32", "shape": [max_seqs, 144]},
+            "part_idx": {"dtype": "i32", "shape": [max_seqs, 144]},
+        },
     )
     lm_head_int8_params = [
         "in buffer<bf16>",
@@ -1219,11 +1285,6 @@ def build_manifest(
             ["in buffer<f32>", "in buffer<f32>", "in buffer<i32>", "in buffer<f32>", "in buffer<f32>", "in buffer<i64>", "in buffer<i32>", "out buffer<i64>", "i32", "i32"],
             [{"module": "sampling", "entry": "sample_f32", "grid": [rv, 1, 1], "block": [512, 1, 1]}],
         )
-    mb.op(
-        "argmax_seqs",
-        ["in buffer<f32>", "out buffer<i64>", "i32", "i32"],
-        [{"module": "sampling", "entry": "argmax_f32", "grid": ["seqs", 1, 1], "block": [512, 1, 1]}],
-    )
 
     # MTP glue ops
     mb.op(
@@ -1321,7 +1382,7 @@ def build_manifest(
         sh_lim = float(share_swiglu_limits[L]) if L < len(share_swiglu_limits) else 0.0
 
         # Router (FP32) + fused noaux_tc + bucket prep (PDL)
-        call(calls, f"{prefix}.router_mm", "gemm_bf16_f32",
+        call(calls, f"{prefix}.router_mm", f"gemm_bf16_f32_{rv}",
              [_b(norm_buf), _b(f"l{L}.moe.gate_w"), _b("router_scores"), _v(rv), _i32(num_experts), _i32(H)])
         call(calls, f"{prefix}.route", f"moe_route_{rv}",
              [_b("router_scores"), _b(f"l{L}.moe.gate_bias"), _b("topk_ids"), _b("topk_weights"),
@@ -1501,13 +1562,11 @@ def build_manifest(
              [_b("mtp_hidden"), _b("attn_out"), _b("l42.post_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
         emit_moe_block(calls, f"{pfx}.moe", L, "seqs", "mtp_hidden", "mtp_h_norm")
 
-        # Final MTP layernorm + group-32 INT4 draft lm_head (FP32) + greedy draft argmax
+        # Final MTP layernorm + group-128 INT4 draft lm_head fused with greedy draft argmax
         call(calls, f"{pfx}.final_norm", "rms_norm_seqs",
              [_b("mtp_hidden"), _b("l42.final_norm"), _b("mtp_final"), _v("seqs"), _i32(H), _f32(eps)])
-        call(calls, f"{pfx}.lm_head", "lm_head_int4_seqs",
-             [_b("mtp_final"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _b("mtp_scores"), _v("seqs"), _i32(V), _i32(H)])
-        call(calls, f"{pfx}.argmax", "argmax_seqs",
-             [_b("mtp_scores"), _b("mtp_draft_tok"), _v("seqs"), _i32(V)])
+        call(calls, f"{pfx}.lm_head", "lm_head_int4_argmax_seqs",
+             [_b("mtp_final"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _b("mtp_draft_tok"), _v("seqs"), _i32(V), _i32(H)])
 
     # ------------------------------------------------------------------------
     # 8. Programs: derive, prefill, decode, round, round_k3
@@ -1522,7 +1581,7 @@ def build_manifest(
             },
             {
                 "label": "derive.lm_head_int4",
-                "op": "lm_head_quant_int4",
+                "op": "lm_head_quant_int4_g128",
                 "args": [_b("lm_head"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _i32(V), _i32(H)],
             },
         ],

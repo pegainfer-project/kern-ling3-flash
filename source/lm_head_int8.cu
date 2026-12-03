@@ -16,6 +16,7 @@
 //   single HBM pass over W for M<=64 (2-warp-group for M=33..64), float2 FP32 stores, PDL.
 
 #include <cuda_bf16.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -1216,4 +1217,668 @@ extern "C" __global__ __launch_bounds__(256, 3) void lm_head_int4_m16_f32(
     float* __restrict__ C,
     int M, int N, int K) {
   run_w4a16_i4_mma_f32_pdl<false, 2>(A, W, S, C, M, N, K);
+}
+
+// ===========================================================================
+// Group-128 16-level symmetric INT4 (`2*q - 15` in {-15,-13,...,+13,+15},
+// BF16 scales = amax / 15.0) + fused two-stage argmax for MTP draft lm_head.
+// 207.48 MB total (vs 226.34 MB group-32 INT4), zero HBM logit writes
+// (`mtp_scores` + `argmax_seqs` eliminated), 256-bit pure-read streaming,
+// FP32 post-MMA group scaling (zero mul_bf16x2 in K-loop), ZERO target KL.
+// ===========================================================================
+namespace {
+
+__device__ __forceinline__ bool is_better_argmax(float v, int idx, float bv, int bi) {
+  return (v > bv) || (v == bv && idx < bi);
+}
+
+// Exact unpack of 8 interleaved 4-bit weights (`q in 0..15`) into 4 bf16x2 pairs
+// with values in {-15, -13, -11, -9, -7, -5, -3, -1, +1, +3, +5, +7, +9, +11, +13, +15}.
+__device__ __forceinline__ void unpack_i4_16lvl_word_to_bf16x2x4(
+    uint32_t word, uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3) {
+  constexpr uint32_t kMask = 0x001E001Eu;
+  constexpr uint32_t kBase = 0x43004300u;  // bf16x2(128.0, 128.0)
+  constexpr uint32_t kBias = 0x430F430Fu;  // bf16x2(143.0, 143.0)
+  p0 = sub_bf16x2(((word << 1) & kMask)  | kBase, kBias);
+  p1 = sub_bf16x2(((word >> 3) & kMask)  | kBase, kBias);
+  p2 = sub_bf16x2(((word >> 7) & kMask)  | kBase, kBias);
+  p3 = sub_bf16x2(((word >> 11) & kMask) | kBase, kBias);
+}
+
+__device__ __forceinline__ u32x8 unpack_i4_16lvl_u2_to_bf16_v8(const uint2& w) {
+  u32x8 out;
+  unpack_i4_16lvl_word_to_bf16x2x4(w.x, out.v[0], out.v[1], out.v[2], out.v[3]);
+  unpack_i4_16lvl_word_to_bf16x2x4(w.y, out.v[4], out.v[5], out.v[6], out.v[7]);
+  return out;
+}
+
+__device__ __forceinline__ void fma_i4_16lvl_word_f32(
+    float& acc_g, uint32_t word, const float4& av0, const float4& av1) {
+  uint32_t p0, p1, p2, p3;
+  unpack_i4_16lvl_word_to_bf16x2x4(word, p0, p1, p2, p3);
+  acc_g = fmaf(__uint_as_float(p0 << 16), av0.x, acc_g);
+  acc_g = fmaf(__uint_as_float(p0 & 0xFFFF0000u), av0.y, acc_g);
+  acc_g = fmaf(__uint_as_float(p1 << 16), av0.z, acc_g);
+  acc_g = fmaf(__uint_as_float(p1 & 0xFFFF0000u), av0.w, acc_g);
+  acc_g = fmaf(__uint_as_float(p2 << 16), av1.x, acc_g);
+  acc_g = fmaf(__uint_as_float(p2 & 0xFFFF0000u), av1.y, acc_g);
+  acc_g = fmaf(__uint_as_float(p3 << 16), av1.z, acc_g);
+  acc_g = fmaf(__uint_as_float(p3 & 0xFFFF0000u), av1.w, acc_g);
+}
+
+__device__ __noinline__ void fallback_w4a16_g128_argmax_part(
+    const B* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const B* __restrict__ S,
+    float* __restrict__ part_val,
+    int* __restrict__ part_idx,
+    int M, int N, int K) {
+  pdl_wait();
+  const int tid = threadIdx.x;
+  const int k_words = K >> 3;
+  const int k_groups = K >> 7;
+  __shared__ float sv[256];
+  __shared__ int si[256];
+
+  for (int m = 0; m < M; ++m) {
+    const B* a_row = A + static_cast<int64_t>(m) * K;
+    float best_v = -__builtin_inff();
+    int best_i = INT_MAX;
+    for (int n = blockIdx.x * blockDim.x + tid; n < N; n += gridDim.x * blockDim.x) {
+      const uint32_t* w_row = reinterpret_cast<const uint32_t*>(W + static_cast<int64_t>(n) * (K >> 1));
+      const B* s_row = S + static_cast<int64_t>(n) * k_groups;
+      float acc = 0.0f;
+      for (int w = 0; w < k_words; ++w) {
+        const uint32_t word = w_row[w];
+        const float sc = __bfloat162float(s_row[w >> 4]);
+        const int kb = w << 3;
+        float gacc = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const int q0 = 2 * static_cast<int>((word >> (p * 4)) & 0xFu) - 15;
+          const int q1 = 2 * static_cast<int>((word >> (16 + p * 4)) & 0xFu) - 15;
+          gacc = fmaf(static_cast<float>(q0), __bfloat162float(a_row[kb + 2 * p]), gacc);
+          gacc = fmaf(static_cast<float>(q1), __bfloat162float(a_row[kb + 2 * p + 1]), gacc);
+        }
+        acc = fmaf(gacc, sc, acc);
+      }
+      if (is_better_argmax(acc, n, best_v, best_i)) {
+        best_v = acc;
+        best_i = n;
+      }
+    }
+    sv[tid] = best_v;
+    si[tid] = best_i;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+      if (tid < s) {
+        if (is_better_argmax(sv[tid + s], si[tid + s], sv[tid], si[tid])) {
+          sv[tid] = sv[tid + s];
+          si[tid] = si[tid + s];
+        }
+      }
+      __syncthreads();
+    }
+    if (tid == 0) {
+      part_val[static_cast<int64_t>(m) * gridDim.x + blockIdx.x] = sv[0];
+      part_idx[static_cast<int64_t>(m) * gridDim.x + blockIdx.x] = si[0];
+    }
+    __syncthreads();
+  }
+  pdl_launch_dependents();
+}
+
+// M = 1 pure-read 256-bit (`v8.b32`) streaming group-128 16-level INT4 GEMV +
+// fused CTA argmax (32 quarter-warps/CTA, 8 lanes/row * 32B = 256B = 512 elems/iter,
+// 0-bank-conflict s_a, zero HBM logit writes, PDL).
+__device__ __forceinline__ void run_w4a16_g128_m1_argmax_part_pdl(
+    const B* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const B* __restrict__ S,
+    float* __restrict__ part_val,
+    int* __restrict__ part_idx,
+    int M, int N, int K) {
+  constexpr int MAX_K = 3072;
+  constexpr int MAX_CHUNKS_64 = MAX_K / 64;  // 48 chunks of 64 floats
+  constexpr int CHUNK_STRIDE = 68;           // 64 + 4 pad -> 0 bank conflicts on LDS.128
+
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    if (threadIdx.x < M) {
+      part_val[static_cast<int64_t>(threadIdx.x) * gridDim.x + blockIdx.x] = -__builtin_inff();
+      part_idx[static_cast<int64_t>(threadIdx.x) * gridDim.x + blockIdx.x] = INT_MAX;
+    }
+    pdl_launch_dependents();
+    return;
+  }
+  const bool fast_ok = (M == 1)
+      && (K <= MAX_K)
+      && ((K & 511) == 0)
+      && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u)
+      && ((reinterpret_cast<uintptr_t>(W) & 31u) == 0u);
+  if (!fast_ok) {
+    fallback_w4a16_g128_argmax_part(A, W, S, part_val, part_idx, M, N, K);
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int qw = tid >> 3;        // 0..31 (32 rows/tile)
+  const int lane8 = tid & 7;      // 0..7  (64 weights = 32B v8.b32 per iter!)
+  const uint32_t qw_mask = 0xFFu << (tid & 24);
+  const int qw0 = blockIdx.x * 32 + qw;
+  const int total_qw = gridDim.x * 32;
+  const int k_half = K >> 1;
+  const int k_groups = K >> 7;
+  const int k_iters = K >> 9;     // K / 512 (exact 5 for K = 2560)
+  const int w_off0 = lane8 * 32;
+  const int s_off0 = lane8 >> 1;  // 0..3 (4 groups of 128 per 512 elems!)
+
+  // Prefetch first 256B W burst + scale BEFORE pdl_wait()!
+  u32x8 w_cur = {};
+  uint16_t s_cur = 0u;
+  if (qw0 < N) {
+    w_cur = ld_w_v8(W + static_cast<int64_t>(qw0) * k_half + w_off0);
+    s_cur = __ldg(reinterpret_cast<const uint16_t*>(S + static_cast<int64_t>(qw0) * k_groups + s_off0));
+  }
+
+  pdl_wait();
+
+  __shared__ alignas(16) float s_a[MAX_CHUNKS_64 * CHUNK_STRIDE];
+  __shared__ float s_bv[32];
+  __shared__ int s_bi[32];
+
+  const uint4* a4 = reinterpret_cast<const uint4*>(A);
+  const int n_vec8 = K >> 3;
+  for (int i = tid; i < n_vec8; i += 256) {
+    const uint4 v = a4[i];
+    const int elem = i << 3;
+    const int chunk = elem >> 6;
+    const int off = elem & 63;
+    float* dst = &s_a[chunk * CHUNK_STRIDE + off];
+    *reinterpret_cast<float4*>(dst) = make_float4(
+        __uint_as_float(v.x << 16),
+        __uint_as_float(v.x & 0xFFFF0000u),
+        __uint_as_float(v.y << 16),
+        __uint_as_float(v.y & 0xFFFF0000u));
+    *reinterpret_cast<float4*>(dst + 4) = make_float4(
+        __uint_as_float(v.z << 16),
+        __uint_as_float(v.z & 0xFFFF0000u),
+        __uint_as_float(v.w << 16),
+        __uint_as_float(v.w & 0xFFFF0000u));
+  }
+  __syncthreads();
+
+  float best_v = -__builtin_inff();
+  int best_i = INT_MAX;
+
+  for (int row = qw0; row < N; row += total_qw) {
+    const uint8_t* w_row = W + static_cast<int64_t>(row) * k_half + w_off0;
+    const uint16_t* s_row = reinterpret_cast<const uint16_t*>(S + static_cast<int64_t>(row) * k_groups);
+    const int next_row = row + total_qw;
+    const bool has_next_row = (next_row < N);
+    float acc = 0.0f;
+
+    for (int it = 0; it < k_iters; ++it) {
+      u32x8 w_nxt = {};
+      uint16_t s_nxt = 0u;
+      if (it + 1 < k_iters) {
+        w_nxt = ld_w_v8(w_row + ((it + 1) << 8));
+        s_nxt = __ldg(s_row + ((it + 1) << 2) + s_off0);
+      } else if (has_next_row) {
+        w_nxt = ld_w_v8(W + static_cast<int64_t>(next_row) * k_half + w_off0);
+        s_nxt = __ldg(reinterpret_cast<const uint16_t*>(S + static_cast<int64_t>(next_row) * k_groups + s_off0));
+      }
+
+      const float4* sa = reinterpret_cast<const float4*>(
+          &s_a[(it * 8 + lane8) * CHUNK_STRIDE]);
+      float acc_g = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        fma_i4_16lvl_word_f32(acc_g, w_cur.v[i], sa[2 * i], sa[2 * i + 1]);
+      }
+      acc = fmaf(acc_g, __uint_as_float(static_cast<uint32_t>(s_cur) << 16), acc);
+
+      w_cur = w_nxt;
+      s_cur = s_nxt;
+    }
+
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      acc += __shfl_xor_sync(qw_mask, acc, off, 8);
+    }
+    if (lane8 == 0) {
+      if (is_better_argmax(acc, row, best_v, best_i)) {
+        best_v = acc;
+        best_i = row;
+      }
+    }
+  }
+
+  if (lane8 == 0) {
+    s_bv[qw] = best_v;
+    s_bi[qw] = best_i;
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    float bv = s_bv[tid];
+    int bi = s_bi[tid];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+      const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+      if (is_better_argmax(ov, oi, bv, bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (tid == 0) {
+      part_val[blockIdx.x] = bv;
+      part_idx[blockIdx.x] = bi;
+    }
+  }
+  pdl_launch_dependents();
+}
+
+// M = 2..16 pure-read group-128 16-level INT4 MMA (`WARPS_K = 8`, `BN = 16`,
+// FP32 post-MMA group scaling -> zero mul_bf16x2 in K-loop) + fused register-resident
+// CTA argmax (zero HBM logit writes, PDL).
+template <bool M_LE_8>
+__device__ __forceinline__ void run_w4a16_g128_mma_argmax_part_pdl(
+    const B* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const B* __restrict__ S,
+    float* __restrict__ part_val,
+    int* __restrict__ part_idx,
+    int M, int N, int K) {
+  constexpr int M_CAP = M_LE_8 ? 8 : 16;
+  constexpr int WARPS_K = 8;
+  constexpr int K_STEP = 64 * WARPS_K;  // 512 elements/iter
+  constexpr int N_TILES = 2;
+  constexpr int BN = 16;
+
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    if (threadIdx.x < M) {
+      part_val[static_cast<int64_t>(threadIdx.x) * gridDim.x + blockIdx.x] = -__builtin_inff();
+      part_idx[static_cast<int64_t>(threadIdx.x) * gridDim.x + blockIdx.x] = INT_MAX;
+    }
+    pdl_launch_dependents();
+    return;
+  }
+  const bool fast_ok = (M <= M_CAP)
+      && ((K & 511) == 0)
+      && ((reinterpret_cast<uintptr_t>(A) & 31u) == 0u)
+      && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u);
+  if (!fast_ok) {
+    fallback_w4a16_g128_argmax_part(A, W, S, part_val, part_idx, M, N, K);
+    return;
+  }
+
+  const int num_tiles = (N + BN - 1) / BN;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    if (threadIdx.x < M) {
+      part_val[static_cast<int64_t>(threadIdx.x) * gridDim.x + blockIdx.x] = -__builtin_inff();
+      part_idx[static_cast<int64_t>(threadIdx.x) * gridDim.x + blockIdx.x] = INT_MAX;
+    }
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;     // 0..7
+  const int lane = tid & 31;     // 0..31
+  const int g = lane >> 2;       // 0..7
+  const int t = lane & 3;        // 0..3
+  const int hw = tid >> 4;       // 0..15 (16 rows = BN)
+  const int lane16 = tid & 15;   // 0..15 (16 x 16B = 256B = 512 weights/row)
+
+  __shared__ alignas(16) uint32_t s_W[2][16][68];
+  __shared__ alignas(16) uint16_t s_S[2][16][4];
+  __shared__ float4 s_red[WARPS_K - 1][32];
+
+  const int k0 = warp * 64;
+  const int k_half = K >> 1;
+  const int k_groups = K >> 7;
+  const int k_iters = K >> 9;
+  const int w_off0 = lane16 * 16;
+  const int grp_w = warp >> 1;   // 0..3 (which 128-elem group inside the 512-elem iter!)
+
+  // Prefetch first 256B W burst + 4 BF16 scales of tile 0 BEFORE pdl_wait()!
+  const int first_row = blockIdx.x * BN + hw;
+  uint4 w_cur = (first_row < N)
+      ? ld_w_i8_v4(W + static_cast<int64_t>(first_row) * k_half + w_off0)
+      : make_uint4(0u, 0u, 0u, 0u);
+  uint16_t s_cur = (lane16 < 4 && first_row < N)
+      ? __ldg(reinterpret_cast<const uint16_t*>(S + static_cast<int64_t>(first_row) * k_groups + lane16))
+      : 0u;
+  pdl_wait();
+
+  const B* a_base = A + t * 16;
+
+  float best_v0 = -__builtin_inff();
+  int best_i0 = INT_MAX;
+  float best_v1 = -__builtin_inff();
+  int best_i1 = INT_MAX;
+
+  for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    const int n_base = tile * BN;
+    const int ld_row = n_base + hw;
+    const bool ld_ok = (ld_row < N);
+    const uint8_t* w_ld_row = W + static_cast<int64_t>(ld_row) * k_half + w_off0;
+    const uint16_t* s_ld_row = reinterpret_cast<const uint16_t*>(S + static_cast<int64_t>(ld_row) * k_groups);
+
+    const int next_tile = tile + gridDim.x;
+    const bool has_next_tile = (next_tile < num_tiles);
+    const int pf_row = has_next_tile ? (next_tile * BN + hw) : N;
+
+    float acc[N_TILES][4];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      acc[nt][0] = 0.0f;
+      acc[nt][1] = 0.0f;
+      acc[nt][2] = 0.0f;
+      acc[nt][3] = 0.0f;
+    }
+
+    for (int it = 0; it < k_iters; ++it) {
+      const int stg = it & 1;
+      *reinterpret_cast<uint4*>(&s_W[stg][hw][lane16 * 4]) = w_cur;
+      if (lane16 < 4) {
+        s_S[stg][hw][lane16] = s_cur;
+      }
+      __syncthreads();
+
+      // Issue next 256B W + scale burst BEFORE MMA compute!
+      uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
+      uint16_t s_nxt = 0u;
+      if (it + 1 < k_iters) {
+        if (ld_ok) {
+          w_nxt = ld_w_i8_v4(w_ld_row + ((it + 1) << 8));
+          if (lane16 < 4) {
+            s_nxt = __ldg(s_ld_row + ((it + 1) << 2) + lane16);
+          }
+        }
+      } else if (pf_row < N) {
+        w_nxt = ld_w_i8_v4(W + static_cast<int64_t>(pf_row) * k_half + w_off0);
+        if (lane16 < 4) {
+          s_nxt = __ldg(reinterpret_cast<const uint16_t*>(S + static_cast<int64_t>(pf_row) * k_groups + lane16));
+        }
+      }
+
+      const int k = it * K_STEP + k0;
+      const int m0 = g;
+      u32x8 x0 = (m0 < M) ? ld_x_v8(a_base + static_cast<int64_t>(m0) * K + k) : u32x8{};
+      u32x8 x1 = {};
+      if constexpr (!M_LE_8) {
+        const int m1 = m0 + 8;
+        if (m1 < M) x1 = ld_x_v8(a_base + static_cast<int64_t>(m1) * K + k);
+      }
+#pragma unroll
+      for (int nt = 0; nt < N_TILES; ++nt) {
+        const int r = nt * 8 + g;
+        const uint2 wq = *reinterpret_cast<const uint2*>(&s_W[stg][r][warp * 8 + t * 2]);
+        const u32x8 w_bf16 = unpack_i4_16lvl_u2_to_bf16_v8(wq);
+        float it_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mma_v8_step(it_acc, x0, x1, w_bf16);
+        // Output d[0], d[2] belong to W-row (nt*8 + 2*t); d[1], d[3] to W-row (nt*8 + 2*t + 1).
+        const int r0 = nt * 8 + 2 * t;
+        const float s0 = __uint_as_float(static_cast<uint32_t>(s_S[stg][r0][grp_w]) << 16);
+        const float s1 = __uint_as_float(static_cast<uint32_t>(s_S[stg][r0 + 1][grp_w]) << 16);
+        acc[nt][0] = fmaf(it_acc[0], s0, acc[nt][0]);
+        acc[nt][1] = fmaf(it_acc[1], s1, acc[nt][1]);
+        if constexpr (!M_LE_8) {
+          acc[nt][2] = fmaf(it_acc[2], s0, acc[nt][2]);
+          acc[nt][3] = fmaf(it_acc[3], s1, acc[nt][3]);
+        }
+      }
+
+      w_cur = w_nxt;
+      s_cur = s_nxt;
+    }
+
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      if (warp > 0) {
+        s_red[warp - 1][lane] = make_float4(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
+      }
+      __syncthreads();
+
+      if (warp == 0) {
+        const int col0 = n_base + nt * 8 + 2 * t;
+        const int col1 = col0 + 1;
+        const bool c0_ok = (col0 < N);
+        const bool c1_ok = (col1 < N);
+        if (c0_ok) {
+#pragma unroll
+          for (int w = 0; w < WARPS_K - 1; ++w) {
+            const float4 v = s_red[w][lane];
+            acc[nt][0] += v.x;
+            acc[nt][1] += v.y;
+            acc[nt][2] += v.z;
+            acc[nt][3] += v.w;
+          }
+          if (g < M) {
+            if (is_better_argmax(acc[nt][0], col0, best_v0, best_i0)) {
+              best_v0 = acc[nt][0];
+              best_i0 = col0;
+            }
+            if (c1_ok && is_better_argmax(acc[nt][1], col1, best_v0, best_i0)) {
+              best_v0 = acc[nt][1];
+              best_i0 = col1;
+            }
+          }
+          if constexpr (!M_LE_8) {
+            if (g + 8 < M) {
+              if (is_better_argmax(acc[nt][2], col0, best_v1, best_i1)) {
+                best_v1 = acc[nt][2];
+                best_i1 = col0;
+              }
+              if (c1_ok && is_better_argmax(acc[nt][3], col1, best_v1, best_i1)) {
+                best_v1 = acc[nt][3];
+                best_i1 = col1;
+              }
+            }
+          }
+        }
+      }
+      if (nt + 1 < N_TILES || has_next_tile) {
+        __syncthreads();
+      }
+    }
+  }
+
+  if (warp == 0) {
+#pragma unroll
+    for (int off = 2; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v0, off, 4);
+      const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_i0, off, 4);
+      if (is_better_argmax(ov, oi, best_v0, best_i0)) {
+        best_v0 = ov;
+        best_i0 = oi;
+      }
+    }
+    if (t == 0 && g < M) {
+      part_val[static_cast<int64_t>(g) * gridDim.x + blockIdx.x] = best_v0;
+      part_idx[static_cast<int64_t>(g) * gridDim.x + blockIdx.x] = best_i0;
+    }
+    if constexpr (!M_LE_8) {
+#pragma unroll
+      for (int off = 2; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v1, off, 4);
+        const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_i1, off, 4);
+        if (is_better_argmax(ov, oi, best_v1, best_i1)) {
+          best_v1 = ov;
+          best_i1 = oi;
+        }
+      }
+      if (t == 0 && g + 8 < M) {
+        part_val[static_cast<int64_t>(g + 8) * gridDim.x + blockIdx.x] = best_v1;
+        part_idx[static_cast<int64_t>(g + 8) * gridDim.x + blockIdx.x] = best_i1;
+      }
+    }
+  }
+  pdl_launch_dependents();
+}
+
+}  // namespace
+
+// Load-time derive kernel: group-128 16-level symmetric INT4 (`2*q - 15`,
+// interleaved nibble packing per 8-elem uint32_t word) + BF16 group scales (`amax / 15.0`).
+// Grid: [min(ceil_div(V, 8), 1024), 1, 1], Block: [256, 1, 1] (1 warp/row).
+extern "C" __global__ void lm_head_quant_int4_g128(
+    const __nv_bfloat16* __restrict__ lm_head,
+    uint8_t* __restrict__ out_i4,
+    __nv_bfloat16* __restrict__ out_scale,
+    int V,
+    int H) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int stride = gridDim.x * 8;
+  const int h_groups = H >> 7;
+  const int h_words = H >> 3;
+  const int lane8 = lane & 7;
+  const uint32_t shift = static_cast<uint32_t>((lane8 & 1) * 16 + (lane8 >> 1) * 4);
+
+  for (int row = blockIdx.x * 8 + warp; row < V; row += stride) {
+    const __nv_bfloat16* src = lm_head + static_cast<int64_t>(row) * H;
+    uint32_t* dst_w = reinterpret_cast<uint32_t*>(out_i4 + static_cast<int64_t>(row) * (H >> 1));
+    __nv_bfloat16* dst_s = out_scale + static_cast<int64_t>(row) * h_groups;
+
+    for (int g = 0; g < h_groups; ++g) {
+      float vals[4];
+      float amax = 0.0f;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        vals[s] = __bfloat162float(src[g * 128 + s * 32 + lane]);
+        const float av = fabsf(vals[s]);
+        if (av > amax) amax = av;
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFFu, amax, off);
+        if (other > amax) amax = other;
+      }
+      const __nv_bfloat16 s_bf = __float2bfloat16_rn((amax > 0.0f) ? (amax / 15.0f) : 0.0f);
+      const float s_f = __bfloat162float(s_bf);
+      if (lane == 0) {
+        dst_s[g] = s_bf;
+      }
+      const float inv_2s = (amax > 0.0f && s_f > 0.0f) ? (0.5f / s_f) : 0.0f;
+
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        int q = (amax > 0.0f && s_f > 0.0f) ? __float2int_rn(fmaf(vals[s], inv_2s, 7.5f)) : 7;
+        if (q < 0) q = 0;
+        if (q > 15) q = 15;
+        uint32_t contrib = static_cast<uint32_t>(q) << shift;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+          contrib |= __shfl_xor_sync(0xFFFFFFFFu, contrib, off, 8);
+        }
+        if (lane8 == 0) {
+          const int w_idx = g * 16 + s * 4 + (lane >> 3);
+          if (w_idx < h_words) {
+            dst_w[w_idx] = contrib;
+          }
+        }
+      }
+    }
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void lm_head_int4_g128_m1_argmax_part(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const __nv_bfloat16* __restrict__ S,
+    float* __restrict__ part_val,
+    int* __restrict__ part_idx,
+    int M, int N, int K) {
+  run_w4a16_g128_m1_argmax_part_pdl(A, W, S, part_val, part_idx, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(256, 3) void lm_head_int4_g128_m8_argmax_part(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const __nv_bfloat16* __restrict__ S,
+    float* __restrict__ part_val,
+    int* __restrict__ part_idx,
+    int M, int N, int K) {
+  run_w4a16_g128_mma_argmax_part_pdl<true>(A, W, S, part_val, part_idx, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(256, 3) void lm_head_int4_g128_m16_argmax_part(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const __nv_bfloat16* __restrict__ S,
+    float* __restrict__ part_val,
+    int* __restrict__ part_idx,
+    int M, int N, int K) {
+  run_w4a16_g128_mma_argmax_part_pdl<false>(A, W, S, part_val, part_idx, M, N, K);
+}
+
+// Stage 2 argmax finalize across `num_parts` partial CTA results per sequence (PDL).
+// Grid: [M, 1, 1], Block: [256, 1, 1].
+extern "C" __global__ __launch_bounds__(256, 4) void lm_head_argmax_finalize(
+    const float* __restrict__ part_val,
+    const int* __restrict__ part_idx,
+    long long* __restrict__ out_tokens,
+    int M, int num_parts) {
+  pdl_wait();
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (row >= M) {
+    pdl_launch_dependents();
+    return;
+  }
+
+  float bv = -__builtin_inff();
+  int bi = INT_MAX;
+  const int64_t base = static_cast<int64_t>(row) * num_parts;
+  for (int i = tid; i < num_parts; i += 256) {
+    const float v = part_val[base + i];
+    const int idx = part_idx[base + i];
+    if (is_better_argmax(v, idx, bv, bi)) {
+      bv = v;
+      bi = idx;
+    }
+  }
+
+  // Warp reduce (8 warps)
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+    const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+    if (is_better_argmax(ov, oi, bv, bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  if (lane == 0) {
+    sv[warp] = bv;
+    si[warp] = bi;
+  }
+  __syncthreads();
+  if (tid < 8) {
+    bv = sv[tid];
+    bi = si[tid];
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xFFu, bv, off, 8);
+      const int oi = __shfl_xor_sync(0xFFu, bi, off, 8);
+      if (is_better_argmax(ov, oi, bv, bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (tid == 0) {
+      out_tokens[row] = static_cast<long long>((bi == INT_MAX) ? 0 : bi);
+    }
+  }
+  pdl_launch_dependents();
 }

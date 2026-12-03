@@ -45,13 +45,13 @@ flags = "cutlass_sm120"
 includes = ["cutlass"]
 
 [kernels.bf16_gemm]
-sha256 = { sm_121a = "4e76aa6e3b3138b6fe2d2fb45f755b8221d34e3f12395988c1c55ba6d367551a" }
+sha256 = { sm_121a = "b091f6752eefb8ae40111f7dadc37db5b5a85fd17f0ead9004a6375e7adb7bc5" }
 source = "source/bf16_gemm.cu"
 flags = "plain"
 includes = []
 
 [kernels.lm_head_int8]
-sha256 = { sm_121a = "e8d71d4d977d77f71cd5158f45f86982c11d3c6be512c77def897f598bc00a96" }
+sha256 = { sm_121a = "44d93706d8b6897491f02ccb331a1fa16851e14a9888f6025767544ec1426f22" }
 source = "source/lm_head_int8.cu"
 flags = "plain"
 includes = []

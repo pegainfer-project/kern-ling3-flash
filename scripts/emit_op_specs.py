@@ -442,6 +442,16 @@ def build_base_specs() -> dict[str, Any]:
         "per_scenario": True,
         "is_fusable_glue": False,
     }
+    ops["lm_head_int4_argmax_seqs"] = {
+        "op_class": "gemm",
+        "dtype": "bf16",
+        "bytes_read": f"groups * 2560 * 2 + {V} * 1280 + {V} * 20 * 2",
+        "bytes_write": "groups * 8",
+        "flops": f"2 * groups * {V} * 2560",
+        "mma_m": "groups",
+        "per_scenario": True,
+        "is_fusable_glue": False,
+    }
     for rv, mvar in (("tokens", "tokens"), ("seqs", "groups")):
         ops[f"gemm_bf16_32x2560_{rv}"] = {
             "op_class": "gemm",
@@ -450,6 +460,16 @@ def build_base_specs() -> dict[str, Any]:
             "bytes_write": f"{mvar} * 32 * 2",
             "flops": f"2 * {mvar} * 32 * 2560",
             "mma_m": mvar,
+            "is_fusable_glue": False,
+        }
+        ops[f"gemm_bf16_f32_{rv}"] = {
+            "op_class": "gemm",
+            "dtype": "bf16",
+            "bytes_read": f"{mvar} * 2560 * 2 + 256 * 2560 * 2",
+            "bytes_write": f"{mvar} * 256 * 4",
+            "flops": f"2 * {mvar} * 256 * 2560",
+            "mma_m": mvar,
+            "per_scenario": True,
             "is_fusable_glue": False,
         }
     ops["gemm_bf16"] = {
@@ -511,17 +531,21 @@ def populate_by_scenario_from_manifest(
         by_op: dict[str, dict[str, float]] = {}
         for c in prog.get("calls", []):
             op = c["op"]
-            if op in ("lm_head_int8_seqs", "lm_head_int8_tokens", "lm_head_int4_seqs"):
+            if op in ("lm_head_int8_seqs", "lm_head_int8_tokens", "lm_head_int4_seqs", "lm_head_int4_argmax_seqs"):
                 args = c["args"]
-                # Signature: [A, W, S, C_f32, M, N, K]
+                # Signature: [A, W, S, out, M, N, K]
                 M = _resolve_arg(args[4], vmap)
                 N = _resolve_arg(args[5], vmap)
                 K = _resolve_arg(args[6], vmap)
-                if op == "lm_head_int4_seqs":
+                if op == "lm_head_int4_argmax_seqs":
+                    br = M * K * 2 + N * (K // 2) + N * (K // 128) * 2
+                    bw = M * 8
+                elif op == "lm_head_int4_seqs":
                     br = M * K * 2 + N * (K // 2) + N * (K // 32) * 2
+                    bw = M * N * 4
                 else:
                     br = M * K * 2 + N * K + N * 4
-                bw = M * N * 4
+                    bw = M * N * 4
                 fl = 2 * M * N * K
                 acc = by_op.setdefault(op, {"br": 0.0, "bw": 0.0, "fl": 0.0, "max_m": 1.0, "calls": 0.0})
                 acc["br"] += br
@@ -530,14 +554,14 @@ def populate_by_scenario_from_manifest(
                 acc["max_m"] = max(acc["max_m"], float(M))
                 acc["calls"] += 1.0
                 continue
-            if op not in ("gemm_bf16", "gemm_bf16_f32", "lm_head_bf16_f32", "gemm_bf16_32x2560_tokens", "gemm_bf16_32x2560_seqs"):
+            if op not in ("gemm_bf16", "gemm_bf16_f32", "gemm_bf16_f32_tokens", "gemm_bf16_f32_seqs", "lm_head_bf16_f32", "gemm_bf16_32x2560_tokens", "gemm_bf16_32x2560_seqs"):
                 continue
             args = c["args"]
             # Signature: [A, B, C, M, N, K]
             M = _resolve_arg(args[3], vmap)
             N = _resolve_arg(args[4], vmap)
             K = _resolve_arg(args[5], vmap)
-            out_elem = 4 if op in ("gemm_bf16_f32", "lm_head_bf16_f32") else 2
+            out_elem = 4 if op in ("gemm_bf16_f32", "gemm_bf16_f32_tokens", "gemm_bf16_f32_seqs", "lm_head_bf16_f32") else 2
             br = M * K * 2 + N * K * 2
             bw = M * N * out_elem
             fl = 2 * M * N * K

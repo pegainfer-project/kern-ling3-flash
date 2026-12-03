@@ -897,3 +897,152 @@ extern "C" __global__ __launch_bounds__(128, 1) void bf16_hmma_n1_m16(
     const bf16* __restrict__ A, const bf16* __restrict__ W, bf16* __restrict__ C, int M, int N, int K) {
   run_hmma_smalln_allw_alla_pdl<16, 1>(A, W, C, M, N, K);
 }
+
+// ---------------------------------------------------------------------------
+// Ultra-low-latency PDL BF16 -> FP32 GEMV/small-M GEMM for MoE router_mm
+// (`N = 256, K = 2560`, 41-44 calls/forward, M = 1..8).
+//
+// Grid = [N, 1, 1] (256 CTAs on 48 SMs), Block = [160, 1, 1] (5 warps/CTA).
+// Each thread owns 16 consecutive K-elements (`tid*16..+15`), prefetching
+// ALL 5120 B of its W row in ONE contiguous 256-bit `v8.b32` burst BEFORE
+// `pdl_wait()`, streaming L2-cached A with dual-accumulator FP32 FMA ILP,
+// zero SMEM for W/A, zero spills, full FP32 output.
+// ---------------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ u32x8 ld_a_v8_l2(const void* ptr) {
+  u32x8 r;
+  asm volatile(
+      "ld.global.L1::evict_last.L2::evict_last.v8.b32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+        "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+      : "l"(ptr));
+  return r;
+}
+
+__device__ __forceinline__ float dot_bf16_v8_f32(const u32x8& a, const u32x8& w) {
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    acc0 = fmaf(__uint_as_float(a.v[i] << 16), __uint_as_float(w.v[i] << 16), acc0);
+    acc1 = fmaf(__uint_as_float(a.v[i] & 0xFFFF0000u), __uint_as_float(w.v[i] & 0xFFFF0000u), acc1);
+  }
+  return acc0 + acc1;
+}
+
+__device__ __noinline__ void fallback_bf16_router_f32(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    float* __restrict__ C,
+    int M, int N, int K) {
+  pdl_wait();
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (row < N) {
+    const bf16* w_row = W + static_cast<int64_t>(row) * K;
+    for (int m = tid; m < M; m += blockDim.x) {
+      const bf16* a_row = A + static_cast<int64_t>(m) * K;
+      float acc = 0.0f;
+      for (int k = 0; k < K; ++k) {
+        acc = fmaf(__bfloat162float(a_row[k]), __bfloat162float(w_row[k]), acc);
+      }
+      C[static_cast<int64_t>(m) * N + row] = acc;
+    }
+  }
+  pdl_launch_dependents();
+}
+
+template <int M_CAP>
+__device__ __forceinline__ void run_bf16_router_f32_n1_pdl(
+    const bf16* __restrict__ A,
+    const bf16* __restrict__ W,
+    float* __restrict__ C,
+    int M, int N, int K) {
+  static_assert(M_CAP == 1 || M_CAP == 2 || M_CAP == 4 || M_CAP == 8);
+  if (M <= 0 || N <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  const int row = blockIdx.x;
+  const bool fast_ok = (K == 2560)
+      && (M <= M_CAP)
+      && (row < N)
+      && ((reinterpret_cast<uintptr_t>(A) & 31u) == 0u)
+      && ((reinterpret_cast<uintptr_t>(W) & 31u) == 0u);
+  if (!fast_ok) {
+    fallback_bf16_router_f32(A, W, C, M, N, K);
+    return;
+  }
+
+  constexpr int K_FIXED = 2560;
+  constexpr int WARPS = 5;
+  const int tid = threadIdx.x;  // 0..159
+  const int warp = tid >> 5;    // 0..4
+  const int lane = tid & 31;    // 0..31
+  const int k_off = tid * 16;
+
+  // Prefetch ENTIRE 5120 B W row in ONE contiguous 256-bit burst BEFORE pdl_wait()!
+  const u32x8 w_v = ld_w_v8_noalloc(W + static_cast<int64_t>(row) * K_FIXED + k_off);
+  pdl_wait();
+
+  __shared__ float s_red[WARPS][M_CAP];
+
+  float acc[M_CAP];
+  u32x8 a_cur = ld_a_v8_l2(A + k_off);
+#pragma unroll
+  for (int m = 0; m < M_CAP; ++m) {
+    u32x8 a_next;
+    if (m + 1 < M) {
+      a_next = ld_a_v8_l2(A + static_cast<int64_t>(m + 1) * K_FIXED + k_off);
+    }
+    if (m < M) {
+      acc[m] = dot_bf16_v8_f32(a_cur, w_v);
+    }
+    if (m + 1 < M) {
+      a_cur = a_next;
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < M_CAP; ++m) {
+    if (m < M) {
+      float v = acc[m];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+      }
+      if (lane == 0) {
+        s_red[warp][m] = v;
+      }
+    }
+  }
+  __syncthreads();
+  pdl_launch_dependents();
+
+  if (tid < M) {
+    const float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid] + s_red[4][tid];
+    C[static_cast<int64_t>(tid) * N + row] = sum;
+  }
+}
+
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(160, 6) void bf16_router_f32_n1_m1(
+    const bf16* __restrict__ A, const bf16* __restrict__ W, float* __restrict__ C, int M, int N, int K) {
+  run_bf16_router_f32_n1_pdl<1>(A, W, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(160, 6) void bf16_router_f32_n1_m2(
+    const bf16* __restrict__ A, const bf16* __restrict__ W, float* __restrict__ C, int M, int N, int K) {
+  run_bf16_router_f32_n1_pdl<2>(A, W, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(160, 6) void bf16_router_f32_n1_m4(
+    const bf16* __restrict__ A, const bf16* __restrict__ W, float* __restrict__ C, int M, int N, int K) {
+  run_bf16_router_f32_n1_pdl<4>(A, W, C, M, N, K);
+}
+extern "C" __global__ __launch_bounds__(160, 6) void bf16_router_f32_n1_m8(
+    const bf16* __restrict__ A, const bf16* __restrict__ W, float* __restrict__ C, int M, int N, int K) {
+  run_bf16_router_f32_n1_pdl<8>(A, W, C, M, N, K);
+}
