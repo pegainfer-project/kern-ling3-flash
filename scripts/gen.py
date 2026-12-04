@@ -554,8 +554,8 @@ def build_manifest(
         launches_32: list[dict[str, Any]] = [
             {"module": "bf16_gemm", "entry": "bf16_smalln_bf16_n1_m1", "grid": [32, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "max": 1}},
             {"module": "bf16_gemm", "entry": "bf16_smalln_bf16_n1_m2", "grid": [32, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
-            {"module": "bf16_gemm", "entry": "bf16_smalln_bf16_n1_m4", "grid": [32, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
-            {"module": "bf16_gemm", "entry": "bf16_kpar_mma_n1_m8", "grid": [32, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
+            {"module": "bf16_gemm", "entry": "bf16_hmma_n1_m4", "grid": [32, 1, 1], "block": [128, 1, 1], "shared_mem": 25680, "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
+            {"module": "bf16_gemm", "entry": "bf16_hmma_n2_m8", "grid": [16, 1, 1], "block": [128, 1, 1], "shared_mem": 51360, "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
         ]
         if max_m > 16:
             launches_32.extend([

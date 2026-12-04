@@ -26,7 +26,7 @@ cutlass = ["third_party/cutlass/include", "third_party/cutlass/tools/util/includ
 humming = ["third_party/humming/humming/include"]
 
 [kernels.ops_basic]
-sha256 = { sm_121a = "5538fc1f6f51acc33935c72d405c112d758d99c0dbb70f084f8fcd694ad4bc72" }
+sha256 = { sm_121a = "bdff89ac7c47f2299f02ed6512edd6c3de221b938bcd3adcb2a014c462b22841" }
 source = "source/ops_basic.cu"
 flags = "plain"
 includes = []
@@ -38,7 +38,7 @@ flags = "plain"
 includes = []
 
 [kernels.fp8_gemm_sm120]
-sha256 = { sm_121a = "e2a9637954d573cd1acb5c7dbb3a3b44bac28fbc71dc49789c98839dfe2f1421" }
+sha256 = { sm_121a = "ee7a0b06eabc4983ceaa1251d754ae8b8fef0cd1a72d0b3c64cb49ba12c3c89c" }
 source = "source/fp8_gemm_sm120.cu"
 probe = "source/fp8_gemm_sm120.cu"
 flags = "cutlass_sm120"

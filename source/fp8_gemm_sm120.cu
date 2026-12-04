@@ -286,7 +286,6 @@ extern "C" __global__ __launch_bounds__(256) void fp8_quant_and_prep_sm120(
     }
 
     const float scale = fmaxf(amax, 1e-12f) * (1.0f / 448.0f);
-    const float inv_scale = __fdiv_rn(1.0f, scale);
     if (lane16 == 0) {
       SA[static_cast<int64_t>(kb) * M + row] = scale;
     }
@@ -296,7 +295,7 @@ extern "C" __global__ __launch_bounds__(256) void fp8_quant_and_prep_sm120(
     for (int i = 0; i < 4; ++i) {
       asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
           : "=h"(q2[i])
-          : "f"(v[2 * i] * inv_scale), "f"(v[2 * i + 1] * inv_scale));
+          : "f"(__fdiv_rn(v[2 * i], scale)), "f"(__fdiv_rn(v[2 * i + 1], scale)));
     }
     *reinterpret_cast<uint2*>(AQ + static_cast<int64_t>(row) * K + k_off) =
         *reinterpret_cast<const uint2*>(q2);
@@ -375,7 +374,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fp8_quant_and_prep_row_sm12
       }
 
       const float scale = fmaxf(amax, 1e-12f) * (1.0f / 448.0f);
-      const float inv_scale = __fdiv_rn(1.0f, scale);
       if (lane16 == 0) {
         SA[static_cast<int64_t>(kb) * M + row] = scale;
       }
@@ -385,7 +383,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void fp8_quant_and_prep_row_sm12
       for (int i = 0; i < 4; ++i) {
         asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
             : "=h"(q2[i])
-            : "f"(v[2 * i] * inv_scale), "f"(v[2 * i + 1] * inv_scale));
+            : "f"(__fdiv_rn(v[2 * i], scale)), "f"(__fdiv_rn(v[2 * i + 1], scale)));
       }
       *reinterpret_cast<uint2*>(aq_row + k_off) = *reinterpret_cast<const uint2*>(q2);
     }

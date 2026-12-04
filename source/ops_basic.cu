@@ -710,7 +710,6 @@ __device__ __forceinline__ void quant_bf16x8_halfwarp_sm120(
     amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, off, 16));
   }
   const float scale = fmaxf(amax, 1e-12f) * (1.0f / 448.0f);
-  const float inv_scale = __fdiv_rn(1.0f, scale);
   if (lane16 == 0) {
     sa_out[static_cast<int64_t>(kb) * rows + row] = scale;
   }
@@ -719,7 +718,7 @@ __device__ __forceinline__ void quant_bf16x8_halfwarp_sm120(
   for (int i = 0; i < 4; ++i) {
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
         : "=h"(e4[i])
-        : "f"(q[2 * i] * inv_scale), "f"(q[2 * i + 1] * inv_scale));
+        : "f"(__fdiv_rn(q[2 * i], scale)), "f"(__fdiv_rn(q[2 * i + 1], scale)));
   }
   reinterpret_cast<uint2*>(aq_out + static_cast<int64_t>(row) * hidden)[vec_idx] =
       *reinterpret_cast<const uint2*>(e4);
