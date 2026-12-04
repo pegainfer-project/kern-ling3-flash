@@ -1,28 +1,32 @@
-# Guard sweep covering non-primary batch sizes, chunk sizes, and long contexts.
-# Used during optimization to catch regressions outside the primary workload.
+# Guard sweep covering non-primary shapes, MTP k=1, short tail chunks, and 32K/64K boundaries.
+# Used during optimization to catch regressions outside the primary workstation workload.
 samples = 12
 seed = 24301
 
+# MTP k=1 (round, rows=2) coverage up to 32K context
 [[sweep]]
 groups = [1]
-rows = [1, 2, 4]
-context = [512, 16384]
+rows = [2]
+context = [1024, 32768]
 weight = 1
 
+# Ultra-long 64K single-user MTP-3 decode boundary
 [[sweep]]
-groups = [16]
-rows = [1, 2]
-context = [512, 8192]
+groups = [1]
+rows = [4]
+context = [65536]
 weight = 1
 
+# Max concurrency ceiling (groups=8, rows=4)
 [[sweep]]
 groups = [8]
 rows = [4]
-context = [512, 4096]
+context = [4096]
 weight = 1
 
+# Short prefix-hit tail chunk (64) and full 4096 chunk at 32K KV
 [[sweep]]
 groups = [1]
-chunk = [64, 1024]
-context = [0, 8192]
+chunk = [64, 4096]
+context = [0, 32768]
 weight = 1

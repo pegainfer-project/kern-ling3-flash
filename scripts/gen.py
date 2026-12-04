@@ -542,20 +542,20 @@ def build_manifest(
         ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
         [{"entry": "extern:cublaslt_bf16_tn"}],
     )
-    for rv, max_m in (("tokens", 2048), ("seqs", 16)):
+    for rv, max_m in (("tokens", max_chunk), ("seqs", max_seqs)):
         launches_32: list[dict[str, Any]] = [
             {"entry": "extern:cublaslt_bf16_tn", "when": {"var": rv, "max": 1}},
             {"module": "bf16_gemm", "entry": "bf16_hmma_n1_m2", "grid": [32, 1, 1], "block": [128, 1, 1], "shared_mem": 15408, "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
             {"module": "bf16_gemm", "entry": "bf16_hmma_n2_m4", "grid": [16, 1, 1], "block": [128, 1, 1], "shared_mem": 30816, "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
             {"module": "bf16_gemm", "entry": "bf16_hmma_n2_m8", "grid": [16, 1, 1], "block": [128, 1, 1], "shared_mem": 51360, "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
         ]
-        if max_m <= 16:
-            launches_32.append({"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [256, 1, 1], "shared_mem": 82560, "pdl": True, "when": {"var": rv, "min": 9}})
-        else:
+        if max_m > 16:
             launches_32.extend([
                 {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [256, 1, 1], "shared_mem": 82560, "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
                 {"entry": "extern:cublaslt_bf16_tn", "when": {"var": rv, "min": 17}},
             ])
+        elif max_m > 8:
+            launches_32.append({"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [256, 1, 1], "shared_mem": 82560, "pdl": True, "when": {"var": rv, "min": 9}})
         mb.op(
             f"gemm_bf16_32x2560_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
@@ -1728,10 +1728,11 @@ def write_kern_toml(
     kernels_rel: str,
     checkpoint: str | None,
     profile: str,
+    capacity: int = 524288,
 ) -> None:
     lines = [
         "gpu = 0",
-        "capacity = 65536",
+        f"capacity = {capacity}",
         "",
         f"[targets.{profile}]",
         f"manifest = {json.dumps(manifest_rel)}",
@@ -1786,7 +1787,9 @@ def main() -> None:
     if args.write_kern_toml:
         rel_manifest = os.path.relpath(out_path, ROOT)
         rel_kernels = os.path.relpath(ROOT / "artifacts" / "kernels" / arch, ROOT)
-        write_kern_toml(rel_manifest, rel_kernels, ckpt_path or None, args.profile)
+        prof_cfg = model_cfg["profiles"][args.profile]
+        default_capacity = max(65536, int(prof_cfg.get("max_context", 32768)) * 4)
+        write_kern_toml(rel_manifest, rel_kernels, ckpt_path or None, args.profile, capacity=default_capacity)
 
     if not args.no_verify:
         if shutil.which(args.kern_bin):
