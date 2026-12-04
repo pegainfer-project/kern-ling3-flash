@@ -159,11 +159,66 @@ static_assert(KernelPing64::SharedStorageSize <= 101376, "Ping64 exceeds SM120 9
 
 #ifndef FP8_METADATA_PROBE
 
+__device__ __forceinline__ void sm120_pdl_wait() {
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void sm120_pdl_launch_dependents() {
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void write_ptr_array_descs(
+    const uint8_t* W,
+    __nv_bfloat16* C,
+    const uint8_t* AQ,
+    const float* SA,
+    float* SW_f32,
+    void* problem_sizes_out,
+    void* A_ptr_out,
+    void* B_ptr_out,
+    void* SFA_ptr_out,
+    void* SFB_ptr_out,
+    void* D_ptr_out,
+    void* stride_A_out,
+    void* stride_B_out,
+    void* stride_D_out,
+    void* layout_SFA_out,
+    void* layout_SFB_out,
+    int M, int N, int K) {
+  auto* ps = reinterpret_cast<fp8_sm120::UnderlyingProblemShape*>(problem_sizes_out);
+  auto** a_ptr = reinterpret_cast<const fp8_sm120::ElementA**>(A_ptr_out);
+  auto** b_ptr = reinterpret_cast<const fp8_sm120::ElementB**>(B_ptr_out);
+  auto** sfa_ptr = reinterpret_cast<const fp8_sm120::ElementSF**>(SFA_ptr_out);
+  auto** sfb_ptr = reinterpret_cast<const fp8_sm120::ElementSF**>(SFB_ptr_out);
+  auto** d_ptr = reinterpret_cast<fp8_sm120::ElementD**>(D_ptr_out);
+  auto* dA = reinterpret_cast<fp8_sm120::StrideA*>(stride_A_out);
+  auto* dB = reinterpret_cast<fp8_sm120::StrideB*>(stride_B_out);
+  auto* dD = reinterpret_cast<fp8_sm120::StrideD*>(stride_D_out);
+  auto* lSFA = reinterpret_cast<fp8_sm120::LayoutSFA*>(layout_SFA_out);
+  auto* lSFB = reinterpret_cast<fp8_sm120::LayoutSFB*>(layout_SFB_out);
+
+  ps[0] = fp8_sm120::UnderlyingProblemShape(M, N, K);
+  dA[0] = fp8_sm120::make_packed_stride(fp8_sm120::StrideA{}, {M, K, 1});
+  dB[0] = fp8_sm120::make_packed_stride(fp8_sm120::StrideB{}, {N, K, 1});
+  dD[0] = fp8_sm120::make_packed_stride(fp8_sm120::StrideD{}, {M, N, 1});
+  a_ptr[0] = reinterpret_cast<const fp8_sm120::ElementA*>(AQ);
+  b_ptr[0] = reinterpret_cast<const fp8_sm120::ElementB*>(W);
+  sfa_ptr[0] = SA;
+  sfb_ptr[0] = SW_f32;
+  d_ptr[0] = reinterpret_cast<fp8_sm120::ElementD*>(C);
+  lSFA[0] = fp8_sm120::ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(M, N, K, 1));
+  lSFB[0] = fp8_sm120::ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(M, N, K, 1));
+}
+
 // Fused vectorized BF16 -> FP8 (1x128, MN-major SA) activation quantization +
 // UE8M0 -> FP32 weight scale unpack (K-major SFB) + PtrArray (num_groups=1) arg prep.
-// Grid: [ceil_div(M, 8), K / 128, 1], Block: [128, 1, 1] (8 half-warps = 8 rows per CTA,
-// 16 lanes * 8 BF16 (uint4) = 128 elems per half-warp!).
-extern "C" __global__ __launch_bounds__(128) void fp8_quant_and_prep_sm120(
+// Supports both Block=128 (8 rows/CTA) and Block=256 (16 rows/CTA) dynamically;
+// Grid: [ceil_div(M, blockDim.x / 16), K / 128, 1], PDL-enabled.
+extern "C" __global__ __launch_bounds__(256) void fp8_quant_and_prep_sm120(
     const __nv_bfloat16* __restrict__ A,
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ S_W,
@@ -184,45 +239,30 @@ extern "C" __global__ __launch_bounds__(128) void fp8_quant_and_prep_sm120(
     void* layout_SFB_out,
     int M, int N, int K) {
   const int tid = threadIdx.x;
-  const int hw = tid >> 4;       // 0..7 (8 rows)
-  const int lane16 = tid & 15;   // 0..15 (16 lanes * 8 elems = 128 elems!)
-  const int row = blockIdx.x * 8 + hw;
-  const int kb = blockIdx.y;     // 0 .. K/128 - 1
+  const int hw = tid >> 4;
+  const int lane16 = tid & 15;
+  const int rows_per_cta = blockDim.x >> 4;
+  const int row = blockIdx.x * rows_per_cta + hw;
+  const int kb = blockIdx.y;
   const int k_blocks = K >> 7;
 
-  // Block (0, 0) also unpacks S_W[N/128, K/128] -> SW_f32 and populates PtrArray descriptors!
+  // Block (0, 0) unpacks immutable S_W -> SW_f32 and populates PtrArray descriptors BEFORE pdl_wait().
   if (blockIdx.x == 0 && blockIdx.y == 0) {
     const int n_blocks = N >> 7;
     const int total_sw = n_blocks * k_blocks;
-    for (int i = tid; i < total_sw; i += 128) {
+    for (int i = tid; i < total_sw; i += blockDim.x) {
       SW_f32[i] = __uint_as_float(static_cast<uint32_t>(S_W[i]) << 23);
     }
     if (tid == 0) {
-      auto* ps = reinterpret_cast<fp8_sm120::UnderlyingProblemShape*>(problem_sizes_out);
-      auto** a_ptr = reinterpret_cast<const fp8_sm120::ElementA**>(A_ptr_out);
-      auto** b_ptr = reinterpret_cast<const fp8_sm120::ElementB**>(B_ptr_out);
-      auto** sfa_ptr = reinterpret_cast<const fp8_sm120::ElementSF**>(SFA_ptr_out);
-      auto** sfb_ptr = reinterpret_cast<const fp8_sm120::ElementSF**>(SFB_ptr_out);
-      auto** d_ptr = reinterpret_cast<fp8_sm120::ElementD**>(D_ptr_out);
-      auto* dA = reinterpret_cast<fp8_sm120::StrideA*>(stride_A_out);
-      auto* dB = reinterpret_cast<fp8_sm120::StrideB*>(stride_B_out);
-      auto* dD = reinterpret_cast<fp8_sm120::StrideD*>(stride_D_out);
-      auto* lSFA = reinterpret_cast<fp8_sm120::LayoutSFA*>(layout_SFA_out);
-      auto* lSFB = reinterpret_cast<fp8_sm120::LayoutSFB*>(layout_SFB_out);
-
-      ps[0] = fp8_sm120::UnderlyingProblemShape(M, N, K);
-      dA[0] = fp8_sm120::make_packed_stride(fp8_sm120::StrideA{}, {M, K, 1});
-      dB[0] = fp8_sm120::make_packed_stride(fp8_sm120::StrideB{}, {N, K, 1});
-      dD[0] = fp8_sm120::make_packed_stride(fp8_sm120::StrideD{}, {M, N, 1});
-      a_ptr[0] = reinterpret_cast<const fp8_sm120::ElementA*>(AQ);
-      b_ptr[0] = reinterpret_cast<const fp8_sm120::ElementB*>(W);
-      sfa_ptr[0] = SA;
-      sfb_ptr[0] = SW_f32;
-      d_ptr[0] = reinterpret_cast<fp8_sm120::ElementD*>(C);
-      lSFA[0] = fp8_sm120::ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(M, N, K, 1));
-      lSFB[0] = fp8_sm120::ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(M, N, K, 1));
+      write_ptr_array_descs(
+          W, C, AQ, SA, SW_f32,
+          problem_sizes_out, A_ptr_out, B_ptr_out, SFA_ptr_out, SFB_ptr_out, D_ptr_out,
+          stride_A_out, stride_B_out, stride_D_out, layout_SFA_out, layout_SFB_out,
+          M, N, K);
     }
   }
+
+  sm120_pdl_wait();
 
   if (row < M) {
     const uint32_t hw_mask = (hw & 1) ? 0xFFFF0000u : 0x0000FFFFu;
@@ -245,9 +285,9 @@ extern "C" __global__ __launch_bounds__(128) void fp8_quant_and_prep_sm120(
       amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, off, 16));
     }
 
-    const float scale = fmaxf(amax, 1e-12f) / 448.0f;
+    const float scale = fmaxf(amax, 1e-12f) * (1.0f / 448.0f);
+    const float inv_scale = __fdiv_rn(1.0f, scale);
     if (lane16 == 0) {
-      // MN-major layout for SFA: SA[kb * M + row]
       SA[static_cast<int64_t>(kb) * M + row] = scale;
     }
 
@@ -256,11 +296,141 @@ extern "C" __global__ __launch_bounds__(128) void fp8_quant_and_prep_sm120(
     for (int i = 0; i < 4; ++i) {
       asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
           : "=h"(q2[i])
-          : "f"(__fdiv_rn(v[2 * i], scale)), "f"(__fdiv_rn(v[2 * i + 1], scale)));
+          : "f"(v[2 * i] * inv_scale), "f"(v[2 * i + 1] * inv_scale));
     }
     *reinterpret_cast<uint2*>(AQ + static_cast<int64_t>(row) * K + k_off) =
         *reinterpret_cast<const uint2*>(q2);
   }
+  sm120_pdl_launch_dependents();
+}
+
+// Row-contiguous vectorized BF16 -> FP8 (1x128, MN-major SA) + S_W unpack + PtrArray prep.
+// Each CTA processes an entire contiguous row of A[row, 0..K-1] in 100% coalesced DRAM bursts.
+// Grid: [M, 1, 1], Block: [256, 1, 1] (16 half-warps = 2048 elems/pass), PDL-enabled.
+extern "C" __global__ __launch_bounds__(256, 4) void fp8_quant_and_prep_row_sm120(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S_W,
+    __nv_bfloat16* __restrict__ C,
+    uint8_t* __restrict__ AQ,
+    float* __restrict__ SA,
+    float* __restrict__ SW_f32,
+    void* problem_sizes_out,
+    void* A_ptr_out,
+    void* B_ptr_out,
+    void* SFA_ptr_out,
+    void* SFB_ptr_out,
+    void* D_ptr_out,
+    void* stride_A_out,
+    void* stride_B_out,
+    void* stride_D_out,
+    void* layout_SFA_out,
+    void* layout_SFB_out,
+    int M, int N, int K) {
+  const int tid = threadIdx.x;
+  const int hw = tid >> 4;        // 0..15
+  const int lane16 = tid & 15;    // 0..15
+  const int row = blockIdx.x;
+  const int k_blocks = K >> 7;
+
+  if (row == 0) {
+    const int n_blocks = N >> 7;
+    const int total_sw = n_blocks * k_blocks;
+    for (int i = tid; i < total_sw; i += 256) {
+      SW_f32[i] = __uint_as_float(static_cast<uint32_t>(S_W[i]) << 23);
+    }
+    if (tid == 0) {
+      write_ptr_array_descs(
+          W, C, AQ, SA, SW_f32,
+          problem_sizes_out, A_ptr_out, B_ptr_out, SFA_ptr_out, SFB_ptr_out, D_ptr_out,
+          stride_A_out, stride_B_out, stride_D_out, layout_SFA_out, layout_SFB_out,
+          M, N, K);
+    }
+  }
+
+  sm120_pdl_wait();
+
+  if (row < M) {
+    const uint32_t hw_mask = (hw & 1) ? 0xFFFF0000u : 0x0000FFFFu;
+    const __nv_bfloat16* a_row = A + static_cast<int64_t>(row) * K;
+    uint8_t* aq_row = AQ + static_cast<int64_t>(row) * K;
+    for (int kb = hw; kb < k_blocks; kb += 16) {
+      const int k_off = (kb << 7) + (lane16 << 3);
+      const uint4 raw = *reinterpret_cast<const uint4*>(a_row + k_off);
+      float v[8];
+      v[0] = __uint_as_float(raw.x << 16);
+      v[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+      v[2] = __uint_as_float(raw.y << 16);
+      v[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+      v[4] = __uint_as_float(raw.z << 16);
+      v[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+      v[6] = __uint_as_float(raw.w << 16);
+      v[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+
+      float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, off, 16));
+      }
+
+      const float scale = fmaxf(amax, 1e-12f) * (1.0f / 448.0f);
+      const float inv_scale = __fdiv_rn(1.0f, scale);
+      if (lane16 == 0) {
+        SA[static_cast<int64_t>(kb) * M + row] = scale;
+      }
+
+      uint16_t q2[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
+            : "=h"(q2[i])
+            : "f"(v[2 * i] * inv_scale), "f"(v[2 * i + 1] * inv_scale));
+      }
+      *reinterpret_cast<uint2*>(aq_row + k_off) = *reinterpret_cast<const uint2*>(q2);
+    }
+  }
+  sm120_pdl_launch_dependents();
+}
+
+// Lightweight prep-only kernel when AQ and SA have ALREADY been written by a fused
+// producer (rms_norm_bf16_fp8_v2 / add_rms_norm_bf16_fp8_v2 / silu_mul_fp8_sm120_v2).
+// Grid: [1, 1, 1], Block: [128, 1, 1], PDL-enabled (overlaps S_W unpack with producer tail!).
+extern "C" __global__ __launch_bounds__(128) void fp8_prep_only_sm120(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S_W,
+    __nv_bfloat16* __restrict__ C,
+    const uint8_t* __restrict__ AQ,
+    const float* __restrict__ SA,
+    float* __restrict__ SW_f32,
+    void* problem_sizes_out,
+    void* A_ptr_out,
+    void* B_ptr_out,
+    void* SFA_ptr_out,
+    void* SFB_ptr_out,
+    void* D_ptr_out,
+    void* stride_A_out,
+    void* stride_B_out,
+    void* stride_D_out,
+    void* layout_SFA_out,
+    void* layout_SFB_out,
+    int M, int N, int K) {
+  const int tid = threadIdx.x;
+  const int n_blocks = N >> 7;
+  const int k_blocks = K >> 7;
+  const int total_sw = n_blocks * k_blocks;
+  for (int i = tid; i < total_sw; i += 128) {
+    SW_f32[i] = __uint_as_float(static_cast<uint32_t>(S_W[i]) << 23);
+  }
+  if (tid == 0) {
+    write_ptr_array_descs(
+        W, C, AQ, SA, SW_f32,
+        problem_sizes_out, A_ptr_out, B_ptr_out, SFA_ptr_out, SFB_ptr_out, D_ptr_out,
+        stride_A_out, stride_B_out, stride_D_out, layout_SFA_out, layout_SFB_out,
+        M, N, K);
+  }
+  // Ensure producer's AQ/SA stores are globally visible before returning to CUTLASS GEMM.
+  sm120_pdl_wait();
 }
 
 template __global__ void cutlass::device_kernel<fp8_sm120::KernelCoop128>(
@@ -282,13 +452,20 @@ static void emit_variant(const char* name, int tile_m, int tile_n, int sm_count)
   using CollectiveMainloop = typename Kernel::CollectiveMainloop;
   using CollectiveEpilogue = typename Kernel::CollectiveEpilogue;
 
-  auto build_params = [&](int sm, uint8_t* ws_base) -> Params {
+  using TileScheduler = typename Kernel::TileScheduler;
+  using RasterOrderOptions = typename TileScheduler::RasterOrderOptions;
+  using RasterOrder = typename TileScheduler::RasterOrder;
+  static_assert(sizeof(decltype(Params{}.scheduler.max_swizzle_size_)) == 4);
+  static_assert(sizeof(decltype(Params{}.scheduler.raster_order_)) == 4);
+
+  auto build_params = [&](int sm, uint8_t* ws_base, int swizzle, RasterOrderOptions raster) -> Params {
     Arguments args{
         cutlass::gemm::GemmUniversalMode::kGrouped,
         {1, nullptr, nullptr},
         {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
         {{}, nullptr, nullptr, nullptr, nullptr},
         cutlass::KernelHardwareInfo{0, sm, 0},
+        {swizzle, raster},
     };
     args.epilogue.thread.alpha = 1.0f;
     args.epilogue.thread.beta = 0.0f;
@@ -303,11 +480,14 @@ static void emit_variant(const char* name, int tile_m, int tile_n, int sm_count)
   alignas(128) uint8_t dummy_ws[65536] = {};
   g_tma_calls.clear();
   paint_stack(0xAA);
-  Params p0 = build_params(sm_count, dummy_ws);
+  Params p0 = build_params(sm_count, dummy_ws, 1, RasterOrderOptions::AlongM);
   std::vector<CapturedTmaCall> tmas = g_tma_calls;
   g_tma_calls.clear();
   paint_stack(0x55);
-  Params p0_chk = build_params(sm_count, dummy_ws);
+  Params p0_chk = build_params(sm_count, dummy_ws, 1, RasterOrderOptions::AlongM);
+  g_tma_calls.clear();
+  paint_stack(0xAA);
+  Params p0_alt = build_params(sm_count, dummy_ws, 8, RasterOrderOptions::AlongN);
 
   auto zero_tma = [](Params& p) {
     std::memset(&p.mainloop.tma_load_a.tma_desc_, 0, 128);
@@ -316,12 +496,16 @@ static void emit_variant(const char* name, int tile_m, int tile_n, int sm_count)
   };
   zero_tma(p0);
   zero_tma(p0_chk);
+  zero_tma(p0_alt);
   p0.mainloop.tensormaps = nullptr;
   p0.epilogue.tensormaps = nullptr;
   p0.workspace = nullptr;
   p0_chk.mainloop.tensormaps = nullptr;
   p0_chk.epilogue.tensormaps = nullptr;
   p0_chk.workspace = nullptr;
+  p0_alt.mainloop.tensormaps = nullptr;
+  p0_alt.epilogue.tensormaps = nullptr;
+  p0_alt.workspace = nullptr;
 
   auto off = [&](const void* field) -> size_t {
     return size_t(reinterpret_cast<const char*>(field) - reinterpret_cast<const char*>(&p0));
@@ -329,8 +513,19 @@ static void emit_variant(const char* name, int tile_m, int tile_n, int sm_count)
 
   uint8_t* b0 = reinterpret_cast<uint8_t*>(&p0);
   const uint8_t* b0_chk = reinterpret_cast<const uint8_t*>(&p0_chk);
+  const uint8_t* b0_alt = reinterpret_cast<const uint8_t*>(&p0_alt);
+  const size_t off_swiz = off(&p0.scheduler.max_swizzle_size_);
+  const size_t off_rast = off(&p0.scheduler.raster_order_);
   for (size_t i = 0; i < sizeof(Params); ++i) {
-    if (b0[i] != b0_chk[i]) b0[i] = 0;
+    if (b0[i] != b0_chk[i]) {
+      b0[i] = 0;
+    } else {
+      const bool in_swiz = (i >= off_swiz && i < off_swiz + 4);
+      const bool in_rast = (i >= off_rast && i < off_rast + 4);
+      if (!in_swiz && !in_rast) {
+        assert(b0[i] == b0_alt[i] && "Unexpected Params diff when changing swizzle/raster_order");
+      }
+    }
   }
 
   size_t epi_ws_bytes = CollectiveEpilogue::get_workspace_size(p0.problem_shape, {}, sm_count);
@@ -364,8 +559,11 @@ static void emit_variant(const char* name, int tile_m, int tile_n, int sm_count)
          off(&p0.mainloop.tma_load_a.tma_desc_),
          off(&p0.mainloop.tma_load_b.tma_desc_),
          off(&p0.epilogue.tma_store_d.tma_desc_));
-  printf("\"hw_info_sm_count\":%zu,\"scheduler_blocks_across_problem\":%zu},",
-         off(&p0.hw_info.sm_count), off(&p0.scheduler.blocks_across_problem_));
+  printf("\"hw_info_sm_count\":%zu,\"scheduler_blocks_across_problem\":%zu,\"scheduler_max_swizzle_size\":%zu,\"scheduler_raster_order\":%zu},",
+         off(&p0.hw_info.sm_count), off(&p0.scheduler.blocks_across_problem_),
+         off_swiz, off_rast);
+  printf("\"raster_along_m\":%d,\"raster_along_n\":%d,",
+         int(RasterOrder::AlongM), int(RasterOrder::AlongN));
   printf("\"tma_calls\":[");
   for (size_t idx = 0; idx < tmas.size(); ++idx) {
     const auto& c = tmas[idx];

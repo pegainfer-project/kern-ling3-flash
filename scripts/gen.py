@@ -433,7 +433,6 @@ def build_manifest(
         "lm_head_int8",
         "fp8_act_quant_128_bm32",
         "fp8_w8a8_block128_gemm_64x128_ev",
-        "fp8_w8a8_block128_gemm_64x128_lg",
         "kda_ops",
         "mla_ops",
         "moe_mxfp4",
@@ -449,7 +448,13 @@ def build_manifest(
     fp8_coop_entry = next(e for e in fp8_sm120_entries if "KernelCoop128" in e)
     fp8_ping_entry = next(e for e in fp8_sm120_entries if "KernelPing64" in e)
 
-    def _build_fp8_sm120_pack(variant: dict[str, Any], sm_count: int) -> dict[str, Any]:
+    def _build_fp8_sm120_pack(
+        variant: dict[str, Any],
+        sm_count: int,
+        *,
+        swizzle: int = 1,
+        raster: str = "M",
+    ) -> dict[str, Any]:
         abi = variant["abi"]
         off = abi["offsets"]
         tile_m = int(variant["tile_m"])
@@ -476,6 +481,9 @@ def build_manifest(
         add_field(off["epilogue_tensormaps"], 8, scratch="epi_ws")
         add_field(off["hw_info_sm_count"], 4, i32=int(sm_count))
         add_field(off["scheduler_blocks_across_problem"], 8, i64=int(sm_count))
+        add_field(off["scheduler_max_swizzle_size"], 4, i32=int(swizzle))
+        raster_val = int(abi["raster_along_n"] if raster == "N" else abi["raster_along_m"])
+        add_field(off["scheduler_raster_order"], 4, i32=raster_val)
 
         # 3 static template TMA descriptors (dims/strides/ptrs overwritten on-device via
         # tensormap.replace; param 1 is W [N, K] >= 1.97 MB, valid for all tokens >= 1).
@@ -532,9 +540,6 @@ def build_manifest(
     triton_gemm_ev_rec = build_index["modules"]["fp8_w8a8_block128_gemm_64x128_ev"]
     triton_gemm_ev_entry = str(triton_gemm_ev_rec.get("entry", "fp8_w8a8_block128_gemm_swizzled"))
     triton_gemm_ev_smem = int(triton_gemm_ev_rec.get("shared_mem", 49152))
-    triton_gemm_lg_rec = build_index["modules"]["fp8_w8a8_block128_gemm_64x128_lg"]
-    triton_gemm_lg_entry = str(triton_gemm_lg_rec.get("entry", "fp8_w8a8_block128_gemm_swizzled"))
-    triton_gemm_lg_smem = int(triton_gemm_lg_rec.get("shared_mem", 49152))
 
     # ------------------------------------------------------------------------
     # 6. Ops
@@ -547,18 +552,18 @@ def build_manifest(
     )
     for rv, max_m in (("tokens", max_chunk), ("seqs", max_seqs)):
         launches_32: list[dict[str, Any]] = [
-            {"entry": "extern:cublaslt_bf16_tn", "when": {"var": rv, "max": 1}},
-            {"module": "bf16_gemm", "entry": "bf16_hmma_n1_m2", "grid": [32, 1, 1], "block": [128, 1, 1], "shared_mem": 15408, "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
-            {"module": "bf16_gemm", "entry": "bf16_hmma_n2_m4", "grid": [16, 1, 1], "block": [128, 1, 1], "shared_mem": 30816, "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
-            {"module": "bf16_gemm", "entry": "bf16_hmma_n2_m8", "grid": [16, 1, 1], "block": [128, 1, 1], "shared_mem": 51360, "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
+            {"module": "bf16_gemm", "entry": "bf16_smalln_bf16_n1_m1", "grid": [32, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "max": 1}},
+            {"module": "bf16_gemm", "entry": "bf16_smalln_bf16_n1_m2", "grid": [32, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
+            {"module": "bf16_gemm", "entry": "bf16_smalln_bf16_n1_m4", "grid": [32, 1, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 4}},
+            {"module": "bf16_gemm", "entry": "bf16_kpar_mma_n1_m8", "grid": [32, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 5, "max": 8}},
         ]
         if max_m > 16:
             launches_32.extend([
-                {"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [256, 1, 1], "shared_mem": 82560, "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
+                {"module": "bf16_gemm", "entry": "bf16_kpar_mma_n2_m16", "grid": [16, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
                 {"entry": "extern:cublaslt_bf16_tn", "when": {"var": rv, "min": 17}},
             ])
         elif max_m > 8:
-            launches_32.append({"module": "bf16_gemm", "entry": "bf16_hmma_n8_m16", "grid": [4, 1, 1], "block": [256, 1, 1], "shared_mem": 82560, "pdl": True, "when": {"var": rv, "min": 9}})
+            launches_32.append({"module": "bf16_gemm", "entry": "bf16_kpar_mma_n2_m16", "grid": [16, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 9}})
         mb.op(
             f"gemm_bf16_32x2560_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
@@ -706,21 +711,66 @@ def build_manifest(
             ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
             [{"module": "ops_basic", "entry": "rms_norm_bf16_v2", "grid": [rv, 1, 1], "block": [256, 1, 1], "pdl": True}],
         )
-        mb.op(
-            f"add_rms_norm_{rv}",
-            ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-            [{"module": "ops_basic", "entry": "add_rms_norm_bf16_v2", "grid": [rv, 1, 1], "block": [256, 1, 1], "pdl": True}],
-        )
+        if rv == "seqs":
+            mb.op(
+                "add_rms_norm_seqs",
+                ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+                [{"module": "ops_basic", "entry": "add_rms_norm_bf16_v2", "grid": ["seqs", 1, 1], "block": [256, 1, 1], "pdl": True}],
+            )
         mb.op(
             f"eh_cat_norm_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
             [{"module": "ops_basic", "entry": "eh_cat_norm_bf16_v2", "grid": [rv, 2, 1], "block": [256, 1, 1], "pdl": True}],
         )
-        mb.op(
-            f"silu_mul_shared_{rv}",
-            ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-            [{"module": "ops_basic", "entry": "silu_mul_bf16_v2", "grid": [rv, (shared_inter // 8 + 127) // 128, 1], "block": [128, 1, 1], "pdl": True}],
-        )
+
+    mb.op(
+        "rms_norm_fp8_tokens",
+        ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "f32"],
+        [
+            {
+                "module": "ops_basic",
+                "entry": "rms_norm_bf16_v2",
+                "grid": ["tokens", 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "max": 511},
+                "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 5}, {"param": 6}, {"param": 7}],
+            },
+            {
+                "module": "ops_basic",
+                "entry": "rms_norm_bf16_fp8_v2",
+                "grid": ["tokens", 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "min": 512},
+            },
+        ],
+    )
+    mb.op(
+        "add_rms_norm_fp8_tokens",
+        ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "f32"],
+        [
+            {
+                "module": "ops_basic",
+                "entry": "add_rms_norm_bf16_v2",
+                "grid": ["tokens", 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "max": 511},
+                "params": ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}],
+            },
+            {
+                "module": "ops_basic",
+                "entry": "add_rms_norm_bf16_fp8_v2",
+                "grid": ["tokens", 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "min": 512},
+            },
+        ],
+    )
 
     mb.op(
         "add_h_tokens",
@@ -729,9 +779,30 @@ def build_manifest(
     )
 
     mb.op(
-        "silu_mul_dense_tokens",
-        ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-        [{"module": "ops_basic", "entry": "silu_mul_bf16_v2", "grid": ["tokens", (dense_inter // 8 + 127) // 128, 1], "block": [128, 1, 1], "pdl": True}],
+        "silu_mul_dense_fp8_tokens",
+        ["in buffer<bf16>", "out buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "f32"],
+        [
+            {
+                "module": "ops_basic",
+                "entry": "silu_mul_bf16_v2",
+                "grid": ["tokens", (dense_inter // 8 + 127) // 128, 1],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "max": 511},
+                "params": ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+                "args": [{"param": 0}, {"param": 1}, {"param": 4}, {"param": 5}, {"param": 6}],
+            },
+            {
+                "module": "ops_basic",
+                "entry": "silu_mul_fp8_sm120_v2",
+                "grid": ["tokens", (dense_inter // 128 + 7) // 8, 1],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "min": 512},
+                "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "f32"],
+                "args": [{"param": 0}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5}, {"param": 6}],
+            },
+        ],
     )
     mb.op(
         "copy_last_row",
@@ -775,20 +846,58 @@ def build_manifest(
         {"scratch": "layout_SFA"}, {"scratch": "layout_SFB"},
         {"param": 6}, {"param": 7}, {"param": 8},
     ]
+    fp8_prep_only_params = [
+        "in buffer<fp8e4m3>",   # W
+        "in buffer<fp8e8m0>",   # S_W
+        "out buffer<bf16>",     # C
+        "in buffer<fp8e4m3>",   # AQ (already written by fused norm/silu)
+        "in buffer<f32>",       # SA (already written by fused norm/silu)
+        "out buffer<f32>",      # SW_f32 (scratch)
+        "out buffer<u8>",       # problem_sizes
+        "out buffer<u64>",      # A_ptr
+        "out buffer<u64>",      # B_ptr
+        "out buffer<u64>",      # SFA_ptr
+        "out buffer<u64>",      # SFB_ptr
+        "out buffer<u64>",      # D_ptr
+        "out buffer<u8>",       # stride_A
+        "out buffer<u8>",       # stride_B
+        "out buffer<u8>",       # stride_D
+        "out buffer<u8>",       # layout_SFA
+        "out buffer<u8>",       # layout_SFB
+        "i32", "i32", "i32",    # M, N, K
+    ]
+    fp8_prep_only_args = [
+        {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5},
+        {"scratch": "sw_f32"},
+        {"scratch": "problem_sizes"},
+        {"scratch": "A_ptr"}, {"scratch": "B_ptr"}, {"scratch": "SFA_ptr"}, {"scratch": "SFB_ptr"}, {"scratch": "D_ptr"},
+        {"scratch": "stride_A"}, {"scratch": "stride_B"}, {"scratch": "stride_D"},
+        {"scratch": "layout_SFA"}, {"scratch": "layout_SFB"},
+        {"param": 6}, {"param": 7}, {"param": 8},
+    ]
     coop_v = fp8_sm120_abi["coop128"]
     ping_v = fp8_sm120_abi["ping64"]
     fp8_sm_count = int(coop_v["sm_count"])
     fp8_sz = coop_v["sizeof"]
-    coop_pack = _build_fp8_sm120_pack(coop_v, fp8_sm_count)
-    ping_pack = _build_fp8_sm120_pack(ping_v, fp8_sm_count)
+    coop_pack_ms4 = _build_fp8_sm120_pack(coop_v, fp8_sm_count, swizzle=4, raster="M")
+    coop_pack_ms8 = _build_fp8_sm120_pack(coop_v, fp8_sm_count, swizzle=8, raster="M")
+    coop_pack_ns4 = _build_fp8_sm120_pack(coop_v, fp8_sm_count, swizzle=4, raster="N")
+    ping_pack_ns4 = _build_fp8_sm120_pack(ping_v, fp8_sm_count, swizzle=4, raster="N")
     epi_ws_bytes = max(int(coop_v["epi_ws_bytes"]), int(ping_v["epi_ws_bytes"]))
     main_ws_bytes = max(int(coop_v["main_ws_bytes"]), int(ping_v["main_ws_bytes"]))
 
-    def _fp8_cutlass_launch(entry: str, variant: dict[str, Any], pack: dict[str, Any], when: dict[str, Any]) -> dict[str, Any]:
+    def _fp8_cutlass_launch(
+        entry: str,
+        variant: dict[str, Any],
+        pack: dict[str, Any],
+        when: dict[str, Any],
+        *,
+        raster: str = "M",
+    ) -> dict[str, Any]:
         return {
             "module": "fp8_gemm_sm120",
             "entry": entry,
-            "grid": [fp8_sm_count, 1, 1],
+            "grid": [1, fp8_sm_count, 1] if raster == "N" else [fp8_sm_count, 1, 1],
             "block": [int(variant["max_threads"]), 1, 1],
             "shared_mem": int(variant["shared_mem"]),
             "when": when,
@@ -796,30 +905,45 @@ def build_manifest(
             "args": [{"pack": pack}],
         }
 
-    def _fp8_gemv_launches(rv: str, N_out: int, with_params: bool, max_m: int, use_mma_n16: bool = False) -> list[dict[str, Any]]:
+    def _fp8_gemv_launches(
+        rv: str,
+        N_out: int,
+        K_in: int,
+        with_params: bool,
+        max_m: int,
+    ) -> list[dict[str, Any]]:
         g8 = (N_out + 7) // 8
         g16 = (N_out + 15) // 16
+        use_m16_mma_n8 = (N_out, K_in) in ((2560, 4096), (1536, 2560), (2560, 768), (2560, 5120))
+        use_m16_mma_n16 = (N_out, K_in) == (2560, 6144)
+        use_m32_mma_n16 = (N_out, K_in) in ((2560, 4096), (2560, 6144), (2560, 5120))
         specs: list[tuple[str, int, int, dict[str, Any]]] = [
             ("fp8_block128_gemv_m1_bf16", g8, 256, {"var": rv, "max": 1}),
             ("fp8_block128_gemv_m2_bf16", g8, 256, {"var": rv, "min": 2, "max": 2}),
             ("fp8_block128_gemv_var8_bf16", g8, 256, {"var": rv, "min": 3, "max": 3}),
             ("fp8_block128_gemv_m4_bf16", g8, 256, {"var": rv, "min": 4, "max": 4}),
             ("fp8_block128_gemv_var8_bf16", g8, 256, {"var": rv, "min": 5, "max": 7}),
-            ("fp8_block128_gemv_m8_bf16", g8, 128, {"var": rv, "min": 8, "max": 8}),
-            ("fp8_block128_gemv_var16_bf16", g8, 256, {"var": rv, "min": 9, "max": 15}),
         ]
-        if max_m <= 16:
-            specs.append(("fp8_block128_gemv_m16_bf16", g8, 128, {"var": rv, "min": 16}))
+        if use_m16_mma_n8 or use_m16_mma_n16:
+            specs.append(("fp8_block128_gemv_m8_bf16", g8, 128, {"var": rv, "min": 8, "max": 8}))
+            m16_when = {"var": rv, "min": 9} if max_m <= 16 else {"var": rv, "min": 9, "max": 16}
+            if use_m16_mma_n16:
+                specs.append(("fp8_block128_mma_m16_n16_bf16", g16, 128, m16_when))
+            else:
+                specs.append(("fp8_block128_mma_m16_n8_bf16", g8, 128, m16_when))
         else:
+            specs.extend([
+                ("fp8_block128_gemv_m8_bf16", g8, 128, {"var": rv, "min": 8, "max": 8}),
+                ("fp8_block128_gemv_var16_bf16", g8, 256, {"var": rv, "min": 9, "max": 15}),
+                ("fp8_block128_gemv_m16_bf16", g8, 128, {"var": rv, "min": 16} if max_m <= 16 else {"var": rv, "min": 16, "max": 16}),
+            ])
+        if max_m > 16:
             mma_entry, mma_g = (
                 ("fp8_block128_mma_m32_bf16", g16)
-                if use_mma_n16
+                if use_m32_mma_n16
                 else ("fp8_block128_mma_m32_n8_bf16", g8)
             )
-            specs.extend([
-                ("fp8_block128_gemv_m16_bf16", g8, 128, {"var": rv, "min": 16, "max": 16}),
-                (mma_entry, mma_g, 128, {"var": rv, "min": 17, "max": 32}),
-            ])
+            specs.append((mma_entry, mma_g, 128, {"var": rv, "min": 17, "max": 32}))
         out: list[dict[str, Any]] = []
         for entry, gx, blk, when in specs:
             rec: dict[str, Any] = {
@@ -836,18 +960,8 @@ def build_manifest(
             out.append(rec)
         return out
 
-    fp8_shapes_tokens = [
-        (20480, 2560),
-        (2560, 4096),
-        (6144, 2560),
-        (12288, 2560),
-        (2560, 6144),
-        (1536, 2560),
-        (2560, 768),
-        (2560, 5120),
-    ]
-    for N_out, K_in in fp8_shapes_tokens:
-        fp8_scratch = {
+    def _make_fp8_scratch(N_out: int, K_in: int) -> dict[str, Any]:
+        return {
             "sw_f32": {"dtype": "f32", "shape": [(N_out // 128) * (K_in // 128)]},
             "problem_sizes": {"dtype": "u8", "shape": [int(fp8_sz["problem_shape"])]},
             "A_ptr": {"dtype": "u64", "shape": [1]},
@@ -863,127 +977,253 @@ def build_manifest(
             "epi_ws": {"dtype": "u8", "shape": [epi_ws_bytes]},
             "main_ws": {"dtype": "u8", "shape": [main_ws_bytes]},
         }
+
+    # Shapes whose input activation at tokens >= 512 is ALREADY pre-quantized into (fp8_aq, fp8_sa)
+    # by the immediately preceding fused norm (`rms_norm_fp8_tokens`, `add_rms_norm_fp8_tokens`)
+    # or fused SwiGLU (`silu_mul_dense_fp8_tokens`, `fp8_sh_gu_swiglu_tokens`).
+    fp8_prequant_shapes = {
+        (20480, 2560),
+        (6144, 2560),
+        (12288, 2560),
+        (2560, 6144),
+        (2560, 768),
+    }
+
+    fp8_shapes_tokens = [
+        (20480, 2560),
+        (2560, 4096),
+        (6144, 2560),
+        (12288, 2560),
+        (2560, 6144),
+        (2560, 768),
+        (2560, 5120),
+    ]
+    for N_out, K_in in fp8_shapes_tokens:
+        fp8_scratch = _make_fp8_scratch(N_out, K_in)
         launches: list[dict[str, Any]] = _fp8_gemv_launches(
-            "tokens", N_out, with_params=True, max_m=32, use_mma_n16=((N_out, K_in) == (2560, 4096))
+            "tokens", N_out, K_in, with_params=True, max_m=32
         )
         triton_min = 33
-        if (N_out, K_in) == (2560, 768):
-            launches.extend([
-                {
-                    "module": "fp8_act_quant_128_bm32",
-                    "entry": triton_quant_entry,
-                    "grid": [_ceil_div("tokens", 32), K_in // 128, 1],
-                    "block": [128, 1, 1],
-                    "shared_mem": triton_quant_smem,
-                    "when": {"var": "tokens", "min": triton_min},
-                    "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
-                    "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 8}, {"i64": 0}, {"i64": 0}],
-                },
-                {
-                    "module": "fp8_w8a8_block128_gemm_64x128_ev",
-                    "entry": triton_gemm_ev_entry,
-                    "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
-                    "block": [128, 1, 1],
-                    "shared_mem": triton_gemm_ev_smem,
-                    "when": {"var": "tokens", "min": triton_min, "max": 512},
-                    "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
-                    "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
-                },
-                {
-                    "module": "fp8_w8a8_block128_gemm_64x128_lg",
-                    "entry": triton_gemm_lg_entry,
-                    "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
-                    "block": [128, 1, 1],
-                    "shared_mem": triton_gemm_lg_smem,
-                    "when": {"var": "tokens", "min": 513},
-                    "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
-                    "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
-                },
-            ])
-        else:
-            cutlass_min = 769 if (N_out, K_in) == (1536, 2560) else 512
-            triton_max = cutlass_min - 1
-            launches.extend([
-                {
-                    "module": "fp8_act_quant_128_bm32",
-                    "entry": triton_quant_entry,
-                    "grid": [_ceil_div("tokens", 32), K_in // 128, 1],
-                    "block": [128, 1, 1],
-                    "shared_mem": triton_quant_smem,
-                    "when": {"var": "tokens", "min": triton_min, "max": triton_max},
-                    "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
-                    "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 8}, {"i64": 0}, {"i64": 0}],
-                },
-                {
-                    "module": "fp8_w8a8_block128_gemm_64x128_ev",
-                    "entry": triton_gemm_ev_entry,
-                    "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
-                    "block": [128, 1, 1],
-                    "shared_mem": triton_gemm_ev_smem,
-                    "when": {"var": "tokens", "min": triton_min, "max": min(512, triton_max)},
-                    "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
-                    "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
-                },
-            ])
-            if triton_max > 512:
-                launches.append({
-                    "module": "fp8_w8a8_block128_gemm_64x128_lg",
-                    "entry": triton_gemm_lg_entry,
-                    "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
-                    "block": [128, 1, 1],
-                    "shared_mem": triton_gemm_lg_smem,
-                    "when": {"var": "tokens", "min": 513, "max": triton_max},
-                    "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
-                    "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
-                })
+        cutlass_min = 512
+        triton_max = cutlass_min - 1
+        launches.extend([
+            {
+                "module": "fp8_act_quant_128_bm32",
+                "entry": triton_quant_entry,
+                "grid": [_ceil_div("tokens", 32), K_in // 128, 1],
+                "block": [128, 1, 1],
+                "shared_mem": triton_quant_smem,
+                "when": {"var": "tokens", "min": triton_min, "max": triton_max},
+                "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
+                "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 8}, {"i64": 0}, {"i64": 0}],
+            },
+            {
+                "module": "fp8_w8a8_block128_gemm_64x128_ev",
+                "entry": triton_gemm_ev_entry,
+                "grid": [_mul(_ceil_div("tokens", 64), (N_out + 127) // 128), 1, 1],
+                "block": [128, 1, 1],
+                "shared_mem": triton_gemm_ev_smem,
+                "when": {"var": "tokens", "min": triton_min, "max": triton_max},
+                "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
+                "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
+            },
+        ])
+        is_prequant = (N_out, K_in) in fp8_prequant_shapes
+        if is_prequant:
             launches.append({
                 "module": "fp8_gemm_sm120",
-                "entry": "fp8_quant_and_prep_sm120",
-                "grid": [_ceil_div("tokens", 8), K_in // 128, 1],
+                "entry": "fp8_prep_only_sm120",
+                "grid": [1, 1, 1],
                 "block": [128, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "min": cutlass_min},
+                "params": fp8_prep_only_params,
+                "args": fp8_prep_only_args,
+            })
+        else:
+            launches.append({
+                "module": "fp8_gemm_sm120",
+                "entry": "fp8_quant_and_prep_row_sm120",
+                "grid": ["tokens", 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
                 "when": {"var": "tokens", "min": cutlass_min},
                 "params": fp8_prep_params,
                 "args": fp8_prep_args,
             })
-            if (N_out, K_in) == (20480, 2560):
-                launches.extend([
-                    _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack, {"var": "tokens", "min": cutlass_min, "max": 1536}),
-                    _fp8_cutlass_launch(fp8_ping_entry, ping_v, ping_pack, {"var": "tokens", "min": 1537}),
-                ])
-            else:
-                launches.append(
-                    _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack, {"var": "tokens", "min": cutlass_min})
-                )
 
+        if (N_out, K_in) in ((20480, 2560), (6144, 2560)):
+            launches.extend([
+                _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ms8, {"var": "tokens", "min": cutlass_min, "max": 1024}, raster="M"),
+                _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ms4, {"var": "tokens", "min": 1025}, raster="M"),
+            ])
+        elif (N_out, K_in) == (12288, 2560):
+            launches.append(
+                _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ms4, {"var": "tokens", "min": cutlass_min}, raster="M")
+            )
+        elif (N_out, K_in) == (2560, 768):
+            launches.extend([
+                _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ns4, {"var": "tokens", "min": cutlass_min, "max": 768}, raster="N"),
+                _fp8_cutlass_launch(fp8_ping_entry, ping_v, ping_pack_ns4, {"var": "tokens", "min": 769}, raster="N"),
+            ])
+        else:
+            # N = 2560 < M at c4096 (2560x4096, 2560x6144, 2560x5120): AlongN + swizzle=4 keeps AQ & W L2-resident
+            launches.append(
+                _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ns4, {"var": "tokens", "min": cutlass_min}, raster="N")
+            )
+
+        aq_dir = "inout" if is_prequant else "out"
         mb.op(
             f"fp8_mm_{N_out}x{K_in}_tokens",
             [
-                "in buffer<bf16>",      # 0: A
-                "in buffer<fp8e4m3>",   # 1: W
-                "in buffer<fp8e8m0>",   # 2: S
-                "out buffer<bf16>",     # 3: C
-                "out buffer<fp8e4m3>",  # 4: AQ scratch
-                "out buffer<f32>",      # 5: SA scratch
-                "i32",                  # 6: M
-                "i32",                  # 7: N
-                "i32",                  # 8: K
+                "in buffer<bf16>",          # 0: A
+                "in buffer<fp8e4m3>",       # 1: W
+                "in buffer<fp8e8m0>",       # 2: S
+                "out buffer<bf16>",         # 3: C
+                f"{aq_dir} buffer<fp8e4m3>",  # 4: AQ scratch
+                f"{aq_dir} buffer<f32>",    # 5: SA scratch
+                "i32",                      # 6: M
+                "i32",                      # 7: N
+                "i32",                      # 8: K
             ],
             launches,
-            scratch=None if (N_out, K_in) == (2560, 768) else fp8_scratch,
+            scratch=fp8_scratch,
         )
+
+    # Fused Shared-Expert FP8 Gate+Up + Optional Bailing V3 SwiGLU (1536x2560 -> 768):
+    # - M <= 32: single fused kernel writing directly to `shared_act` (0 `silu_mul_shared` launches)
+    # - M = 33..511: Triton W8A8 -> `shared_gu` -> `silu_mul_bf16_v2` -> `shared_act`
+    # - M >= 512: pre-quantized `(fp8_aq, fp8_sa)` from `add_rms_norm_fp8_tokens` -> `fp8_prep_only_sm120`
+    #             -> CUTLASS SM120 AlongN sw4 -> `shared_gu` -> `silu_mul_fp8_sm120_v2` -> `(fp8_aq, fp8_sa)` for `sh_down`
+    sh_fus_params = ["in buffer<bf16>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "f32"]
+
+    def _sh_gu_swiglu_smallm_launches(rv: str, with_params: bool, max_m: int) -> list[dict[str, Any]]:
+        g4 = (shared_inter + 3) // 4
+        g8 = (shared_inter + 7) // 8
+        specs: list[tuple[str, int, int, dict[str, Any]]] = [
+            ("fp8_sh_gu_swiglu_m1_bf16", g4, 128, {"var": rv, "max": 1}),
+            ("fp8_sh_gu_swiglu_m2_bf16", g4, 128, {"var": rv, "min": 2, "max": 2}),
+            ("fp8_sh_gu_swiglu_var8_bf16", g4, 128, {"var": rv, "min": 3, "max": 3}),
+            ("fp8_sh_gu_swiglu_m4_bf16", g4, 128, {"var": rv, "min": 4, "max": 4}),
+            ("fp8_sh_gu_swiglu_var8_bf16", g4, 128, {"var": rv, "min": 5, "max": 7}),
+            ("fp8_sh_gu_swiglu_m8_bf16", g4, 128, {"var": rv, "min": 8, "max": 8}),
+            ("fp8_sh_gu_swiglu_mma_m16_bf16", g8, 128, {"var": rv, "min": 9} if max_m <= 16 else {"var": rv, "min": 9, "max": 16}),
+        ]
+        if max_m > 16:
+            specs.append(("fp8_sh_gu_swiglu_mma_m32_bf16", g8, 128, {"var": rv, "min": 17, "max": 32}))
+        out: list[dict[str, Any]] = []
+        for entry, gx, blk, when in specs:
+            rec: dict[str, Any] = {
+                "module": "fp8_gemv",
+                "entry": entry,
+                "grid": [gx, 1, 1],
+                "block": [blk, 1, 1],
+                "pdl": True,
+                "when": when,
+            }
+            if with_params:
+                rec["params"] = sh_fus_params
+                rec["args"] = [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 4}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}]
+            out.append(rec)
+        return out
+
+    sh_gu_tokens_launches: list[dict[str, Any]] = _sh_gu_swiglu_smallm_launches("tokens", with_params=True, max_m=32)
+    sh_gu_tokens_launches.extend([
+        {
+            "module": "fp8_act_quant_128_bm32",
+            "entry": triton_quant_entry,
+            "grid": [_ceil_div("tokens", 32), H // 128, 1],
+            "block": [128, 1, 1],
+            "shared_mem": triton_quant_smem,
+            "when": {"var": "tokens", "min": 33, "max": 511},
+            "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
+            "args": [{"param": 0}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 9}, {"i64": 0}, {"i64": 0}],
+        },
+        {
+            "module": "fp8_w8a8_block128_gemm_64x128_ev",
+            "entry": triton_gemm_ev_entry,
+            "grid": [_mul(_ceil_div("tokens", 64), (2 * shared_inter + 127) // 128), 1, 1],
+            "block": [128, 1, 1],
+            "shared_mem": triton_gemm_ev_smem,
+            "when": {"var": "tokens", "min": 33, "max": 511},
+            "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
+            "args": [{"param": 5}, {"param": 6}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 7}, {"i32": 2 * shared_inter}, {"param": 9}, {"i64": 0}, {"i64": 0}],
+        },
+        {
+            "module": "ops_basic",
+            "entry": "silu_mul_bf16_v2",
+            "grid": ["tokens", (shared_inter // 8 + 127) // 128, 1],
+            "block": [128, 1, 1],
+            "pdl": True,
+            "when": {"var": "tokens", "min": 33, "max": 511},
+            "params": ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+            "args": [{"param": 3}, {"param": 4}, {"param": 7}, {"param": 8}, {"param": 10}],
+        },
+        {
+            "module": "fp8_gemm_sm120",
+            "entry": "fp8_prep_only_sm120",
+            "grid": [1, 1, 1],
+            "block": [128, 1, 1],
+            "pdl": True,
+            "when": {"var": "tokens", "min": 512},
+            "params": fp8_prep_only_params,
+            "args": [
+                {"param": 1}, {"param": 2}, {"param": 3}, {"param": 5}, {"param": 6},
+                {"scratch": "sw_f32"},
+                {"scratch": "problem_sizes"},
+                {"scratch": "A_ptr"}, {"scratch": "B_ptr"}, {"scratch": "SFA_ptr"}, {"scratch": "SFB_ptr"}, {"scratch": "D_ptr"},
+                {"scratch": "stride_A"}, {"scratch": "stride_B"}, {"scratch": "stride_D"},
+                {"scratch": "layout_SFA"}, {"scratch": "layout_SFB"},
+                {"param": 7}, {"i32": 2 * shared_inter}, {"param": 9},
+            ],
+        },
+        _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ns4, {"var": "tokens", "min": 512}, raster="N"),
+        {
+            "module": "ops_basic",
+            "entry": "silu_mul_fp8_sm120_v2",
+            "grid": ["tokens", 1, 1],
+            "block": [96, 1, 1],
+            "pdl": True,
+            "when": {"var": "tokens", "min": 512},
+            "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "f32"],
+            "args": [{"param": 3}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 10}],
+        },
+    ])
+    mb.op(
+        "fp8_sh_gu_swiglu_tokens",
+        [
+            "in buffer<bf16>",         # 0: h_norm
+            "in buffer<fp8e4m3>",      # 1: sh_gu_w
+            "in buffer<fp8e8m0>",      # 2: sh_gu_s
+            "out buffer<bf16>",        # 3: shared_gu
+            "out buffer<bf16>",        # 4: shared_act
+            "inout buffer<fp8e4m3>",   # 5: fp8_aq
+            "inout buffer<f32>",       # 6: fp8_sa
+            "i32",                     # 7: M (tokens)
+            "i32",                     # 8: inter (768)
+            "i32",                     # 9: K (2560)
+            "f32",                     # 10: limit
+        ],
+        sh_gu_tokens_launches,
+        scratch=_make_fp8_scratch(2 * shared_inter, H),
+    )
+    mb.op(
+        "fp8_sh_gu_swiglu_seqs",
+        sh_fus_params,
+        _sh_gu_swiglu_smallm_launches("seqs", with_params=False, max_m=16),
+    )
 
     fp8_shapes_seqs = [
         (2560, 5120),
         (6144, 2560),
         (2560, 4096),
-        (1536, 2560),
         (2560, 768),
     ]
     for N_out, K_in in fp8_shapes_seqs:
         mb.op(
             f"fp8_mm_{N_out}x{K_in}_seqs",
             fp8_gemv_params,
-            _fp8_gemv_launches("seqs", N_out, with_params=False, max_m=16),
+            _fp8_gemv_launches("seqs", N_out, K_in, with_params=False, max_m=16),
         )
 
     # KDA ops (single-kernel zero-workspace fused WY TC prefill for T>=9, bit-exact qw8 for T<=8, zero-spill decode/verify/commit)
@@ -1536,6 +1776,31 @@ def build_manifest(
         exp_lim = float(expert_swiglu_limits[L]) if L < len(expert_swiglu_limits) else 0.0
         sh_lim = float(share_swiglu_limits[L]) if L < len(share_swiglu_limits) else 0.0
 
+        # Shared FP8 expert FIRST so it consumes L2-hot h_norm / pre-quantized `(fp8_aq, fp8_sa)`
+        # immediately after post_norm BEFORE mxfp4_gu evicts L2, and leaves mxfp4_down -> combine adjacent!
+        if rv == "tokens":
+            call(
+                calls,
+                f"{prefix}.sh_gu_act",
+                "fp8_sh_gu_swiglu_tokens",
+                [
+                    _b(norm_buf), _b(f"l{L}.moe.sh_gu_w"), _b(f"l{L}.moe.sh_gu_s"),
+                    _b("shared_gu"), _b("shared_act"), _b("fp8_aq"), _b("fp8_sa"),
+                    _v("tokens"), _i32(shared_inter), _i32(H), _f32(sh_lim),
+                ],
+            )
+        else:
+            call(
+                calls,
+                f"{prefix}.sh_gu_act",
+                "fp8_sh_gu_swiglu_seqs",
+                [
+                    _b(norm_buf), _b(f"l{L}.moe.sh_gu_w"), _b(f"l{L}.moe.sh_gu_s"),
+                    _b("shared_act"), _v("seqs"), _i32(shared_inter), _i32(H), _f32(sh_lim),
+                ],
+            )
+        emit_fp8_mm(calls, f"{prefix}.sh_down", rv, "shared_act", f"l{L}.moe.sh_down_w", f"l{L}.moe.sh_down_s", "mlp_out", H, shared_inter)
+
         # Router (FP32) + fused noaux_tc + bucket prep (PDL)
         call(calls, f"{prefix}.router_mm", f"gemm_bf16_f32_{rv}",
              [_b(norm_buf), _b(f"l{L}.moe.gate_w"), _b("router_scores"), _v(rv), _i32(num_experts), _i32(H)])
@@ -1552,12 +1817,6 @@ def build_manifest(
              [_b("moe_inter"), _b(f"l{L}.moe.w2"), _b(f"l{L}.moe.s2"), _b("active_experts"),
               _b("expert_offsets"), _b("sorted_orig_slot"), _b("moe_expert_out")])
 
-        # Shared FP8 expert
-        emit_fp8_mm(calls, f"{prefix}.sh_gu", rv, norm_buf, f"l{L}.moe.sh_gu_w", f"l{L}.moe.sh_gu_s", "shared_gu", 2 * shared_inter, H)
-        call(calls, f"{prefix}.sh_act", f"silu_mul_shared_{rv}",
-             [_b("shared_gu"), _b("shared_act"), _v(rv), _i32(shared_inter), _f32(sh_lim)])
-        emit_fp8_mm(calls, f"{prefix}.sh_down", rv, "shared_act", f"l{L}.moe.sh_down_w", f"l{L}.moe.sh_down_s", "mlp_out", H, shared_inter)
-
         # Deterministic combine + shared + residual add
         call(calls, f"{prefix}.combine", f"moe_combine_add_{rv}",
              [_b(res_buf), _b("moe_expert_out"), _b("topk_weights"), _b("mlp_out"), _v(rv)])
@@ -1568,8 +1827,8 @@ def build_manifest(
 
         for L in range(num_layers):
             lp = f"l{L}"
-            call(calls, f"{lp}.in_norm", "rms_norm_tokens",
-                 [_b("hidden"), _b(f"{lp}.in_norm"), _b("h_norm"), _v("tokens"), _i32(H), _f32(eps)])
+            call(calls, f"{lp}.in_norm", "rms_norm_fp8_tokens",
+                 [_b("hidden"), _b(f"{lp}.in_norm"), _b("h_norm"), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(H), _f32(eps)])
 
             is_mla = (L + 1) % layer_group_size == 0
             if not is_mla:
@@ -1647,15 +1906,15 @@ def build_manifest(
                           _v("tokens"), _v("ctx"), _i32(lm), _i32(max_blocks)] + kv_chunk_args)
                 emit_fp8_mm(calls, f"{lp}.mla.dense", "tokens", "mla_attn_h", f"{lp}.mla.o_w", f"{lp}.mla.o_s", "attn_out", H, 4096)
 
-            # Residual add + post_attention_layernorm
-            call(calls, f"{lp}.post_norm", "add_rms_norm_tokens",
-                 [_b("hidden"), _b("attn_out"), _b(f"{lp}.post_norm"), _b("h_norm"), _v("tokens"), _i32(H), _f32(eps)])
+            # Residual add + post_attention_layernorm (dual BF16 + FP8-SM120 output at tokens >= 512)
+            call(calls, f"{lp}.post_norm", "add_rms_norm_fp8_tokens",
+                 [_b("hidden"), _b("attn_out"), _b(f"{lp}.post_norm"), _b("h_norm"), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(H), _f32(eps)])
 
             # Dense MLP (L < 2) or MoE (L >= 2)
             if L < first_k_dense:
                 emit_fp8_mm(calls, f"{lp}.mlp.gu", "tokens", "h_norm", f"{lp}.mlp.gu_w", f"{lp}.mlp.gu_s", "dense_gu", 2 * dense_inter, H)
-                call(calls, f"{lp}.mlp.act", "silu_mul_dense_tokens",
-                     [_b("dense_gu"), _b("dense_act"), _v("tokens"), _i32(dense_inter), _f32(0.0)])
+                call(calls, f"{lp}.mlp.act", "silu_mul_dense_fp8_tokens",
+                     [_b("dense_gu"), _b("dense_act"), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(dense_inter), _f32(0.0)])
                 emit_fp8_mm(calls, f"{lp}.mlp.down", "tokens", "dense_act", f"{lp}.mlp.down_w", f"{lp}.mlp.down_s", "mlp_out", H, dense_inter)
                 call(calls, f"{lp}.mlp.res", "add_h_tokens", [_b("hidden"), _b("mlp_out"), _v("tokens"), _i32(H)])
             else:

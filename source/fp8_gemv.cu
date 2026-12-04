@@ -906,7 +906,25 @@ extern "C" __global__ __launch_bounds__(256, 2) void fp8_block128_gemv_var32_bf1
   run_gemv_var_pdl<16, 32>(A, W, S, C, M, N, K);
 }
 
-// Single-pass W8A16 FP8 block128 UE8M0 MMA entries for M = 17..32 (PDL):
+// Single-pass W8A16 FP8 block128 UE8M0 MMA entries for M = 9..32 (PDL):
+extern "C" __global__ __launch_bounds__(128, 8) void fp8_block128_mma_m16_n8_bf16(
+    const bf16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  run_fp8_block128_mma_bf16_pdl<1, 1>(A, W, S, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void fp8_block128_mma_m16_n16_bf16(
+    const bf16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    bf16* __restrict__ C,
+    int M, int N, int K) {
+  run_fp8_block128_mma_bf16_pdl<1, 2>(A, W, S, C, M, N, K);
+}
+
 extern "C" __global__ __launch_bounds__(128, 4) void fp8_block128_mma_m32_bf16(
     const bf16* __restrict__ A,
     const uint8_t* __restrict__ W,
@@ -923,4 +941,642 @@ extern "C" __global__ __launch_bounds__(128, 6) void fp8_block128_mma_m32_n8_bf1
     bf16* __restrict__ C,
     int M, int N, int K) {
   run_fp8_block128_mma_bf16_pdl<2, 1>(A, W, S, C, M, N, K);
+}
+
+// ---------------------------------------------------------------------------
+// Fused Shared-Expert FP8 Block128 Gate+Up + Optional Bailing V3 Clamped SwiGLU
+// for M <= 32 (PDL):
+//   W = [W_gate (inter x K); W_up (inter x K)], S = [S_gate; S_up]
+//   C[M, inter] (bf16) = SwiGLU(A @ W_gate^T, A @ W_up^T, limit)
+//
+// Grid = [ceil(inter / 8), 1, 1] (96 CTAs = 2 exact waves on 48 SMs for inter=768).
+// Each CTA handles 8 gate rows + 8 up rows (2x input activation reuse) and writes
+// [M, inter] BF16 directly, eliminating `shared_gu` HBM traffic and `silu_mul_shared`.
+// ---------------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ bf16 apply_bailing_swiglu_bf16(
+    float gate_f, float up_f, float limit) {
+  float g = __bfloat162float(__float2bfloat16_rn(gate_f));
+  float u = __bfloat162float(__float2bfloat16_rn(up_f));
+  g = g / (1.0f + expf(-g));
+  if (limit > 0.0f) {
+    g = fminf(g, limit);
+    u = fmaxf(-limit, fminf(u, limit));
+  }
+  return __float2bfloat16_rn(g * u);
+}
+
+__device__ __noinline__ void fallback_sh_gu_swiglu_bf16(
+    const bf16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    bf16* __restrict__ C,
+    int M, int inter, int K, float limit,
+    int j_cta_stride) {
+  pdl_wait();
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int warps = blockDim.x >> 5;
+  const int k_blocks = (K + 127) >> 7;
+  const int j_start = blockIdx.x * j_cta_stride + warp;
+
+  for (int j = j_start; j < blockIdx.x * j_cta_stride + j_cta_stride; j += warps) {
+    if (j >= inter) break;
+    const uint8_t* sg_row = S + static_cast<int64_t>(j >> 7) * k_blocks;
+    const uint8_t* su_row = S + static_cast<int64_t>((inter + j) >> 7) * k_blocks;
+    const fp8* wg_row = reinterpret_cast<const fp8*>(W) + static_cast<int64_t>(j) * K;
+    const fp8* wu_row = reinterpret_cast<const fp8*>(W) + static_cast<int64_t>(inter + j) * K;
+    for (int b = 0; b < M; ++b) {
+      float dot_g = 0.0f;
+      float dot_u = 0.0f;
+      const bf16* a_row = A + static_cast<int64_t>(b) * K;
+      for (int col = lane * 16; col < K; col += 512) {
+        const float sc_g = decode_ue8m0(sg_row[col >> 7]);
+        const float sc_u = decode_ue8m0(su_row[col >> 7]);
+        const int lim = min(16, K - col);
+        for (int i = 0; i < lim; ++i) {
+          const float av = __bfloat162float(a_row[col + i]);
+          dot_g = fmaf(float(wg_row[col + i]) * sc_g, av, dot_g);
+          dot_u = fmaf(float(wu_row[col + i]) * sc_u, av, dot_u);
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        dot_g += __shfl_down_sync(0xffffffffu, dot_g, off);
+        dot_u += __shfl_down_sync(0xffffffffu, dot_u, off);
+      }
+      if (lane == 0) {
+        C[static_cast<int64_t>(b) * inter + j] = apply_bailing_swiglu_bf16(dot_g, dot_u, limit);
+      }
+    }
+  }
+  pdl_launch_dependents();
+}
+
+// Exact M = 1, 2, 4: 4 warps = 4 output cols/CTA (8 W rows/CTA = 2x A reuse, 192 CTAs = 4 waves), 0 spills.
+// Grid: [ceil(inter / 4), 1, 1], Block: [128, 1, 1].
+template <int M_EXACT>
+__device__ __forceinline__ void run_sh_gu_swiglu_exact_pdl(
+    const bf16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    bf16* __restrict__ C,
+    int M, int inter, int K, float limit) {
+  if (M <= 0 || inter <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (M != M_EXACT || (inter & 127) != 0 || !is_fast_aligned(A, W, K)) {
+    fallback_sh_gu_swiglu_bf16(A, W, S, C, M, inter, K, limit, 4);
+    return;
+  }
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int j = blockIdx.x * 4 + warp;
+  if (j >= inter) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int k_blocks = K >> 7;
+  const uint8_t* sg_row = S + static_cast<int64_t>(j >> 7) * k_blocks;
+  const uint8_t* su_row = S + static_cast<int64_t>((inter + j) >> 7) * k_blocks;
+  const uint8_t* wg_row = W + static_cast<int64_t>(j) * K;
+  const uint8_t* wu_row = W + static_cast<int64_t>(inter + j) * K;
+  const int col0 = lane * 16;
+
+  uint4 wg_cur = (col0 < K) ? ld_w_nc256(wg_row + col0) : make_uint4(0u, 0u, 0u, 0u);
+  uint4 wu_cur = (col0 < K) ? ld_w_nc256(wu_row + col0) : make_uint4(0u, 0u, 0u, 0u);
+  uint8_t sg_cur = (col0 < K) ? __ldg(&sg_row[col0 >> 7]) : 0u;
+  uint8_t su_cur = (col0 < K) ? __ldg(&su_row[col0 >> 7]) : 0u;
+  pdl_wait();
+
+  float acc_g[M_EXACT];
+  float acc_u[M_EXACT];
+#pragma unroll
+  for (int b = 0; b < M_EXACT; ++b) {
+    acc_g[b] = 0.0f;
+    acc_u[b] = 0.0f;
+  }
+
+  for (int col = col0; col < K; col += 512) {
+    u32x8 xv_cur = ld_x_v8(A + col);
+    float wfg[16], wfu[16];
+    unpack_w_to_f32(wg_cur, ue8m0_to_bf16x2(sg_cur), wfg);
+    unpack_w_to_f32(wu_cur, ue8m0_to_bf16x2(su_cur), wfu);
+
+    const int col_next = col + 512;
+    if (col_next < K) {
+      wg_cur = ld_w_nc256(wg_row + col_next);
+      wu_cur = ld_w_nc256(wu_row + col_next);
+      sg_cur = __ldg(&sg_row[col_next >> 7]);
+      su_cur = __ldg(&su_row[col_next >> 7]);
+    }
+
+#pragma unroll
+    for (int b = 0; b < M_EXACT; ++b) {
+      u32x8 xv_nxt;
+      if constexpr (M_EXACT > 1) {
+        if (b + 1 < M_EXACT) {
+          xv_nxt = ld_x_v8(A + static_cast<int64_t>(b + 1) * K + col);
+        }
+      }
+      float dg = acc_g[b];
+      float du = acc_u[b];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float a0 = __uint_as_float(xv_cur.v[i] << 16);
+        const float a1 = __uint_as_float(xv_cur.v[i] & 0xFFFF0000u);
+        dg = fmaf(wfg[2 * i + 0], a0, dg);
+        du = fmaf(wfu[2 * i + 0], a0, du);
+        dg = fmaf(wfg[2 * i + 1], a1, dg);
+        du = fmaf(wfu[2 * i + 1], a1, du);
+      }
+      acc_g[b] = dg;
+      acc_u[b] = du;
+      if constexpr (M_EXACT > 1) {
+        if (b + 1 < M_EXACT) xv_cur = xv_nxt;
+      }
+    }
+  }
+
+  pdl_launch_dependents();
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+    for (int b = 0; b < M_EXACT; ++b) {
+      acc_g[b] += __shfl_down_sync(0xffffffffu, acc_g[b], off);
+      acc_u[b] += __shfl_down_sync(0xffffffffu, acc_u[b], off);
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int b = 0; b < M_EXACT; ++b) {
+      C[static_cast<int64_t>(b) * inter + j] = apply_bailing_swiglu_bf16(acc_g[b], acc_u[b], limit);
+    }
+  }
+}
+
+// Variable M in [1..8] (covers M = 3, 5, 6, 7): 4 warps = 4 output cols/CTA (192 CTAs = 4 waves).
+// Grid: [ceil(inter / 4), 1, 1], Block: [128, 1, 1].
+__device__ __forceinline__ void run_sh_gu_swiglu_var8_pdl(
+    const bf16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    bf16* __restrict__ C,
+    int M, int inter, int K, float limit) {
+  if (M <= 0 || inter <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (M > 8 || (inter & 127) != 0 || !is_fast_aligned(A, W, K)) {
+    fallback_sh_gu_swiglu_bf16(A, W, S, C, M, inter, K, limit, 4);
+    return;
+  }
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int j = blockIdx.x * 4 + warp;
+  if (j >= inter) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int k_blocks = K >> 7;
+  const uint8_t* sg_row = S + static_cast<int64_t>(j >> 7) * k_blocks;
+  const uint8_t* su_row = S + static_cast<int64_t>((inter + j) >> 7) * k_blocks;
+  const uint8_t* wg_row = W + static_cast<int64_t>(j) * K;
+  const uint8_t* wu_row = W + static_cast<int64_t>(inter + j) * K;
+  const int col0 = lane * 16;
+
+  uint4 wg_cur = (col0 < K) ? ld_w_nc256(wg_row + col0) : make_uint4(0u, 0u, 0u, 0u);
+  uint4 wu_cur = (col0 < K) ? ld_w_nc256(wu_row + col0) : make_uint4(0u, 0u, 0u, 0u);
+  uint8_t sg_cur = (col0 < K) ? __ldg(&sg_row[col0 >> 7]) : 0u;
+  uint8_t su_cur = (col0 < K) ? __ldg(&su_row[col0 >> 7]) : 0u;
+  pdl_wait();
+
+  float acc_g[8];
+  float acc_u[8];
+#pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    acc_g[b] = 0.0f;
+    acc_u[b] = 0.0f;
+  }
+
+  for (int col = col0; col < K; col += 512) {
+    float wfg[16], wfu[16];
+    unpack_w_to_f32(wg_cur, ue8m0_to_bf16x2(sg_cur), wfg);
+    unpack_w_to_f32(wu_cur, ue8m0_to_bf16x2(su_cur), wfu);
+
+    const int col_next = col + 512;
+    if (col_next < K) {
+      wg_cur = ld_w_nc256(wg_row + col_next);
+      wu_cur = ld_w_nc256(wu_row + col_next);
+      sg_cur = __ldg(&sg_row[col_next >> 7]);
+      su_cur = __ldg(&su_row[col_next >> 7]);
+    }
+
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      if (b < M) {
+        const u32x8 xv = ld_x_v8(A + static_cast<int64_t>(b) * K + col);
+        float dg = acc_g[b];
+        float du = acc_u[b];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float a0 = __uint_as_float(xv.v[i] << 16);
+          const float a1 = __uint_as_float(xv.v[i] & 0xFFFF0000u);
+          dg = fmaf(wfg[2 * i + 0], a0, dg);
+          du = fmaf(wfu[2 * i + 0], a0, du);
+          dg = fmaf(wfg[2 * i + 1], a1, dg);
+          du = fmaf(wfu[2 * i + 1], a1, du);
+        }
+        acc_g[b] = dg;
+        acc_u[b] = du;
+      }
+    }
+  }
+
+  pdl_launch_dependents();
+
+#pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    if (b < M) {
+      float dg = acc_g[b];
+      float du = acc_u[b];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        dg += __shfl_down_sync(0xffffffffu, dg, off);
+        du += __shfl_down_sync(0xffffffffu, du, off);
+      }
+      if (lane == 0) {
+        C[static_cast<int64_t>(b) * inter + j] = apply_bailing_swiglu_bf16(dg, du, limit);
+      }
+    }
+  }
+}
+
+// W8A16 MMA fused shared-expert gate+up+SwiGLU for M = 9..16 (M_TILES=1) and M = 17..32 (M_TILES=2).
+// Grid: [ceil(inter / 8), 1, 1] (96 CTAs for inter=768), Block: [128, 1, 1] (WARPS_K = 4).
+template <int M_TILES>
+__device__ __forceinline__ void run_sh_gu_swiglu_mma_pdl(
+    const bf16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    bf16* __restrict__ C,
+    int M, int inter, int K, float limit) {
+  constexpr int M_CAP = M_TILES * 16;
+  constexpr int WARPS_K = 4;
+  constexpr int K_STEP = 64 * WARPS_K;
+  constexpr int BN = 8;
+  if (M <= 0 || inter <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if ((inter & 127) != 0 || !is_fp8_mma_aligned(A, W, K)) {
+    fallback_sh_gu_swiglu_bf16(A, W, S, C, M, inter, K, limit, BN);
+    return;
+  }
+
+  const int num_tiles = (inter + BN - 1) / BN;
+  if (blockIdx.x >= num_tiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  __shared__ float4 s_red[WARPS_K - 1][M_TILES][2][32];
+  const int k0 = warp * 64;
+  const int k_blocks = (K + 127) >> 7;
+  const bool c_align4 = ((inter & 1) == 0) && ((reinterpret_cast<uintptr_t>(C) & 3u) == 0u);
+  bool did_wait = false;
+
+  for (int m_base = 0; m_base < M; m_base += M_CAP) {
+    const int m_rem = M - m_base;
+    const bf16* a_base = A + static_cast<int64_t>(m_base) * K + t * 16;
+
+    for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+      const int j_base = tile * BN;
+      const int j_row = j_base + g;
+      const bool j_ok = (j_row < inter);
+      const uint8_t* sg_row = S + static_cast<int64_t>(j_base >> 7) * k_blocks;
+      const uint8_t* su_row = S + static_cast<int64_t>((inter + j_base) >> 7) * k_blocks;
+      const uint8_t* wg_base = W + static_cast<int64_t>(j_row) * K + t * 16;
+      const uint8_t* wu_base = W + static_cast<int64_t>(inter + j_row) * K + t * 16;
+
+      uint4 wg_cur = (j_ok && k0 < K) ? ld_w_nc256(wg_base + k0) : make_uint4(0u, 0u, 0u, 0u);
+      uint4 wu_cur = (j_ok && k0 < K) ? ld_w_nc256(wu_base + k0) : make_uint4(0u, 0u, 0u, 0u);
+      if (!did_wait) {
+        pdl_wait();
+        did_wait = true;
+      }
+
+      float acc_g[M_TILES][4];
+      float acc_u[M_TILES][4];
+#pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        acc_g[mt][0] = 0.0f; acc_g[mt][1] = 0.0f; acc_g[mt][2] = 0.0f; acc_g[mt][3] = 0.0f;
+        acc_u[mt][0] = 0.0f; acc_u[mt][1] = 0.0f; acc_u[mt][2] = 0.0f; acc_u[mt][3] = 0.0f;
+      }
+
+      for (int k = k0; k < K; k += K_STEP) {
+        const int k_next = k + K_STEP;
+        const uint4 wg_nxt = (j_ok && k_next < K) ? ld_w_nc256(wg_base + k_next) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 wu_nxt = (j_ok && k_next < K) ? ld_w_nc256(wu_base + k_next) : make_uint4(0u, 0u, 0u, 0u);
+
+        const uint32_t sg_bf2 = ue8m0_to_bf16x2(__ldg(&sg_row[k >> 7]));
+        const uint32_t su_bf2 = ue8m0_to_bf16x2(__ldg(&su_row[k >> 7]));
+        const u32x8 wg_bf16 = unpack_scale_fp8_v4_to_bf16_v8(wg_cur, sg_bf2);
+        const u32x8 wu_bf16 = unpack_scale_fp8_v4_to_bf16_v8(wu_cur, su_bf2);
+
+#pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+          const int m0 = mt * 16 + g;
+          const int m1 = m0 + 8;
+          const u32x8 x0 = (m0 < m_rem) ? ld_x_v8(a_base + static_cast<int64_t>(m0) * K + k) : u32x8{};
+          const u32x8 x1 = (m1 < m_rem) ? ld_x_v8(a_base + static_cast<int64_t>(m1) * K + k) : u32x8{};
+          mma_v8_step(acc_g[mt], x0, x1, wg_bf16);
+          mma_v8_step(acc_u[mt], x0, x1, wu_bf16);
+        }
+
+        wg_cur = wg_nxt;
+        wu_cur = wu_nxt;
+      }
+
+      const bool is_last = (m_base + M_CAP >= M) && (tile + gridDim.x >= num_tiles);
+
+      if (warp > 0) {
+#pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+          s_red[warp - 1][mt][0][lane] =
+              make_float4(acc_g[mt][0], acc_g[mt][1], acc_g[mt][2], acc_g[mt][3]);
+          s_red[warp - 1][mt][1][lane] =
+              make_float4(acc_u[mt][0], acc_u[mt][1], acc_u[mt][2], acc_u[mt][3]);
+        }
+      }
+      __syncthreads();
+
+      if (is_last) {
+        pdl_launch_dependents();
+      }
+
+      if (warp == 0) {
+        const int col0 = j_base + 2 * t;
+        const int col1 = col0 + 1;
+        const bool c0_ok = (col0 < inter);
+        const bool c1_ok = (col1 < inter);
+        if (c0_ok) {
+#pragma unroll
+          for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+            for (int w = 0; w < WARPS_K - 1; ++w) {
+              const float4 vg = s_red[w][mt][0][lane];
+              const float4 vu = s_red[w][mt][1][lane];
+              acc_g[mt][0] += vg.x; acc_g[mt][1] += vg.y; acc_g[mt][2] += vg.z; acc_g[mt][3] += vg.w;
+              acc_u[mt][0] += vu.x; acc_u[mt][1] += vu.y; acc_u[mt][2] += vu.z; acc_u[mt][3] += vu.w;
+            }
+            const int m0 = mt * 16 + g;
+            if (m0 < m_rem) {
+              bf16* dst = C + static_cast<int64_t>(m_base + m0) * inter + col0;
+              const bf16 y0 = apply_bailing_swiglu_bf16(acc_g[mt][0], acc_u[mt][0], limit);
+              if (c1_ok && c_align4) {
+                const bf16 y1 = apply_bailing_swiglu_bf16(acc_g[mt][1], acc_u[mt][1], limit);
+                *reinterpret_cast<__nv_bfloat162*>(dst) = __halves2bfloat162(y0, y1);
+              } else {
+                dst[0] = y0;
+                if (c1_ok) dst[1] = apply_bailing_swiglu_bf16(acc_g[mt][1], acc_u[mt][1], limit);
+              }
+            }
+            const int m1 = m0 + 8;
+            if (m1 < m_rem) {
+              bf16* dst = C + static_cast<int64_t>(m_base + m1) * inter + col0;
+              const bf16 y2 = apply_bailing_swiglu_bf16(acc_g[mt][2], acc_u[mt][2], limit);
+              if (c1_ok && c_align4) {
+                const bf16 y3 = apply_bailing_swiglu_bf16(acc_g[mt][3], acc_u[mt][3], limit);
+                *reinterpret_cast<__nv_bfloat162*>(dst) = __halves2bfloat162(y2, y3);
+              } else {
+                dst[0] = y2;
+                if (c1_ok) dst[1] = apply_bailing_swiglu_bf16(acc_g[mt][3], acc_u[mt][3], limit);
+              }
+            }
+          }
+        }
+      }
+      if (!is_last) {
+        __syncthreads();
+      }
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(128, 4) void fp8_sh_gu_swiglu_m1_bf16(
+    const bf16* __restrict__ A, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+    bf16* __restrict__ C, int M, int inter, int K, float limit) {
+  run_sh_gu_swiglu_exact_pdl<1>(A, W, S, C, M, inter, K, limit);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fp8_sh_gu_swiglu_m2_bf16(
+    const bf16* __restrict__ A, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+    bf16* __restrict__ C, int M, int inter, int K, float limit) {
+  run_sh_gu_swiglu_exact_pdl<2>(A, W, S, C, M, inter, K, limit);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fp8_sh_gu_swiglu_m4_bf16(
+    const bf16* __restrict__ A, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+    bf16* __restrict__ C, int M, int inter, int K, float limit) {
+  run_sh_gu_swiglu_exact_pdl<4>(A, W, S, C, M, inter, K, limit);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fp8_sh_gu_swiglu_var8_bf16(
+    const bf16* __restrict__ A, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+    bf16* __restrict__ C, int M, int inter, int K, float limit) {
+  run_sh_gu_swiglu_var8_pdl(A, W, S, C, M, inter, K, limit);
+}
+
+// Exact M = 8: 4 warps = 4 output cols/CTA (8 W rows/CTA, grid=[inter/4,1,1]=192 CTAs = 4 waves),
+// B_UNROLL=2 activation pipelining + coalesced uint2 store, matching gemv_m8 HBM SOL.
+__device__ __forceinline__ void run_sh_gu_swiglu_m8_b128_pdl(
+    const bf16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    bf16* __restrict__ C,
+    int M, int inter, int K, float limit) {
+  if (M <= 0 || inter <= 0 || K <= 0) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+  if (M != 8 || (inter & 127) != 0 || !is_fast_aligned(A, W, K)) {
+    // Fallback expects 4 cols per block; delegate per-warp over [blockIdx.x*4 .. +3]
+    pdl_wait();
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int j = blockIdx.x * 4 + warp;
+    if (j < inter) {
+      const int k_blocks = (K + 127) >> 7;
+      const uint8_t* sg_row = S + static_cast<int64_t>(j >> 7) * k_blocks;
+      const uint8_t* su_row = S + static_cast<int64_t>((inter + j) >> 7) * k_blocks;
+      const fp8* wg_row = reinterpret_cast<const fp8*>(W) + static_cast<int64_t>(j) * K;
+      const fp8* wu_row = reinterpret_cast<const fp8*>(W) + static_cast<int64_t>(inter + j) * K;
+      for (int b = 0; b < M; ++b) {
+        float dg = 0.0f, du = 0.0f;
+        const bf16* a_row = A + static_cast<int64_t>(b) * K;
+        for (int col = lane * 16; col < K; col += 512) {
+          const float sc_g = decode_ue8m0(sg_row[col >> 7]);
+          const float sc_u = decode_ue8m0(su_row[col >> 7]);
+          const int lim = min(16, K - col);
+          for (int i = 0; i < lim; ++i) {
+            const float av = __bfloat162float(a_row[col + i]);
+            dg = fmaf(float(wg_row[col + i]) * sc_g, av, dg);
+            du = fmaf(float(wu_row[col + i]) * sc_u, av, du);
+          }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          dg += __shfl_down_sync(0xffffffffu, dg, off);
+          du += __shfl_down_sync(0xffffffffu, du, off);
+        }
+        if (lane == 0) C[static_cast<int64_t>(b) * inter + j] = apply_bailing_swiglu_bf16(dg, du, limit);
+      }
+    }
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int j_cta = blockIdx.x * 4;
+  const int j = j_cta + warp;
+  if (j_cta >= inter) {
+    pdl_wait();
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int k_blocks = K >> 7;
+  const uint8_t* sg_row = S + static_cast<int64_t>(j >> 7) * k_blocks;
+  const uint8_t* su_row = S + static_cast<int64_t>((inter + j) >> 7) * k_blocks;
+  const uint8_t* wg_row = W + static_cast<int64_t>(j) * K;
+  const uint8_t* wu_row = W + static_cast<int64_t>(inter + j) * K;
+  const int col0 = lane * 16;
+
+  uint4 wg_cur = (col0 < K) ? ld_w_nc256(wg_row + col0) : make_uint4(0u, 0u, 0u, 0u);
+  uint4 wu_cur = (col0 < K) ? ld_w_nc256(wu_row + col0) : make_uint4(0u, 0u, 0u, 0u);
+  uint8_t sg_cur = (col0 < K) ? __ldg(&sg_row[col0 >> 7]) : 0u;
+  uint8_t su_cur = (col0 < K) ? __ldg(&su_row[col0 >> 7]) : 0u;
+  pdl_wait();
+
+  float acc_g[8], acc_u[8];
+#pragma unroll
+  for (int b = 0; b < 8; ++b) { acc_g[b] = 0.0f; acc_u[b] = 0.0f; }
+
+  for (int col = col0; col < K; col += 512) {
+    u32x8 xv_cur[2];
+    xv_cur[0] = ld_x_v8(A + col);
+    xv_cur[1] = ld_x_v8(A + static_cast<int64_t>(K) + col);
+
+    float wfg[16], wfu[16];
+    unpack_w_to_f32(wg_cur, ue8m0_to_bf16x2(sg_cur), wfg);
+    unpack_w_to_f32(wu_cur, ue8m0_to_bf16x2(su_cur), wfu);
+
+    const int col_next = col + 512;
+    if (col_next < K) {
+      wg_cur = ld_w_nc256(wg_row + col_next);
+      wu_cur = ld_w_nc256(wu_row + col_next);
+      sg_cur = __ldg(&sg_row[col_next >> 7]);
+      su_cur = __ldg(&su_row[col_next >> 7]);
+    }
+
+#pragma unroll
+    for (int b = 0; b < 8; b += 2) {
+      u32x8 xv_nxt[2];
+      if (b + 2 < 8) {
+        xv_nxt[0] = ld_x_v8(A + static_cast<int64_t>(b + 2) * K + col);
+        xv_nxt[1] = ld_x_v8(A + static_cast<int64_t>(b + 3) * K + col);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float a00 = __uint_as_float(xv_cur[0].v[i] << 16);
+        const float a01 = __uint_as_float(xv_cur[1].v[i] << 16);
+        const float a10 = __uint_as_float(xv_cur[0].v[i] & 0xFFFF0000u);
+        const float a11 = __uint_as_float(xv_cur[1].v[i] & 0xFFFF0000u);
+        acc_g[b + 0] = fmaf(wfg[2 * i + 0], a00, acc_g[b + 0]);
+        acc_g[b + 1] = fmaf(wfg[2 * i + 0], a01, acc_g[b + 1]);
+        acc_u[b + 0] = fmaf(wfu[2 * i + 0], a00, acc_u[b + 0]);
+        acc_u[b + 1] = fmaf(wfu[2 * i + 0], a01, acc_u[b + 1]);
+        acc_g[b + 0] = fmaf(wfg[2 * i + 1], a10, acc_g[b + 0]);
+        acc_g[b + 1] = fmaf(wfg[2 * i + 1], a11, acc_g[b + 1]);
+        acc_u[b + 0] = fmaf(wfu[2 * i + 1], a10, acc_u[b + 0]);
+        acc_u[b + 1] = fmaf(wfu[2 * i + 1], a11, acc_u[b + 1]);
+      }
+      if (b + 2 < 8) {
+        xv_cur[0] = xv_nxt[0];
+        xv_cur[1] = xv_nxt[1];
+      }
+    }
+  }
+
+  pdl_launch_dependents();
+
+  __shared__ __align__(8) bf16 s_out[8][4];
+#pragma unroll
+  for (int b0 = 0; b0 < 8; b0 += 4) {
+    float vg[4], vu[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) { vg[u] = acc_g[b0 + u]; vu[u] = acc_u[b0 + u]; }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        vg[u] += __shfl_down_sync(0xffffffffu, vg[u], off);
+        vu[u] += __shfl_down_sync(0xffffffffu, vu[u], off);
+      }
+    }
+    if (lane == 0) {
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        s_out[b0 + u][warp] = apply_bailing_swiglu_bf16(vg[u], vu[u], limit);
+      }
+    }
+  }
+  __syncthreads();
+  if (tid < 8) {
+    *reinterpret_cast<uint2*>(C + static_cast<int64_t>(tid) * inter + j_cta) =
+        *reinterpret_cast<const uint2*>(&s_out[tid][0]);
+  }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fp8_sh_gu_swiglu_m8_bf16(
+    const bf16* __restrict__ A, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+    bf16* __restrict__ C, int M, int inter, int K, float limit) {
+  run_sh_gu_swiglu_m8_b128_pdl(A, W, S, C, M, inter, K, limit);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void fp8_sh_gu_swiglu_mma_m16_bf16(
+    const bf16* __restrict__ A, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+    bf16* __restrict__ C, int M, int inter, int K, float limit) {
+  run_sh_gu_swiglu_mma_pdl<1>(A, W, S, C, M, inter, K, limit);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fp8_sh_gu_swiglu_mma_m32_bf16(
+    const bf16* __restrict__ A, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+    bf16* __restrict__ C, int M, int inter, int K, float limit) {
+  run_sh_gu_swiglu_mma_pdl<2>(A, W, S, C, M, inter, K, limit);
 }

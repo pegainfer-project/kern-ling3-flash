@@ -26,26 +26,26 @@ cutlass = ["third_party/cutlass/include", "third_party/cutlass/tools/util/includ
 humming = ["third_party/humming/humming/include"]
 
 [kernels.ops_basic]
-sha256 = { sm_121a = "642bc09219ca93ba40c6bdc38c7da25f88bfc231e49ad523c1fee25ce9c69872" }
+sha256 = { sm_121a = "5538fc1f6f51acc33935c72d405c112d758d99c0dbb70f084f8fcd694ad4bc72" }
 source = "source/ops_basic.cu"
 flags = "plain"
 includes = []
 
 [kernels.fp8_gemv]
-sha256 = { sm_121a = "634ddd937e8a574302553cce1ee7786a517f24bb74c4e0a52ca116a6371002e9" }
+sha256 = { sm_121a = "4040947b4eb890046ff35d2ca682fa0ec2b490ea7c07c7eef54c0ed5431e0a06" }
 source = "source/fp8_gemv.cu"
 flags = "plain"
 includes = []
 
 [kernels.fp8_gemm_sm120]
-sha256 = { sm_121a = "e0dcb5439f1865f95f40a91d8e44e3b6e51f86947c947e823f14d71fa755aa34" }
+sha256 = { sm_121a = "e2a9637954d573cd1acb5c7dbb3a3b44bac28fbc71dc49789c98839dfe2f1421" }
 source = "source/fp8_gemm_sm120.cu"
 probe = "source/fp8_gemm_sm120.cu"
 flags = "cutlass_sm120"
 includes = ["cutlass"]
 
 [kernels.bf16_gemm]
-sha256 = { sm_121a = "b091f6752eefb8ae40111f7dadc37db5b5a85fd17f0ead9004a6375e7adb7bc5" }
+sha256 = { sm_121a = "b20b4e451fad26170e235de4396cd95cff1b6881d73c70db4ea0ccc671aef722" }
 source = "source/bf16_gemm.cu"
 flags = "plain"
 includes = []
