@@ -1212,6 +1212,84 @@ def test_mla_unabs_chunked_prefill_exact(tokens: int, kv_prefix: int, kv_chunk: 
         assert cos_uq > 0.998, f"unabs vs pure FP32 _ref_mla cosine too low: {cos_uq}"
 
 
+@pytest.mark.parametrize(
+    "tokens,kv_prefix,kv_chunk",
+    [
+        (300, 0, 8192),       # single chunk, odd kv_tiles=5, partial Q tile
+        (300, 8500, 8192),    # 2 chunks (8192 + 608), o_acc/ml_acc save & reload
+        (1024, 16384, 24576), # production c1024-kv16384 single-chunk shape
+        (1025, 50, 24576),    # irregular tokens & odd kv_tiles=17
+        (1025, 24500, 24576), # irregular tokens straddling production 24K chunk boundary
+    ],
+)
+def test_mla_unabs_int8_chunked_prefill(tokens: int, kv_prefix: int, kv_chunk: int):
+    torch.manual_seed(3040 + tokens + kv_prefix + kv_chunk)
+    ctx = kv_prefix + tokens
+    mla_idx = 2
+    npages = _cdiv(ctx, 16)
+    max_pages = npages + 16
+    max_blocks = max(npages, 16)
+
+    kv_cache = torch.zeros(max_pages * 16 * 5376, device="cuda", dtype=torch.uint8)
+    perm = torch.randperm(max_pages, dtype=torch.int32)[:npages]
+    block_table = torch.zeros(1, max_blocks, device="cuda", dtype=torch.int32)
+    block_table[0, :npages] = perm.cuda()
+    pages_list = perm.tolist()
+
+    kv_norm_w = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+    kv_b_w = torch.randn(32 * 256, 512, device="cuda", dtype=torch.bfloat16) * (512.0 ** -0.5)
+    kv_a_all = torch.randn(ctx, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+    pos_all = torch.arange(ctx, device="cuda", dtype=torch.int64)
+    slots_all = torch.tensor([pages_list[i // 16] * 16 + (i % 16) for i in range(ctx)], device="cuda", dtype=torch.int64)
+
+    launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (ctx, 1, 1), (256, 1, 1),
+           [kv_a_all, kv_norm_w, pos_all, slots_all, kv_cache, ("i32", ctx), ("i32", mla_idx), ("f32", 1e-6)])
+
+    q_proj = torch.randn(tokens, 32 * 192, device="cuda", dtype=torch.bfloat16) * 0.4
+    g_raw = torch.randn(tokens, 32, device="cuda", dtype=torch.bfloat16) * 0.8
+    positions = torch.arange(kv_prefix, ctx, device="cuda", dtype=torch.int64)
+
+    c_kv_f32, k_rope_bf16 = _dequant_mla_paged_kv_f32(kv_cache, block_table[0], mla_idx, ctx)
+    ref_f32 = _ref_mla_absorbed_from_kv_f32(q_proj, c_kv_f32, k_rope_bf16.float(), kv_b_w, g_raw, positions)
+
+    q_rot = q_proj.clone()
+    launch("mla_ops", "mla_q_rope_unabs_bf16", (tokens, 1, 1), (256, 1, 1),
+           [q_rot, positions, ("i32", tokens)])
+
+    kv_a_buf = torch.full((kv_chunk, 512), float("nan"), device="cuda", dtype=torch.bfloat16)
+    k_rope_buf = torch.full((kv_chunk, 64), float("nan"), device="cuda", dtype=torch.bfloat16)
+    kv_packed = torch.empty(32, kv_chunk // 64, 17408, device="cuda", dtype=torch.uint8)
+    kr_packed = torch.empty(kv_chunk // 64, 4352, device="cuda", dtype=torch.uint8)
+    o_acc = torch.full((32, tokens, 128), float("nan"), device="cuda", dtype=torch.float32)
+    ml_acc = torch.full((32, tokens, 2), float("nan"), device="cuda", dtype=torch.float32)
+    out = torch.full((tokens, 32, 128), float("nan"), device="cuda", dtype=torch.bfloat16)
+
+    for c in range(_cdiv(ctx, kv_chunk)):
+        kv_start = c * kv_chunk
+        kv_len_c = min(kv_chunk, ctx - kv_start)
+        launch("mla_ops", "mla_kv_gather_dequant", (_cdiv(kv_len_c, 4), 1, 1), (128, 1, 1),
+               [kv_cache, block_table, kv_a_buf, k_rope_buf,
+                ("i32", kv_start), ("i32", kv_len_c), ("i32", mla_idx), ("i32", max_blocks)])
+        launch("mla_ops", "mla_kv_b_quant_int8", (64, _cdiv(kv_len_c, 128), 1), (256, 1, 1),
+               [kv_a_buf, kv_b_w, k_rope_buf, kv_packed, kr_packed, ("i32", kv_len_c)],
+               smem=49152)
+        launch("mla_ops", "mla_mha_prefill_int8_chunk", (_cdiv(tokens, 64), 1, 32), (128, 1, 1),
+               [q_rot, kv_packed, kr_packed, positions, g_raw, o_acc, ml_acc, out,
+                ("i32", tokens), ("i32", kv_start), ("i32", kv_len_c), ("i32", ctx)],
+               smem=43520)
+
+    assert torch.isnan(out).sum().item() == 0, f"NaN in INT8 output for T={tokens}, kv_prefix={kv_prefix}"
+    out_f32 = out.float()
+    diff = (out_f32 - ref_f32).abs()
+    max_abs = diff.max().item()
+    rel_l2 = (diff.pow(2).sum().sqrt() / ref_f32.pow(2).sum().sqrt().clamp_min(1e-12)).item()
+    cos = F.cosine_similarity(out_f32.flatten(), ref_f32.flatten(), dim=0).item()
+    assert rel_l2 < 1.0e-2 and cos > 0.99995, (
+        f"unabs int8 mismatch (T={tokens}, kv_prefix={kv_prefix}, chunk={kv_chunk}): "
+        f"max_abs={max_abs:.5f}, rel_l2={rel_l2:.6f}, cos={cos:.6f}"
+    )
+
+
 # ============================================================================
 # 5. moe_mxfp4.cu: Route + Bucket + MXFP4 Gate/Up Clamped SwiGLU + Down + Combine
 # ============================================================================
