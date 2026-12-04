@@ -63,7 +63,7 @@ flags = "plain"
 includes = []
 
 [kernels.mla_ops]
-sha256 = { sm_121a = "e9e9feab2e3f8b5587aed57ea69f8e38994c8fbfbd982b3ad183f3bb64d4869d" }
+sha256 = { sm_121a = "996008eee65664f5c6d35ad53bfe97080076441f06ed6d369076687c109f450b" }
 source = "source/mla_ops.cu"
 flags = "plain"
 includes = []

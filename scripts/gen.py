@@ -37,6 +37,8 @@ KDA_LINE_BYTES = 2170880         # 32*128*128*4 (FP32 S) + 3*12288*2 (BF16 conv)
 KDA_BYTES_PER_SEQ = NUM_KDA_LAYERS * KDA_LINE_BYTES   # 75,980,800
 MTP_CARRY_BYTES = 2560 * 2       # 5120
 MLA_SPLITS = 8
+MLA_KV_CHUNK = 24576
+MLA_UNABS_MIN_TOKENS = 256
 
 
 def _ceil_div(expr: Any, divisor: int) -> dict[str, Any]:
@@ -183,6 +185,7 @@ def build_manifest(
     # ------------------------------------------------------------------------
     mb.var("tokens", max_chunk, axis="rows")
     mb.var("seqs", max_seqs, axis="groups")
+    mb.var("ctx", max_context)
 
     mb.state("kv", bytes_per_token=KV_BYTES_PER_TOKEN)
     mb.state("kda", bytes_per_seq=KDA_BYTES_PER_SEQ)
@@ -1087,21 +1090,30 @@ def build_manifest(
         else:
             q_abs_launches = [
                 {"module": "mla_ops", "entry": "mla_q_absorb_small_v2", "grid": [32, 4, 1], "block": [64, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 8}},
-                {"module": "mla_ops", "entry": "mla_q_absorb_tc", "grid": [4, _ceil_div("tokens", 64), 32], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9}},
+                {"module": "mla_ops", "entry": "mla_q_absorb_tc", "grid": [4, _ceil_div("tokens", 64), 32], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9, "max": MLA_UNABS_MIN_TOKENS - 1}},
             ]
             v_up_launches = [
                 {"module": "mla_ops", "entry": "mla_v_up_gate_small_v2", "grid": [32, 16, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 8}},
-                {"module": "mla_ops", "entry": "mla_v_up_gate_tc", "grid": [2, _ceil_div("tokens", 64), 32], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9}},
+                {"module": "mla_ops", "entry": "mla_v_up_gate_tc", "grid": [2, _ceil_div("tokens", 64), 32], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9, "max": MLA_UNABS_MIN_TOKENS - 1}},
             ]
         mb.op(
             f"mla_q_absorb_{rv}",
             ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32"],
             q_abs_launches,
         )
+        q_rope_launch: dict[str, Any] = {
+            "module": "mla_ops",
+            "entry": "mla_q_rope_bf16_v2",
+            "grid": [rv, 1, 1],
+            "block": [256, 1, 1],
+            "pdl": True,
+        }
+        if rv == "tokens":
+            q_rope_launch["when"] = {"var": "tokens", "max": MLA_UNABS_MIN_TOKENS - 1}
         mb.op(
             f"mla_q_rope_{rv}",
             ["in buffer<bf16>", "in buffer<i64>", "inout buffer<bf16>", "i32"],
-            [{"module": "mla_ops", "entry": "mla_q_rope_bf16_v2", "grid": [rv, 1, 1], "block": [256, 1, 1], "pdl": True}],
+            [q_rope_launch],
         )
         mb.op(
             f"mla_v_up_gate_{rv}",
@@ -1188,7 +1200,102 @@ def build_manifest(
     mb.op(
         "mla_attn_prefill",
         ["in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
-        [{"module": "mla_ops", "entry": "mla_attn_fp8_prefill_tc", "grid": ["tokens", 1, 1], "block": [128, 1, 1], "shared_mem": 47232, "pdl": True}],
+        [{
+            "module": "mla_ops",
+            "entry": "mla_attn_fp8_prefill_tc",
+            "grid": ["tokens", 1, 1],
+            "block": [128, 1, 1],
+            "shared_mem": 47232,
+            "pdl": True,
+            "when": {"var": "tokens", "max": MLA_UNABS_MIN_TOKENS - 1},
+        }],
+    )
+    num_kv_chunks = (max_context + MLA_KV_CHUNK - 1) // MLA_KV_CHUNK
+    mla_unabs_launches: list[dict[str, Any]] = [
+        {
+            "module": "mla_ops",
+            "entry": "mla_q_rope_unabs_bf16",
+            "grid": ["tokens", 1, 1],
+            "block": [256, 1, 1],
+            "pdl": True,
+            "when": {"var": "tokens", "min": MLA_UNABS_MIN_TOKENS},
+            "params": ["inout buffer<bf16>", "in buffer<i64>", "i32"],
+            "args": [{"param": 0}, {"param": 3}, {"param": 7}],
+        }
+    ]
+    for c in range(num_kv_chunks):
+        kv_start = c * MLA_KV_CHUNK
+        kv_len_c = _clamp("ctx", kv_start, MLA_KV_CHUNK)
+        acc_dir = "out" if c == 0 else "inout"
+        mla_unabs_launches.extend([
+            {
+                "module": "mla_ops",
+                "entry": "mla_kv_gather_dequant",
+                "grid": [_ceil_div(kv_len_c, 4), 1, 1],
+                "block": [128, 1, 1],
+                "when": {"var": "tokens", "min": MLA_UNABS_MIN_TOKENS},
+                "params": ["in state", "in buffer<i32>", "out buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32", "i32"],
+                "args": [
+                    {"param": 1}, {"param": 2},
+                    {"scratch": "kv_a_bf16"}, {"scratch": "k_rope_bf16"},
+                    {"i32": kv_start}, {"param": 11 + c}, {"param": 9}, {"param": 10},
+                ],
+            },
+            {
+                "entry": "extern:cublaslt_bf16_tn",
+                "when": {"var": "tokens", "min": MLA_UNABS_MIN_TOKENS},
+                "params": ["in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "i32"],
+                "args": [
+                    {"scratch": "kv_a_bf16"}, {"param": 4}, {"scratch": "kv_decomp"},
+                    {"param": 11 + c}, {"i32": 8192}, {"i32": 512},
+                ],
+            },
+            {
+                "module": "mla_ops",
+                "entry": "mla_mha_prefill_bf16_chunk",
+                "grid": [_ceil_div("tokens", 64), _ceil_div(kv_len_c, MLA_KV_CHUNK), 32],
+                "block": [128, 1, 1],
+                "shared_mem": 40960,
+                "when": {"var": "tokens", "min": MLA_UNABS_MIN_TOKENS},
+                "params": [
+                    "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>",
+                    "in buffer<i64>", "in buffer<bf16>",
+                    f"{acc_dir} buffer<f32>", f"{acc_dir} buffer<f32>",
+                    "out buffer<bf16>",
+                    "i32", "i32", "i32", "i32",
+                ],
+                "args": [
+                    {"param": 0}, {"scratch": "kv_decomp"}, {"scratch": "k_rope_bf16"},
+                    {"param": 3}, {"param": 5},
+                    {"scratch": "o_acc"}, {"scratch": "ml_acc"},
+                    {"param": 6},
+                    {"param": 7}, {"i32": kv_start}, {"param": 11 + c}, {"param": 8},
+                ],
+            },
+        ])
+    mb.op(
+        "mla_prefill_unabs",
+        [
+            "inout buffer<bf16>",  # 0: mla_q_proj [tokens, 32, 192]
+            "in state",            # 1: kv
+            "in buffer<i32>",      # 2: block_table
+            "in buffer<i64>",      # 3: positions
+            "in buffer<bf16>",     # 4: l{L}.mla.kv_b_w [8192, 512]
+            "in buffer<bf16>",     # 5: mla_g_raw [tokens, 32]
+            "out buffer<bf16>",    # 6: mla_attn_h [tokens, 32, 128]
+            "i32",                 # 7: tokens
+            "i32",                 # 8: ctx
+            "i32",                 # 9: mla_idx
+            "i32",                 # 10: max_blocks
+        ] + ["i32"] * num_kv_chunks,
+        mla_unabs_launches,
+        scratch={
+            "kv_a_bf16": {"dtype": "bf16", "shape": [MLA_KV_CHUNK, 512]},
+            "k_rope_bf16": {"dtype": "bf16", "shape": [MLA_KV_CHUNK, 64]},
+            "kv_decomp": {"dtype": "bf16", "shape": [MLA_KV_CHUNK, 8192]},
+            "o_acc": {"dtype": "f32", "shape": [32, "tokens", 128]},
+            "ml_acc": {"dtype": "f32", "shape": [32, "tokens", 2]},
+        },
     )
     mb.op("mla_attn_split_tokens", mla_split_params, _mla_split_r1_launches(mla_buckets_r1))
     mb.op("mla_attn_split_seqs", mla_split_params, _mla_split_r1_launches(mla_buckets_r1))
@@ -1529,6 +1636,15 @@ def build_manifest(
 
                 call(calls, f"{lp}.mla.v_up_gate", "mla_v_up_gate_tokens",
                      [_b("mla_o_lat"), _b(f"{lp}.mla.kv_b_w"), _b("mla_g_raw"), _b("mla_attn_h"), _v("tokens")])
+                if mode == "prefill":
+                    kv_chunk_args = [
+                        {"expr": _clamp("ctx", c * MLA_KV_CHUNK, MLA_KV_CHUNK)}
+                        for c in range(num_kv_chunks)
+                    ]
+                    call(calls, f"{lp}.mla.prefill_unabs", "mla_prefill_unabs",
+                         [_b("mla_q_proj"), _s("kv"), _b("block_table"), _b("positions"),
+                          _b(f"{lp}.mla.kv_b_w"), _b("mla_g_raw"), _b("mla_attn_h"),
+                          _v("tokens"), _v("ctx"), _i32(lm), _i32(max_blocks)] + kv_chunk_args)
                 emit_fp8_mm(calls, f"{lp}.mla.dense", "tokens", "mla_attn_h", f"{lp}.mla.o_w", f"{lp}.mla.o_s", "attn_out", H, 4096)
 
             # Residual add + post_attention_layernorm
@@ -1645,7 +1761,7 @@ def build_manifest(
     call(prefill_calls, "mtp.pre_save", "mtp_prefill_save_carry",
          [_b("h_final"), _s("mtp_carry"), _b("mtp_lines"), _v("tokens")])
     emit_mtp_kv_only(prefill_calls, "mtp.pre_kv", "tokens")
-    mb.program("prefill", prefill_calls, batch={"groups": 1, "rows": "tokens"})
+    mb.program("prefill", prefill_calls, batch={"groups": 1, "rows": "tokens", "context": "ctx"})
 
     # Program 2: decode (groups = max_seqs, rows = 1, CUDA Graph)
     decode_calls: list[dict[str, Any]] = []

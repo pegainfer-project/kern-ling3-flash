@@ -957,6 +957,208 @@ def test_mla_proj_v2_bit_exact():
         assert (vb.view(torch.int16) != vv.view(torch.int16)).sum().item() == 0, f"mla_v_up_gate_v2 rows={rows}"
 
 
+def _dequant_mla_paged_kv_f32(kv_cache: torch.Tensor, block_table_1d: torch.Tensor, mla_idx: int, ctx: int):
+    """Exact FP32 dequantization of paged FP8 MLA KV cache for seq 0, tokens [0..ctx)."""
+    raw = kv_cache.view(-1, 8, 16, 672)
+    pages = block_table_1d[: _cdiv(ctx, 16)].long()
+    # [npages, 16, 672] -> [ctx, 672]
+    slots = raw[pages, mla_idx, :, :].reshape(-1, 672)[:ctx].contiguous()
+    c_fp8 = slots[:, :512].contiguous().view(torch.float8_e4m3fn).float().view(ctx, 4, 128)
+    scales = slots[:, 640:656].contiguous().view(torch.float32).view(ctx, 4, 1)
+    c_kv_f32 = (c_fp8 * scales).reshape(ctx, 512)
+    k_rope_bf16 = slots[:, 512:640].contiguous().view(torch.bfloat16).view(ctx, 64)
+    return c_kv_f32, k_rope_bf16
+
+
+def _ref_mla_absorbed_from_kv_f32(
+    q_proj: torch.Tensor,
+    c_kv_f32: torch.Tensor,
+    k_rope_f32: torch.Tensor,
+    kv_b_w: torch.Tensor,
+    g_raw: torch.Tensor,
+    positions: torch.Tensor,
+) -> torch.Tensor:
+    """Exact FP32 absorbed MLA reference from dequantized FP8 KV cache."""
+    T = q_proj.shape[0]
+    ctx = c_kv_f32.shape[0]
+    H, d_nope, d_rope, d_v, lat = 32, 128, 64, 128, 512
+    q = q_proj.float().view(T, H, 192)
+    q_nope, q_rope = q[..., :d_nope], q[..., d_nope:]
+
+    freqs = 1.0 / (6000000.0 ** (torch.arange(0, d_rope, 2, device=q.device, dtype=torch.float64) / d_rope))
+    angles = positions.double()[:, None] * freqs[None, :]
+    cos = torch.cos(angles).float()[:, None, :]
+    sin = torch.sin(angles).float()[:, None, :]
+    qr = torch.cat(
+        [q_rope[..., 0::2] * cos - q_rope[..., 1::2] * sin,
+         q_rope[..., 1::2] * cos + q_rope[..., 0::2] * sin],
+        dim=-1,
+    )  # [T, H, 64]
+
+    wb = kv_b_w.float().view(H, 256, lat)
+    w_uk = wb[:, :d_nope, :]  # [H, 128, 512]
+    w_uv = wb[:, d_nope:, :]  # [H, 128, 512]
+    # Absorbed query: q_abs_nope [H, T, 512] = q_nope @ w_uk
+    q_abs_nope = torch.einsum("thd,hdl->htl", q_nope, w_uk)
+    qr_h = qr.transpose(0, 1).contiguous()  # [H, T, 64]
+
+    j_idx = torch.arange(ctx, device=q.device, dtype=torch.int64)[None, :]  # [1, ctx]
+    causal_invalid = j_idx > positions[:, None]  # [T, ctx]
+    scale = 192.0 ** -0.5
+
+    out_h = torch.empty(H, T, d_v, device=q.device, dtype=torch.float32)
+    for h0 in range(0, H, 8):
+        h1 = h0 + 8
+        scores = (
+            torch.matmul(q_abs_nope[h0:h1], c_kv_f32.T) +
+            torch.matmul(qr_h[h0:h1], k_rope_f32.T)
+        ) * scale
+        scores = scores.masked_fill(causal_invalid[None, :, :], float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        o_lat = torch.matmul(probs, c_kv_f32)  # [8, T, 512]
+        out_h[h0:h1] = torch.einsum("htl,hdl->htd", o_lat, w_uv[h0:h1])
+
+    out = out_h.transpose(0, 1) * torch.sigmoid(g_raw.float())[:, :, None]
+    return out
+
+
+def test_mla_unabs_rope_and_gather_bit_exact():
+    torch.manual_seed(2031)
+    # 1) mla_q_rope_unabs_bf16 bit-exact with mla_q_rope_bf16_v2 and preserves q_nope
+    for rows in (1, 17, 256, 300):
+        q_orig = torch.randn(rows, 32, 192, device="cuda", dtype=torch.bfloat16) * 0.5
+        q_mut = q_orig.clone()
+        positions = torch.randint(0, 120000, (rows,), device="cuda", dtype=torch.int64)
+        q_abs = torch.zeros(rows, 32, 576, device="cuda", dtype=torch.bfloat16)
+
+        launch("mla_ops", "mla_q_rope_bf16_v2", (rows, 1, 1), (256, 1, 1),
+               [q_orig, positions, q_abs, ("i32", rows)])
+        launch("mla_ops", "mla_q_rope_unabs_bf16", (rows, 1, 1), (256, 1, 1),
+               [q_mut, positions, ("i32", rows)])
+
+        assert (q_mut[:, :, :128].view(torch.int16) != q_orig[:, :, :128].view(torch.int16)).sum().item() == 0
+        assert (q_mut[:, :, 128:].view(torch.int16) != q_abs[:, :, 512:].view(torch.int16)).sum().item() == 0
+
+    # 2) mla_kv_gather_dequant across non-contiguous pages and non-multiple-of-4/16 slices
+    mla_idx = 4
+    ctx = 600
+    max_pages = 64
+    max_blocks = 64
+    kv_cache = torch.zeros(max_pages * 16 * 5376, device="cuda", dtype=torch.uint8)
+    npages = _cdiv(ctx, 16)
+    perm = torch.randperm(max_pages, dtype=torch.int32)[:npages]
+    block_table = torch.zeros(1, max_blocks, device="cuda", dtype=torch.int32)
+    block_table[0, :npages] = perm.cuda()
+    kv_norm_w = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+    kv_a_in = torch.randn(ctx, 576, device="cuda", dtype=torch.bfloat16) * 0.6
+    pos_all = torch.arange(ctx, device="cuda", dtype=torch.int64)
+    pages_list = perm.tolist()
+    slots = torch.tensor([pages_list[i // 16] * 16 + (i % 16) for i in range(ctx)], device="cuda", dtype=torch.int64)
+    launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (ctx, 1, 1), (256, 1, 1),
+           [kv_a_in, kv_norm_w, pos_all, slots, kv_cache, ("i32", ctx), ("i32", mla_idx), ("f32", 1e-6)])
+
+    ref_c_f32, ref_kr_bf16 = _dequant_mla_paged_kv_f32(kv_cache, block_table[0], mla_idx, ctx)
+    ref_c_bf16 = ref_c_f32.to(torch.bfloat16)
+    for kv_start, kv_len in [(0, 37), (19, 131), (256, 300), (512, 88)]:
+        out_c = torch.full((kv_len, 512), float("nan"), device="cuda", dtype=torch.bfloat16)
+        out_kr = torch.full((kv_len, 64), float("nan"), device="cuda", dtype=torch.bfloat16)
+        launch("mla_ops", "mla_kv_gather_dequant", (_cdiv(kv_len, 4), 1, 1), (128, 1, 1),
+               [kv_cache, block_table, out_c, out_kr,
+                ("i32", kv_start), ("i32", kv_len), ("i32", mla_idx), ("i32", max_blocks)])
+        assert (out_kr.view(torch.int16) != ref_kr_bf16[kv_start:kv_start + kv_len].view(torch.int16)).sum().item() == 0
+        assert (out_c.view(torch.int16) != ref_c_bf16[kv_start:kv_start + kv_len].view(torch.int16)).sum().item() == 0
+
+
+@pytest.mark.parametrize(
+    "tokens,kv_prefix,kv_chunk",
+    [
+        (300, 0, 8192),       # single chunk, kv_prefix=0, non-multiple of 128 & 64
+        (300, 0, 128),        # multi-chunk (3 chunks: 128, 128, 44) straddling with kv_prefix=0
+        (300, 8500, 8192),    # non-multiple-of-64/16 prefix straddling 8K chunk (8192 + 608)
+        (300, 16384, 8192),   # large prefix, 3 chunks (8192 + 8192 + 300)
+        (300, 16384, 24576),  # large prefix, 1 chunk at production KV_CHUNK=24576
+        (300, 24500, 24576),  # query window straddles production 24K boundary (rows <24576 finalize early!)
+    ],
+)
+def test_mla_unabs_chunked_prefill_exact(tokens: int, kv_prefix: int, kv_chunk: int):
+    torch.manual_seed(2040 + tokens + kv_prefix + kv_chunk)
+    ctx = kv_prefix + tokens
+    mla_idx = 2
+    npages = _cdiv(ctx, 16)
+    max_pages = npages + 16
+    max_blocks = max(npages, 16)
+
+    # Populate paged FP8 KV cache with shuffled non-contiguous pages
+    kv_cache = torch.zeros(max_pages * 16 * 5376, device="cuda", dtype=torch.uint8)
+    perm = torch.randperm(max_pages, dtype=torch.int32)[:npages]
+    block_table = torch.zeros(1, max_blocks, device="cuda", dtype=torch.int32)
+    block_table[0, :npages] = perm.cuda()
+    pages_list = perm.tolist()
+
+    kv_norm_w = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+    kv_b_w = torch.randn(32 * 256, 512, device="cuda", dtype=torch.bfloat16) * (512.0 ** -0.5)
+    kv_a_all = torch.randn(ctx, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+    pos_all = torch.arange(ctx, device="cuda", dtype=torch.int64)
+    slots_all = torch.tensor([pages_list[i // 16] * 16 + (i % 16) for i in range(ctx)], device="cuda", dtype=torch.int64)
+
+    launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (ctx, 1, 1), (256, 1, 1),
+           [kv_a_all, kv_norm_w, pos_all, slots_all, kv_cache, ("i32", ctx), ("i32", mla_idx), ("f32", 1e-6)])
+
+    q_proj = torch.randn(tokens, 32 * 192, device="cuda", dtype=torch.bfloat16) * 0.4
+    g_raw = torch.randn(tokens, 32, device="cuda", dtype=torch.bfloat16) * 0.8
+    positions = torch.arange(kv_prefix, ctx, device="cuda", dtype=torch.int64)
+
+    # Exact FP32 absorbed reference from dequantized paged FP8 KV cache
+    c_kv_f32, k_rope_bf16 = _dequant_mla_paged_kv_f32(kv_cache, block_table[0], mla_idx, ctx)
+    ref_f32 = _ref_mla_absorbed_from_kv_f32(q_proj, c_kv_f32, k_rope_bf16.float(), kv_b_w, g_raw, positions)
+
+    # Run full unabsorbed chunked-KV pipeline (with NaN-filled scratch/output to catch uninit accesses)
+    q_rot = q_proj.clone()
+    launch("mla_ops", "mla_q_rope_unabs_bf16", (tokens, 1, 1), (256, 1, 1),
+           [q_rot, positions, ("i32", tokens)])
+
+    kv_a_buf = torch.full((kv_chunk, 512), float("nan"), device="cuda", dtype=torch.bfloat16)
+    k_rope_buf = torch.full((kv_chunk, 64), float("nan"), device="cuda", dtype=torch.bfloat16)
+    o_acc = torch.full((32, tokens, 128), float("nan"), device="cuda", dtype=torch.float32)
+    ml_acc = torch.full((32, tokens, 2), float("nan"), device="cuda", dtype=torch.float32)
+    out = torch.full((tokens, 32, 128), float("nan"), device="cuda", dtype=torch.bfloat16)
+
+    num_chunks = _cdiv(ctx, kv_chunk)
+    for c in range(num_chunks):
+        kv_start = c * kv_chunk
+        kv_len_c = min(kv_chunk, ctx - kv_start)
+        launch("mla_ops", "mla_kv_gather_dequant", (_cdiv(kv_len_c, 4), 1, 1), (128, 1, 1),
+               [kv_cache, block_table, kv_a_buf, k_rope_buf,
+                ("i32", kv_start), ("i32", kv_len_c), ("i32", mla_idx), ("i32", max_blocks)])
+        # BF16 kv_b_proj decompression matching extern:cublaslt_bf16_tn
+        kv_decomp = torch.matmul(kv_a_buf[:kv_len_c], kv_b_w.T).contiguous()
+        launch("mla_ops", "mla_mha_prefill_bf16_chunk", (_cdiv(tokens, 64), 1, 32), (128, 1, 1),
+               [q_rot, kv_decomp, k_rope_buf, positions, g_raw, o_acc, ml_acc, out,
+                ("i32", tokens), ("i32", kv_start), ("i32", kv_len_c), ("i32", ctx)],
+               smem=40960)
+
+    assert torch.isnan(out).sum().item() == 0, f"NaN in output for tokens={tokens}, kv_prefix={kv_prefix}, chunk={kv_chunk}"
+    out_f32 = out.float()
+    diff = (out_f32 - ref_f32).abs()
+    max_abs = diff.max().item()
+    rel_l2 = (diff.pow(2).sum().sqrt() / ref_f32.pow(2).sum().sqrt().clamp_min(1e-12)).item()
+    cos = F.cosine_similarity(out_f32.flatten(), ref_f32.flatten(), dim=0).item()
+    # Pure BF16 quantization of (c_kv -> kv_decomp -> P -> out) has an irreducible
+    # rel_l2 floor of ~0.0030 at kv_prefix=0 (single-token causal rows don't average out V
+    # rounding) and ~0.0017-0.0022 at long prefixes (vs ref_f32.to(bf16) floor ~0.0017).
+    rel_lim = 3.5e-3 if kv_prefix == 0 else 2.5e-3
+    assert max_abs < 2e-2 and rel_l2 < rel_lim and cos > 0.99999, (
+        f"unabs mismatch (T={tokens}, kv_prefix={kv_prefix}, chunk={kv_chunk}): "
+        f"max_abs={max_abs:.5f}, rel_l2={rel_l2:.6f}, cos={cos:.6f}"
+    )
+
+    if kv_prefix == 0 and kv_chunk == 8192:
+        # Also verify against pure unquantized FP32 _ref_mla
+        ref_unquant = _ref_mla(q_proj, kv_a_all, kv_norm_w, kv_b_w, g_raw, positions)
+        cos_uq = F.cosine_similarity(out_f32.flatten(), ref_unquant.float().flatten(), dim=0).item()
+        assert cos_uq > 0.998, f"unabs vs pure FP32 _ref_mla cosine too low: {cos_uq}"
+
+
 # ============================================================================
 # 5. moe_mxfp4.cu: Route + Bucket + MXFP4 Gate/Up Clamped SwiGLU + Down + Combine
 # ============================================================================

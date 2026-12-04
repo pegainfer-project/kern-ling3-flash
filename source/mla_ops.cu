@@ -4035,3 +4035,649 @@ extern "C" __global__ __launch_bounds__(256, 4) void mla_v_up_gate_tc(
   }
   mla_pdl_launch_dependents();
 }
+
+// ============================================================================
+// 10. Unabsorbed Chunked-KV BF16 MLA Prefill (tokens >= 256, SM121 warp MMA):
+//     - mla_q_rope_unabs_bf16: in-place interleaved RoPE on q_proj[:, 32, 128..191]
+//       bit-exact with mla_q_rope_bf16_v2.
+//     - mla_kv_gather_dequant: gather & FP8->BF16 dequant paged KV chunk ->
+//       contiguous kv_a_bf16 [kv_len_c, 512] + k_rope_bf16 [kv_len_c, 64].
+//     - mla_mha_prefill_bf16_chunk: FlashAttention-2 SM121 warp MMA (d_qk=192, d_v=128)
+//       with CTA_TILE_Q=64, CTA_TILE_KV=64, 4 warps (128 threads, 2 CTAs/SM = 8 warps/SM),
+//       fused k_nope + k_rope SMEM loads (zero concat_k buffer!), Q resident in 48 regs/thread
+//       (zero Q ldmatrix!), 40 KB K/V ping-pong cp.async SMEM, exact causal mask, online
+//       chunk merge, and fused sigmoid head-gate finalization.
+// ============================================================================
+
+__device__ __forceinline__ void mla_cp_async_16(uint32_t smem_addr, const void* gmem_ptr) {
+  asm volatile(
+      "cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n"
+      :: "r"(smem_addr), "l"(gmem_ptr)
+      : "memory");
+}
+
+__device__ __forceinline__ void mla_cp_async_16_zfill(
+    uint32_t smem_addr, const void* gmem_ptr, bool valid) {
+  const int src_bytes = valid ? 16 : 0;
+  asm volatile(
+      "cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
+      :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
+      : "memory");
+}
+
+__device__ __forceinline__ void mla_cp_async_16_nofill(
+    uint32_t smem_addr, const void* gmem_ptr, bool valid) {
+  asm volatile(
+      "{\n"
+      " .reg .pred p;\n"
+      " setp.ne.b32 p, %0, 0;\n"
+      " @p cp.async.cg.shared.global.L2::128B [%1], [%2], 16;\n"
+      "}\n"
+      :: "r"((int)valid), "r"(smem_addr), "l"(gmem_ptr)
+      : "memory");
+}
+
+__device__ __forceinline__ void mla_cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void mla_cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+// In-place interleaved RoPE on q_proj [rows, 32, 192] slice [128..191] -> [re_0..31 | im_0..31].
+// Bit-exact with mla_q_rope_bf16_v2. Grid: [rows, 1, 1], Block: [256, 1, 1].
+extern "C" __global__ __launch_bounds__(256, 4) void mla_q_rope_unabs_bf16(
+    bf16* __restrict__ q_proj,               // [rows, 32, 192] (mutated in-place on 128..191)
+    const long long* __restrict__ positions, // [rows]
+    int rows) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+
+  __shared__ float s_cos[32];
+  __shared__ float s_sin[32];
+
+  mla_pdl_wait();
+
+  if (wid == 0) {
+    const double pos = static_cast<double>(positions[row]);
+    const double angle = pos * kMlaInvFreq[lane];
+    double sd, cd;
+    sincos(angle, &sd, &cd);
+    s_cos[lane] = static_cast<float>(cd);
+    s_sin[lane] = static_cast<float>(sd);
+  }
+  __syncthreads();
+
+  const float c = s_cos[lane];
+  const float s = s_sin[lane];
+  bf16* row_base = q_proj + (long long)row * (MLA_H * MLA_QK) + MLA_NOPE;
+
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int h = wid + j * 8;
+    bf16* ptr = row_base + (long long)h * MLA_QK;
+    const uint32_t pair = reinterpret_cast<const uint32_t*>(ptr)[lane];
+    const float re = mla_bf16_lo_to_f32(pair);
+    const float im = mla_bf16_hi_to_f32(pair);
+    const bf16 out_re = __float2bfloat16_rn(re * c - im * s);
+    const bf16 out_im = __float2bfloat16_rn(im * c + re * s);
+    __syncwarp();
+    ptr[lane] = out_re;
+    ptr[32 + lane] = out_im;
+  }
+  mla_pdl_launch_dependents();
+}
+
+// Gather & dequantize a paged FP8 KV chunk [kv_start .. kv_start + kv_len_c) into contiguous
+// BF16 buffers: kv_a_bf16 [kv_len_c, 512] and k_rope_bf16 [kv_len_c, 64].
+// Grid: [ceil_div(kv_len_c, 4), 1, 1], Block: [128, 1, 1] (1 warp per token).
+extern "C" __global__ __launch_bounds__(128, 4) void mla_kv_gather_dequant(
+    const void* __restrict__ kv_cache,
+    const int* __restrict__ block_table, // [seqs, max_blocks] (seq 0)
+    bf16* __restrict__ kv_a_bf16,        // [kv_len_c, 512]
+    bf16* __restrict__ k_rope_bf16,      // [kv_len_c, 64]
+    int kv_start,
+    int kv_len_c,
+    int mla_idx,
+    int max_blocks) {
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;   // 0..3
+  const int lane = tid & 31;  // 0..31
+  const int local_t = blockIdx.x * 4 + wid;
+  if (local_t >= kv_len_c) return;
+
+  const int abs_t = kv_start + local_t;
+  const int page = block_table[abs_t >> 4];
+  const int off = abs_t & 15;
+  const char* tslot = mla_page_ptr(kv_cache, page, mla_idx) +
+                      (long long)off * MLA_SLOT_BYTES;
+
+  const float4 sc4 = *reinterpret_cast<const float4*>(tslot + 640);
+  const int grp = lane >> 3;  // 0..3 (8 lanes x 16 FP8 = 128 elems per group)
+  const float sc = (grp == 0) ? sc4.x : (grp == 1) ? sc4.y : (grp == 2) ? sc4.z : sc4.w;
+  const uint4 raw = *reinterpret_cast<const uint4*>(tslot + lane * 16);
+  uint4 out0, out1;
+  mla_dequant_fp8x16_to_bf16_u4(raw, sc, out0, out1);
+
+  uint4* dst_lat = reinterpret_cast<uint4*>(kv_a_bf16 + (long long)local_t * MLA_LAT);
+  dst_lat[lane * 2 + 0] = out0;
+  dst_lat[lane * 2 + 1] = out1;
+
+  if (lane < 8) {
+    reinterpret_cast<uint4*>(k_rope_bf16 + (long long)local_t * MLA_ROPE)[lane] =
+        *reinterpret_cast<const uint4*>(tslot + 512 + lane * 16);
+  }
+}
+
+// Shared online softmax + P packing helper for 16 Q rows (2 rows per thread: lo, hi) x 64 KV cols.
+// Overwrites s_acc in-place (zero extra register pressure), overlaps MUFU ex2 with FMA o_acc rescale,
+// uses separate lo/hi rescale-skip predicates, and balanced tree row-sum reduction.
+__device__ __forceinline__ void mla_unabs_softmax_64(
+    float s_acc[8][4],
+    float o_acc[16][4],
+    float& m_lo, float& l_lo,
+    float& m_hi, float& l_hi,
+    uint32_t p_bf16[4][4],
+    int kv_tile, int kv_start, int kv_len_c,
+    int pos_min_warp, int pos_lo, int pos_hi, int tq) {
+  float alpha_lo = 1.0f;
+  float alpha_hi = 1.0f;
+
+  if (kv_tile + 64 <= kv_len_c && kv_start + kv_tile + 63 <= pos_min_warp) {
+    // Unmasked fast path: all 64 KV columns valid for every row in this warp.
+    float rmax_lo = fmaxf(
+        fmaxf(fmaxf(fmaxf(s_acc[0][0], s_acc[0][1]), fmaxf(s_acc[1][0], s_acc[1][1])),
+              fmaxf(fmaxf(s_acc[2][0], s_acc[2][1]), fmaxf(s_acc[3][0], s_acc[3][1]))),
+        fmaxf(fmaxf(fmaxf(s_acc[4][0], s_acc[4][1]), fmaxf(s_acc[5][0], s_acc[5][1])),
+              fmaxf(fmaxf(s_acc[6][0], s_acc[6][1]), fmaxf(s_acc[7][0], s_acc[7][1]))));
+    float rmax_hi = fmaxf(
+        fmaxf(fmaxf(fmaxf(s_acc[0][2], s_acc[0][3]), fmaxf(s_acc[1][2], s_acc[1][3])),
+              fmaxf(fmaxf(s_acc[2][2], s_acc[2][3]), fmaxf(s_acc[3][2], s_acc[3][3]))),
+        fmaxf(fmaxf(fmaxf(s_acc[4][2], s_acc[4][3]), fmaxf(s_acc[5][2], s_acc[5][3])),
+              fmaxf(fmaxf(s_acc[6][2], s_acc[6][3]), fmaxf(s_acc[7][2], s_acc[7][3]))));
+    rmax_lo = fmaxf(rmax_lo, __shfl_xor_sync(0xffffffffu, rmax_lo, 1));
+    rmax_lo = fmaxf(rmax_lo, __shfl_xor_sync(0xffffffffu, rmax_lo, 2));
+    rmax_hi = fmaxf(rmax_hi, __shfl_xor_sync(0xffffffffu, rmax_hi, 1));
+    rmax_hi = fmaxf(rmax_hi, __shfl_xor_sync(0xffffffffu, rmax_hi, 2));
+
+    const float rmax_lo_s = rmax_lo * MLA_SCALE_LOG2E;
+    const float rmax_hi_s = rmax_hi * MLA_SCALE_LOG2E;
+    float m_lo_new = m_lo;
+    if (rmax_lo_s > m_lo) {
+      alpha_lo = (m_lo == -__builtin_inff()) ? 0.0f : mla_fast_exp2(m_lo - rmax_lo_s);
+      m_lo_new = rmax_lo_s;
+    }
+    float m_hi_new = m_hi;
+    if (rmax_hi_s > m_hi) {
+      alpha_hi = (m_hi == -__builtin_inff()) ? 0.0f : mla_fast_exp2(m_hi - rmax_hi_s);
+      m_hi_new = rmax_hi_s;
+    }
+
+    // Issue all 32 ex2.approx back-to-back into s_acc in-place (zero extra regs).
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      s_acc[nt][0] = mla_fast_exp2(fmaf(s_acc[nt][0], MLA_SCALE_LOG2E, -m_lo_new));
+      s_acc[nt][1] = mla_fast_exp2(fmaf(s_acc[nt][1], MLA_SCALE_LOG2E, -m_lo_new));
+      s_acc[nt][2] = mla_fast_exp2(fmaf(s_acc[nt][2], MLA_SCALE_LOG2E, -m_hi_new));
+      s_acc[nt][3] = mla_fast_exp2(fmaf(s_acc[nt][3], MLA_SCALE_LOG2E, -m_hi_new));
+    }
+
+    // Overlap FMA o_acc rescale with MUFU ex2 latency; check lo & hi independently!
+    if (!__all_sync(0xffffffffu, alpha_lo == 1.0f)) {
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        o_acc[nt][0] *= alpha_lo;
+        o_acc[nt][1] *= alpha_lo;
+      }
+    }
+    if (!__all_sync(0xffffffffu, alpha_hi == 1.0f)) {
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        o_acc[nt][2] *= alpha_hi;
+        o_acc[nt][3] *= alpha_hi;
+      }
+    }
+
+    // Balanced tree reduction for row sums.
+    float psum_lo =
+        ((s_acc[0][0] + s_acc[0][1]) + (s_acc[1][0] + s_acc[1][1])) +
+        ((s_acc[2][0] + s_acc[2][1]) + (s_acc[3][0] + s_acc[3][1])) +
+        ((s_acc[4][0] + s_acc[4][1]) + (s_acc[5][0] + s_acc[5][1])) +
+        ((s_acc[6][0] + s_acc[6][1]) + (s_acc[7][0] + s_acc[7][1]));
+    float psum_hi =
+        ((s_acc[0][2] + s_acc[0][3]) + (s_acc[1][2] + s_acc[1][3])) +
+        ((s_acc[2][2] + s_acc[2][3]) + (s_acc[3][2] + s_acc[3][3])) +
+        ((s_acc[4][2] + s_acc[4][3]) + (s_acc[5][2] + s_acc[5][3])) +
+        ((s_acc[6][2] + s_acc[6][3]) + (s_acc[7][2] + s_acc[7][3]));
+    psum_lo += __shfl_xor_sync(0xffffffffu, psum_lo, 1);
+    psum_lo += __shfl_xor_sync(0xffffffffu, psum_lo, 2);
+    psum_hi += __shfl_xor_sync(0xffffffffu, psum_hi, 1);
+    psum_hi += __shfl_xor_sync(0xffffffffu, psum_hi, 2);
+    l_lo = fmaf(l_lo, alpha_lo, psum_lo);
+    l_hi = fmaf(l_hi, alpha_hi, psum_hi);
+    m_lo = m_lo_new;
+    m_hi = m_hi_new;
+  } else {
+    // Exact causal / boundary masked path.
+    const int k_lim_lo = min(kv_len_c, pos_lo - kv_start + 1);
+    const int k_lim_hi = min(kv_len_c, pos_hi - kv_start + 1);
+    const int j_base = kv_tile + 2 * tq;
+
+    float rmax_lo = -__builtin_inff();
+    float rmax_hi = -__builtin_inff();
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int j0 = j_base + nt * 8;
+      if (j0 < k_lim_lo) rmax_lo = fmaxf(rmax_lo, s_acc[nt][0]);
+      if (j0 + 1 < k_lim_lo) rmax_lo = fmaxf(rmax_lo, s_acc[nt][1]);
+      if (j0 < k_lim_hi) rmax_hi = fmaxf(rmax_hi, s_acc[nt][2]);
+      if (j0 + 1 < k_lim_hi) rmax_hi = fmaxf(rmax_hi, s_acc[nt][3]);
+    }
+    rmax_lo = fmaxf(rmax_lo, __shfl_xor_sync(0xffffffffu, rmax_lo, 1));
+    rmax_lo = fmaxf(rmax_lo, __shfl_xor_sync(0xffffffffu, rmax_lo, 2));
+    rmax_hi = fmaxf(rmax_hi, __shfl_xor_sync(0xffffffffu, rmax_hi, 1));
+    rmax_hi = fmaxf(rmax_hi, __shfl_xor_sync(0xffffffffu, rmax_hi, 2));
+
+    float psum_lo = 0.0f;
+    float psum_hi = 0.0f;
+    float m_lo_new = m_lo;
+    float m_hi_new = m_hi;
+    const bool valid_lo = (rmax_lo > -__builtin_inff());
+    const bool valid_hi = (rmax_hi > -__builtin_inff());
+
+    if (valid_lo) {
+      const float rmax_lo_s = rmax_lo * MLA_SCALE_LOG2E;
+      if (rmax_lo_s > m_lo) {
+        alpha_lo = (m_lo == -__builtin_inff()) ? 0.0f : mla_fast_exp2(m_lo - rmax_lo_s);
+        m_lo_new = rmax_lo_s;
+      }
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const int j0 = j_base + nt * 8;
+        const float p0 = (j0 < k_lim_lo) ? mla_fast_exp2(fmaf(s_acc[nt][0], MLA_SCALE_LOG2E, -m_lo_new)) : 0.0f;
+        const float p1 = (j0 + 1 < k_lim_lo) ? mla_fast_exp2(fmaf(s_acc[nt][1], MLA_SCALE_LOG2E, -m_lo_new)) : 0.0f;
+        s_acc[nt][0] = p0; s_acc[nt][1] = p1;
+        psum_lo += p0 + p1;
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) { s_acc[nt][0] = 0.0f; s_acc[nt][1] = 0.0f; }
+    }
+
+    if (valid_hi) {
+      const float rmax_hi_s = rmax_hi * MLA_SCALE_LOG2E;
+      if (rmax_hi_s > m_hi) {
+        alpha_hi = (m_hi == -__builtin_inff()) ? 0.0f : mla_fast_exp2(m_hi - rmax_hi_s);
+        m_hi_new = rmax_hi_s;
+      }
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const int j0 = j_base + nt * 8;
+        const float p2 = (j0 < k_lim_hi) ? mla_fast_exp2(fmaf(s_acc[nt][2], MLA_SCALE_LOG2E, -m_hi_new)) : 0.0f;
+        const float p3 = (j0 + 1 < k_lim_hi) ? mla_fast_exp2(fmaf(s_acc[nt][3], MLA_SCALE_LOG2E, -m_hi_new)) : 0.0f;
+        s_acc[nt][2] = p2; s_acc[nt][3] = p3;
+        psum_hi += p2 + p3;
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) { s_acc[nt][2] = 0.0f; s_acc[nt][3] = 0.0f; }
+    }
+
+    // Warp-convergent quad reductions (all 32 lanes participate!).
+    psum_lo += __shfl_xor_sync(0xffffffffu, psum_lo, 1);
+    psum_lo += __shfl_xor_sync(0xffffffffu, psum_lo, 2);
+    psum_hi += __shfl_xor_sync(0xffffffffu, psum_hi, 1);
+    psum_hi += __shfl_xor_sync(0xffffffffu, psum_hi, 2);
+    if (valid_lo) {
+      l_lo = fmaf(l_lo, alpha_lo, psum_lo);
+      m_lo = m_lo_new;
+    }
+    if (valid_hi) {
+      l_hi = fmaf(l_hi, alpha_hi, psum_hi);
+      m_hi = m_hi_new;
+    }
+
+    if (!__all_sync(0xffffffffu, alpha_lo == 1.0f)) {
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        o_acc[nt][0] *= alpha_lo;
+        o_acc[nt][1] *= alpha_lo;
+      }
+    }
+    if (!__all_sync(0xffffffffu, alpha_hi == 1.0f)) {
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        o_acc[nt][2] *= alpha_hi;
+        o_acc[nt][3] *= alpha_hi;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int kv16 = 0; kv16 < 4; ++kv16) {
+    p_bf16[kv16][0] = mla_pack_f2_bf16x2(s_acc[2 * kv16 + 0][0], s_acc[2 * kv16 + 0][1]);
+    p_bf16[kv16][1] = mla_pack_f2_bf16x2(s_acc[2 * kv16 + 0][2], s_acc[2 * kv16 + 0][3]);
+    p_bf16[kv16][2] = mla_pack_f2_bf16x2(s_acc[2 * kv16 + 1][0], s_acc[2 * kv16 + 1][1]);
+    p_bf16[kv16][3] = mla_pack_f2_bf16x2(s_acc[2 * kv16 + 1][2], s_acc[2 * kv16 + 1][3]);
+  }
+}
+
+// Epilogue helper: per-row either finalize (o / l * sigmoid(g) -> BF16 out) or save (o_acc, m, l).
+__device__ __forceinline__ void mla_unabs_epilogue_row(
+    float o_acc[16][4], int idx_offset,
+    float m_val, float l_val,
+    int r, int pos_r, int h, int tokens,
+    int kv_start, int kv_len_c, bool is_last, int tq,
+    const bf16* __restrict__ g_raw,
+    float* __restrict__ o_acc_buf,
+    float* __restrict__ ml_acc_buf,
+    bf16* __restrict__ out) {
+  if (r >= tokens || pos_r < kv_start) return;
+  const int col_base = 2 * tq;
+  if (is_last || pos_r < kv_start + kv_len_c) {
+    const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    const float g = __bfloat162float(g_raw[(long long)r * MLA_H + h]);
+    const float scale = inv_l / (1.0f + expf(-g));
+    bf16* dst = out + ((long long)r * MLA_H + h) * MLA_V + col_base;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+      *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) =
+          __floats2bfloat162_rn(o_acc[nt][idx_offset] * scale,
+                                o_acc[nt][idx_offset + 1] * scale);
+    }
+  } else {
+    if (tq == 0) {
+      *reinterpret_cast<float2*>(ml_acc_buf + ((long long)h * tokens + r) * 2) =
+          make_float2(m_val, l_val);
+    }
+    float* dst = o_acc_buf + ((long long)h * tokens + r) * MLA_V + col_base;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+      *reinterpret_cast<float2*>(dst + nt * 8) =
+          make_float2(o_acc[nt][idx_offset], o_acc[nt][idx_offset + 1]);
+    }
+  }
+}
+
+// Unabsorbed Chunked-KV BF16 MLA Prefill Kernel (SM121 warp MMA m16n8k16):
+//   - CTA_TILE_Q = 64, CTA_TILE_KV = 64, 4 warps (128 threads, 2 CTAs/SM = 8 warps/SM).
+//   - Q [16, 192] resident in 48 regs/thread (zero Q ldmatrix in main loop!).
+//   - 40 KB dynamic SMEM (2 CTAs/SM = 80 KB <= 101 KB): K [3][64][8] (24 KB) + V [2][64][8] (16 KB)
+//     with XOR-swizzled 128B layout and overlapped cp.async K/V ping-pong.
+//   - Fused k_nope (from kv_decomp) + k_rope (from k_rope) SMEM load: zero concat_k buffer!
+//   - Grid: [ceil_div(tokens, 64), ceil_div(kv_len_c, KV_CHUNK), 32], Block: [128, 1, 1], SMEM: 40960 B.
+extern "C" __global__ __launch_bounds__(128, 2) void mla_mha_prefill_bf16_chunk(
+    const bf16* __restrict__ q_rot,
+    const bf16* __restrict__ kv_decomp,
+    const bf16* __restrict__ k_rope,
+    const long long* __restrict__ positions,
+    const bf16* __restrict__ g_raw,
+    float* __restrict__ o_acc_buf,
+    float* __restrict__ ml_acc_buf,
+    bf16* __restrict__ out,
+    int tokens,
+    int kv_start,
+    int kv_len_c,
+    int ctx) {
+  const int q_tile = (gridDim.x - 1) - (int)blockIdx.x;
+  const int q0 = q_tile * 64;
+  const int h = blockIdx.z;
+  if (q0 >= tokens || kv_len_c <= 0 || h >= MLA_H) return;
+
+  const int q_hi_idx = min(q0 + 64, tokens) - 1;
+  const int pos_max_cta = static_cast<int>(positions[q_hi_idx]);
+  if (pos_max_cta < kv_start) return;
+
+  const int kv_limit_cta = min(kv_len_c, pos_max_cta - kv_start + 1);
+  const int num_iters = (kv_limit_cta + 63) >> 6;
+  const bool is_last = (kv_start + kv_len_c >= ctx);
+
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;   // 0..3
+  const int lane = tid & 31;
+  const int g_mma = lane >> 2;
+  const int tq_mma = lane & 3;
+
+  const int q_warp = q0 + wid * 16;
+  const int r_lo = q_warp + g_mma;
+  const int r_hi = r_lo + 8;
+  const int pos_lo = (r_lo < tokens) ? static_cast<int>(positions[r_lo]) : -1;
+  const int pos_hi = (r_hi < tokens) ? static_cast<int>(positions[r_hi]) : -1;
+  const int pos_min_warp = (q_warp < tokens) ? static_cast<int>(positions[q_warp]) : -1;
+
+  extern __shared__ __align__(128) uint8_t smem_raw[];
+  uint4* sK = reinterpret_cast<uint4*>(smem_raw);   // [3][64][8] = 24576 B (overlay sQ [3][64][8])
+  uint4* sV = sK + 3 * 64 * 8;                      // [2][64][8] = 16384 B
+  const uint32_t sK_base = static_cast<uint32_t>(__cvta_generic_to_shared(sK));
+  const uint32_t sV_base = static_cast<uint32_t>(__cvta_generic_to_shared(sV));
+
+  const int ld_row0 = tid >> 3;   // 0..15
+  const int ld_c8 = tid & 7;      // 0..7
+  const int ld_sw = ld_row0 & 7;
+  const int ld_c8_sw = ld_c8 ^ ld_sw;
+  {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int qr = ld_row0 + p * 16;
+      const bool q_ok = (q0 + qr < tokens);
+      const bf16* qp = q_rot + ((long long)(q0 + qr) * MLA_H + h) * MLA_QK + ld_c8 * 8;
+      mla_cp_async_16_nofill(sK_base + (((0 * 64 + qr) * 8 + ld_c8_sw) << 4), qp, q_ok);
+      mla_cp_async_16_nofill(sK_base + (((1 * 64 + qr) * 8 + ld_c8_sw) << 4), qp + 64, q_ok);
+      mla_cp_async_16_nofill(sK_base + (((2 * 64 + qr) * 8 + ld_c8_sw) << 4), qp + 128, q_ok);
+    }
+    mla_cp_async_commit();
+  }
+
+  float o_acc[16][4];
+  float m_lo = -__builtin_inff(), l_lo = 0.0f;
+  float m_hi = -__builtin_inff(), l_hi = 0.0f;
+  if (kv_start == 0) {
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+      o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f;
+      o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
+    }
+  } else {
+    const int col_base = 2 * tq_mma;
+    if (r_lo < tokens && pos_lo >= kv_start) {
+      const float2 ml = *reinterpret_cast<const float2*>(ml_acc_buf + ((long long)h * tokens + r_lo) * 2);
+      m_lo = ml.x; l_lo = ml.y;
+      const float* src = o_acc_buf + ((long long)h * tokens + r_lo) * MLA_V + col_base;
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        const float2 v = *reinterpret_cast<const float2*>(src + nt * 8);
+        o_acc[nt][0] = v.x; o_acc[nt][1] = v.y;
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) { o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; }
+    }
+    if (r_hi < tokens && pos_hi >= kv_start) {
+      const float2 ml = *reinterpret_cast<const float2*>(ml_acc_buf + ((long long)h * tokens + r_hi) * 2);
+      m_hi = ml.x; l_hi = ml.y;
+      const float* src = o_acc_buf + ((long long)h * tokens + r_hi) * MLA_V + col_base;
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        const float2 v = *reinterpret_cast<const float2*>(src + nt * 8);
+        o_acc[nt][2] = v.x; o_acc[nt][3] = v.y;
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) { o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f; }
+    }
+  }
+
+  mla_cp_async_wait<0>();
+  __syncthreads();
+
+  uint32_t q_reg[12][4];
+  {
+    const int q_row = wid * 16 + (lane & 15);
+    const int q_sw = q_row & 7;
+    const int q_hi_c = lane >> 4;
+#pragma unroll
+    for (int ks = 0; ks < 12; ++ks) {
+      const int blk = ks >> 2;
+      const int k16 = ks & 3;
+      const int c8 = (2 * k16 + q_hi_c) ^ q_sw;
+      mla_ldmatrix_x4(q_reg[ks], sK_base + (((blk * 64 + q_row) * 8 + c8) << 4));
+    }
+  }
+  __syncthreads();
+
+  const bf16* kv_h_base = kv_decomp + (long long)h * 256 + ld_c8 * 8;
+  const bf16* kr_base = k_rope + ld_c8 * 8;
+
+  auto issue_load_K = [&](int kv_tile) {
+    if (kv_tile + 64 <= kv_len_c) {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int r = ld_row0 + p * 16;
+        const int t = kv_tile + r;
+        const bf16* kp = kv_h_base + (long long)t * (MLA_H * 256);
+        const bf16* rp = kr_base + (long long)t * MLA_ROPE;
+        mla_cp_async_16(sK_base + (((0 * 64 + r) * 8 + ld_c8_sw) << 4), kp);
+        mla_cp_async_16(sK_base + (((1 * 64 + r) * 8 + ld_c8_sw) << 4), kp + 64);
+        mla_cp_async_16(sK_base + (((2 * 64 + r) * 8 + ld_c8_sw) << 4), rp);
+      }
+    } else {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int r = ld_row0 + p * 16;
+        const int t = kv_tile + r;
+        const bool ok = (t < kv_len_c);
+        const bf16* kp = ok ? (kv_h_base + (long long)t * (MLA_H * 256)) : kv_decomp;
+        const bf16* rp = ok ? (kr_base + (long long)t * MLA_ROPE) : k_rope;
+        mla_cp_async_16_zfill(sK_base + (((0 * 64 + r) * 8 + ld_c8_sw) << 4), kp, ok);
+        mla_cp_async_16_zfill(sK_base + (((1 * 64 + r) * 8 + ld_c8_sw) << 4), ok ? (kp + 64) : kv_decomp, ok);
+        mla_cp_async_16_zfill(sK_base + (((2 * 64 + r) * 8 + ld_c8_sw) << 4), rp, ok);
+      }
+    }
+    mla_cp_async_commit();
+  };
+
+  auto issue_load_V = [&](int kv_tile) {
+    if (kv_tile + 64 <= kv_len_c) {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int r = ld_row0 + p * 16;
+        const int t = kv_tile + r;
+        const bf16* vp = kv_h_base + (long long)t * (MLA_H * 256) + 128;
+        mla_cp_async_16(sV_base + (((0 * 64 + r) * 8 + ld_c8_sw) << 4), vp);
+        mla_cp_async_16(sV_base + (((1 * 64 + r) * 8 + ld_c8_sw) << 4), vp + 64);
+      }
+    } else {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int r = ld_row0 + p * 16;
+        const int t = kv_tile + r;
+        const bool ok = (t < kv_len_c);
+        const bf16* vp = ok ? (kv_h_base + (long long)t * (MLA_H * 256) + 128) : kv_decomp;
+        mla_cp_async_16_zfill(sV_base + (((0 * 64 + r) * 8 + ld_c8_sw) << 4), vp, ok);
+        mla_cp_async_16_zfill(sV_base + (((1 * 64 + r) * 8 + ld_c8_sw) << 4), ok ? (vp + 64) : kv_decomp, ok);
+      }
+    }
+    mla_cp_async_commit();
+  };
+
+  const int k_row0 = (lane & 7) + 8 * (lane >> 4);
+  const int k_sw = k_row0 & 7;
+  const int k_c8_0 = ((lane >> 3) & 1) ^ k_sw;
+
+  const int v_lane15 = lane & 15;
+  const int v_sw = v_lane15 & 7;
+  const int v_c8_0 = (lane >> 4) ^ v_sw;
+
+  issue_load_K(0);
+  issue_load_V(0);
+
+  for (int iter = 0; iter < num_iters; ++iter) {
+    const int kv_tile = iter * 64;
+    const bool has_next = (iter + 1 < num_iters);
+
+    mla_cp_async_wait<1>();
+    __syncthreads();
+
+    float s_acc[8][4] = {
+        {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f},
+        {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f},
+        {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f},
+        {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f},
+    };
+    uint32_t b_cur[4], b_nxt[4];
+    mla_ldmatrix_x4(b_cur, sK_base + ((k_row0 * 8 + k_c8_0) << 4));
+#pragma unroll
+    for (int ks = 0; ks < 12; ++ks) {
+#pragma unroll
+      for (int n16 = 0; n16 < 4; ++n16) {
+        const int next_step = ks * 4 + n16 + 1;
+        if (next_step < 48) {
+          const int ks_n = next_step >> 2;
+          const int n16_n = next_step & 3;
+          const int blk_n = ks_n >> 2;
+          const int k16_n = ks_n & 3;
+          const int c8_n = k_c8_0 ^ (2 * k16_n);
+          mla_ldmatrix_x4(b_nxt, sK_base + ((((blk_n * 64 + n16_n * 16 + k_row0) * 8) + c8_n) << 4));
+        }
+        mla_mma_m16n8k16_bf16(s_acc[2 * n16 + 0], q_reg[ks], b_cur[0], b_cur[1]);
+        mla_mma_m16n8k16_bf16(s_acc[2 * n16 + 1], q_reg[ks], b_cur[2], b_cur[3]);
+        if (next_step < 48) {
+          b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
+        }
+      }
+    }
+
+    uint32_t p_bf16[4][4];
+    mla_unabs_softmax_64(
+        s_acc, o_acc, m_lo, l_lo, m_hi, l_hi, p_bf16,
+        kv_tile, kv_start, kv_len_c, pos_min_warp, pos_lo, pos_hi, tq_mma);
+
+    __syncthreads();
+    if (has_next) {
+      issue_load_K(kv_tile + 64);
+      mla_cp_async_wait<1>();
+    } else {
+      mla_cp_async_wait<0>();
+    }
+    __syncthreads();
+
+    mla_ldmatrix_x4_trans(b_cur, sV_base + ((v_lane15 * 8 + v_c8_0) << 4));
+#pragma unroll
+    for (int kv16 = 0; kv16 < 4; ++kv16) {
+#pragma unroll
+      for (int d16 = 0; d16 < 8; ++d16) {
+        const int next_step = kv16 * 8 + d16 + 1;
+        if (next_step < 32) {
+          const int kv_n = next_step >> 3;
+          const int d16_n = next_step & 7;
+          const int blk_n = d16_n >> 2;
+          const int n16_n = d16_n & 3;
+          const int c8_n = v_c8_0 ^ (2 * n16_n);
+          mla_ldmatrix_x4_trans(b_nxt, sV_base + ((((blk_n * 64 + kv_n * 16 + v_lane15) * 8) + c8_n) << 4));
+        }
+        mla_mma_m16n8k16_bf16(o_acc[2 * d16 + 0], p_bf16[kv16], b_cur[0], b_cur[1]);
+        mla_mma_m16n8k16_bf16(o_acc[2 * d16 + 1], p_bf16[kv16], b_cur[2], b_cur[3]);
+        if (next_step < 32) {
+          b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
+        }
+      }
+    }
+
+    if (has_next) {
+      __syncthreads();
+      issue_load_V(kv_tile + 64);
+    }
+  }
+
+  mla_unabs_epilogue_row(
+      o_acc, 0, m_lo, l_lo, r_lo, pos_lo, h, tokens, kv_start, kv_len_c, is_last,
+      tq_mma, g_raw, o_acc_buf, ml_acc_buf, out);
+  mla_unabs_epilogue_row(
+      o_acc, 2, m_hi, l_hi, r_hi, pos_hi, h, tokens, kv_start, kv_len_c, is_last,
+      tq_mma, g_raw, o_acc_buf, ml_acc_buf, out);
+}
