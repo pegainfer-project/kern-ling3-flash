@@ -2348,3 +2348,179 @@ def test_bf16_smalln_kpar_and_mma():
         launch("bf16_gemm", entry, (gx, 1, 1), (blk, 1, 1),
                [A_fb, W_fb, C_fb, ("i32", 5), ("i32", N), ("i32", 768)])
         torch.testing.assert_close(C_fb.float().cpu(), ref_fb.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_kda_fused_b_decode_verify():
+    """Verify fused kda.b inside kda_decode_fused_b and kda_verify_fused_b (seqs=1,2,4,8; rows=2,4)."""
+    torch.manual_seed(202612)
+    max_seqs = 8
+    H_in = 2560
+    line_bytes = 2170880
+    eps = 1e-6
+    dev = torch.device("cuda")
+
+    conv_w = torch.randn(12288, 4, device=dev, dtype=torch.bfloat16) * 0.25
+    b_w = torch.randn(32, H_in, device=dev, dtype=torch.bfloat16) * 0.08
+    A_log = torch.randn(32, device=dev, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn(4096, device=dev, dtype=torch.float32) * 0.5
+    o_norm_w = torch.randn(128, device=dev, dtype=torch.bfloat16) * 0.5 + 1.0
+    lines = torch.zeros(35, max_seqs, device=dev, dtype=torch.int32)
+    for s in range(max_seqs):
+        lines[0, s] = (s * 3 + 1) % max_seqs  # non-trivial line mapping
+
+    def _rand_state():
+        st = torch.empty(max_seqs * line_bytes, device=dev, dtype=torch.uint8)
+        for s in range(max_seqs):
+            base = s * line_bytes
+            st[base:base + 2097152].view(torch.float32).copy_(
+                torch.randn(32 * 128 * 128, device=dev, dtype=torch.float32) * 0.1
+            )
+            st[base + 2097152:base + line_bytes].view(torch.bfloat16).copy_(
+                torch.randn(3 * 12288, device=dev, dtype=torch.bfloat16) * 0.4
+            )
+        return st
+
+    # 1) Decode fused_b for seqs in (1, 2, 4, 8)
+    for seqs in (1, 2, 4, 8):
+        h_norm = torch.randn(seqs, H_in, device=dev, dtype=torch.bfloat16) * 0.5
+        qkvfg = torch.randn(seqs, 20480, device=dev, dtype=torch.bfloat16) * 0.4
+        b_ref = (h_norm.float() @ b_w.float().T).to(torch.bfloat16)
+
+        st_ref = _rand_state()
+        st_new = st_ref.clone()
+        o_ref = torch.empty(seqs, 4096, device=dev, dtype=torch.bfloat16)
+        o_new = torch.empty(seqs, 4096, device=dev, dtype=torch.bfloat16)
+
+        launch("kda_ops", "kda_decode_fused", (32, seqs, 1), (256, 1, 1),
+               [qkvfg, conv_w, b_ref, A_log, dt_bias, o_norm_w, st_ref, lines, o_ref,
+                ("i32", seqs), ("i32", 0), ("i32", max_seqs), ("f32", eps)])
+        launch("kda_ops", "kda_decode_fused_b", (32, seqs, 1), (256, 1, 1),
+               [qkvfg, conv_w, h_norm, b_w, A_log, dt_bias, o_norm_w, st_new, lines, o_new,
+                ("i32", seqs), ("i32", 0), ("i32", max_seqs), ("f32", eps)])
+
+        max_o = (o_ref.float() - o_new.float()).abs().max().item()
+        max_s = max(
+            (st_ref[s * line_bytes:s * line_bytes + 2097152].view(torch.float32) -
+             st_new[s * line_bytes:s * line_bytes + 2097152].view(torch.float32)).abs().max().item()
+            for s in range(max_seqs)
+        )
+        assert max_o < 1e-3, f"decode_fused_b seqs={seqs} max_o={max_o}"
+        assert max_s < 1e-4, f"decode_fused_b seqs={seqs} max_s={max_s}"
+        # Conv1d history must be bit-identical
+        for s in range(max_seqs):
+            h_diff = (st_ref[s * line_bytes + 2097152:(s + 1) * line_bytes] !=
+                      st_new[s * line_bytes + 2097152:(s + 1) * line_bytes]).sum().item()
+            assert h_diff == 0, f"decode_fused_b seqs={seqs} s={s} hist_diff={h_diff}"
+
+    # 2) Verify fused_b + commit for seqs in (1, 2, 4, 8) and rows in (2, 4)
+    for rows in (2, 4):
+        for seqs in (1, 2, 4, 8):
+            h_norm = torch.randn(seqs * rows, H_in, device=dev, dtype=torch.bfloat16) * 0.5
+            qkvfg = torch.randn(seqs * rows, 20480, device=dev, dtype=torch.bfloat16) * 0.4
+            b_ref = (h_norm.float() @ b_w.float().T).to(torch.bfloat16)
+            nacc = torch.tensor([(s % rows) + 1 for s in range(seqs)], device=dev, dtype=torch.int32)
+
+            st_ref = _rand_state()
+            st_new = st_ref.clone()
+            conv_raw_ref = torch.empty(1, max_seqs, rows, 12288, device=dev, dtype=torch.bfloat16)
+            conv_raw_new = torch.empty_like(conv_raw_ref)
+            rep_ref = torch.empty(1, max_seqs, rows - 1, 32, 388, device=dev, dtype=torch.float32)
+            rep_new = torch.empty_like(rep_ref)
+            o_ref = torch.empty(seqs * rows, 4096, device=dev, dtype=torch.bfloat16)
+            o_new = torch.empty(seqs * rows, 4096, device=dev, dtype=torch.bfloat16)
+
+            launch("kda_ops", "kda_verify_fused", (32, seqs, 1), (256, 1, 1),
+                   [qkvfg, conv_w, b_ref, A_log, dt_bias, o_norm_w, st_ref, lines, conv_raw_ref, rep_ref, o_ref,
+                    ("i32", seqs), ("i32", rows), ("i32", 0), ("i32", max_seqs), ("f32", eps)])
+            launch("kda_ops", "kda_conv1d_commit_vec", (12, seqs, 1), (128, 1, 1),
+                   [conv_raw_ref, st_ref, lines, nacc, ("i32", seqs), ("i32", rows), ("i32", max_seqs)])
+            launch("kda_ops", "kda_state_commit_replay", (32, seqs, 1), (256, 1, 1),
+                   [rep_ref, st_ref, lines, nacc, ("i32", seqs), ("i32", rows), ("i32", max_seqs)])
+
+            launch("kda_ops", "kda_verify_fused_b", (32, seqs, 1), (256, 1, 1),
+                   [qkvfg, conv_w, h_norm, b_w, A_log, dt_bias, o_norm_w, st_new, lines, conv_raw_new, rep_new, o_new,
+                    ("i32", seqs), ("i32", rows), ("i32", 0), ("i32", max_seqs), ("f32", eps)])
+            launch("kda_ops", "kda_conv1d_commit_vec", (12, seqs, 1), (128, 1, 1),
+                   [conv_raw_new, st_new, lines, nacc, ("i32", seqs), ("i32", rows), ("i32", max_seqs)])
+            launch("kda_ops", "kda_state_commit_replay", (32, seqs, 1), (256, 1, 1),
+                   [rep_new, st_new, lines, nacc, ("i32", seqs), ("i32", rows), ("i32", max_seqs)])
+
+            max_o = (o_ref.float() - o_new.float()).abs().max().item()
+            max_s = max(
+                (st_ref[s * line_bytes:s * line_bytes + 2097152].view(torch.float32) -
+                 st_new[s * line_bytes:s * line_bytes + 2097152].view(torch.float32)).abs().max().item()
+                for s in range(max_seqs)
+            )
+            assert max_o < 1e-3, f"verify_fused_b rows={rows} seqs={seqs} max_o={max_o}"
+            assert max_s < 1e-4, f"verify_fused_b rows={rows} seqs={seqs} max_s={max_s}"
+            assert (conv_raw_ref[:, :seqs].view(torch.int16) != conv_raw_new[:, :seqs].view(torch.int16)).sum().item() == 0
+            for s in range(max_seqs):
+                h_diff = (st_ref[s * line_bytes + 2097152:(s + 1) * line_bytes] !=
+                          st_new[s * line_bytes + 2097152:(s + 1) * line_bytes]).sum().item()
+                assert h_diff == 0, f"verify_fused_b rows={rows} seqs={seqs} s={s} hist_diff={h_diff}"
+
+
+def test_kda_wy_prefill_bf16_tc():
+    """Verify BF16 TC chunkwise WY prefill across T=1..4096, pos_offset>=0, and strong decay (g->-5)."""
+    torch.manual_seed(202608)
+    dev = torch.device("cuda")
+    H, D, QKV = 32, 128, 12288
+    STATE_BYTES = H * D * D * 4
+    LINE_BYTES = STATE_BYTES + 3 * QKV * 2
+    SMEM = 99200
+
+    conv_w = torch.randn(QKV, 4, device=dev, dtype=torch.bfloat16) * 0.3
+    A_log = torch.randn(H, device=dev, dtype=torch.float32) * 0.3
+    dt_bias = torch.randn(H * D, device=dev, dtype=torch.float32) * 0.3
+    o_norm_w = torch.randn(D, device=dev, dtype=torch.bfloat16)
+    kda_lines = torch.zeros(35, 16, device=dev, dtype=torch.int32)
+
+    for T, start_pos, a_shift, dt_shift in [
+        (1, 0, 0.0, 0.0),
+        (33, 0, 0.0, 0.0),
+        (34, 19, 0.0, 0.0),
+        (512, 0, 0.0, 0.0),
+        (1024, 64, 1.5, 2.0),  # strong decay (g -> -5, tests 8-bit BF16 exponent stability)
+        (2048, 0, 0.0, 0.0),
+        (4096, 0, 0.0, 0.0),
+    ]:
+        qkvfg = torch.randn(T, 20480, device=dev, dtype=torch.bfloat16) * 0.3
+        b_raw = torch.randn(T, H, device=dev, dtype=torch.bfloat16) * 0.5
+        positions = torch.arange(start_pos, start_pos + T, device=dev, dtype=torch.int64)
+        a_l = A_log + a_shift
+        dt_b = dt_bias + dt_shift
+
+        st_init = torch.zeros(LINE_BYTES, device=dev, dtype=torch.uint8)
+        if start_pos > 0:
+            st_init[:STATE_BYTES].view(torch.float32).copy_(torch.randn(H * D * D, device=dev) * 0.1)
+            st_init[STATE_BYTES:].view(torch.bfloat16).copy_(torch.randn(3 * QKV, device=dev, dtype=torch.bfloat16) * 0.3)
+
+        st_ref = st_init.clone()
+        qkv_conv = torch.empty(T, QKV, device=dev, dtype=torch.bfloat16)
+        o_ref = torch.empty(T, H * D, device=dev, dtype=torch.bfloat16)
+        launch("kda_ops", "kda_conv1d_prefill_vec", (12, _cdiv(T, 64), 1), (128, 1, 1),
+               [qkvfg, conv_w, st_ref, kda_lines, positions, qkv_conv, ("i32", T), ("i32", 0), ("i32", 16)])
+        launch("kda_ops", "kda_conv1d_prefill_save_hist", (12, 1, 1), (128, 1, 1),
+               [qkvfg, st_ref, kda_lines, positions, ("i32", T), ("i32", 0), ("i32", 16)])
+        launch("kda_ops", "kda_recurrent_prefill_qw8_fused", (32, 1, 1), (512, 1, 1),
+               [qkv_conv, qkvfg, b_raw, a_l, dt_b, o_norm_w, st_ref, kda_lines, positions, o_ref,
+                ("i32", T), ("i32", 0), ("i32", 16), ("f32", 1e-6)])
+        S_ref = st_ref[:STATE_BYTES].view(torch.float32)
+        H_ref = st_ref[STATE_BYTES:].view(torch.bfloat16)
+
+        st_c = st_init.clone()
+        o_c = torch.empty(T, H * D, device=dev, dtype=torch.bfloat16)
+        launch("kda_ops", "kda_wy_prefill_bf16_tc", (32, 1, 1), (512, 1, 1),
+               [qkvfg, conv_w, b_raw, a_l, dt_b, o_norm_w, st_c, kda_lines, positions, o_c,
+                ("i32", T), ("i32", 0), ("i32", 16), ("f32", 1e-6)],
+               smem=SMEM)
+        S_c = st_c[:STATE_BYTES].view(torch.float32)
+        H_c = st_c[STATE_BYTES:].view(torch.bfloat16)
+        assert not torch.isnan(o_c).any() and not torch.isnan(S_c).any()
+        assert (H_ref.view(torch.int16) != H_c.view(torch.int16)).sum().item() == 0, f"hist mismatch T={T}"
+        rel_o = (o_ref.float() - o_c.float()).norm().item() / (o_ref.float().norm().item() + 1e-12)
+        rel_s = (S_ref - S_c).norm().item() / (S_ref.norm().item() + 1e-12)
+        max_s = (S_ref - S_c).abs().max().item()
+        assert rel_o < 6e-3, f"T={T} pos={start_pos} rel_o={rel_o}"
+        assert rel_s < 4e-3, f"T={T} pos={start_pos} rel_s={rel_s}"
+        assert max_s < 1.5e-3, f"T={T} pos={start_pos} max_s={max_s}"
