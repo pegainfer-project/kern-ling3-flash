@@ -736,6 +736,17 @@ __device__ __forceinline__ uint2 ld_w_64_nc(const void* ptr) {
   return v;
 }
 
+__device__ __forceinline__ uint2 ld_w_64_nc_evict(const void* ptr, uint64_t policy) {
+  uint2 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0, %1}, [%2], %3;\n"
+               : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(policy));
+#else
+  v = ld_w_64_nc(ptr);
+#endif
+  return v;
+}
+
 __device__ __forceinline__ void cp_async_16_cg_evict(void* smem_ptr, const void* gmem_ptr, uint64_t policy) {
   uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -961,9 +972,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) moe_repack_s2_mxfp4(
 // ----------------------------------------------------------------------------
 // 3B0. Ultra-Fast M=1 / M=2 Specialized Kernels (1.000 wave GU, 2.5KB SMEM allreg DN)
 // ----------------------------------------------------------------------------
-// Grid: [48, 8*M, 1], Block: [128, 1, 1] -> 8 CTAs/SM (384 CTAs/wave), 0 L1TEX x stalls
-template <int MAX_R>
-__device__ __forceinline__ void moe_rep_gu_k4_smallr_impl(
+// Grid: [48, 16, 1], Block: [128, 1, 1] -> 8 CTAs/SM (384 CTAs/wave = 2.000 waves), 0 L1TEX x stalls
+extern "C" __global__ void __launch_bounds__(128, 8) moe_rep_gu_k4_m2(
     const bf16* __restrict__ x,
     const uint32_t* __restrict__ w13,
     const uint32_t* __restrict__ s13,
@@ -971,13 +981,14 @@ __device__ __forceinline__ void moe_rep_gu_k4_smallr_impl(
     const int* __restrict__ expert_offsets,
     const int* __restrict__ sorted_tok_idx,
     bf16* __restrict__ inter,
-    float limit) {
-  static_assert(MAX_R == 1 || MAX_R == 2, "MAX_R must be 1 or 2");
+    float limit,
+    int* __restrict__ moe_meta) {
+  constexpr int MAX_R = 2;
   constexpr int kSlabs = 6;
   constexpr int kK16 = MOE_H / 16;   // 160
   constexpr int kK32 = MOE_H / 32;   // 80
   constexpr int kSteps = kK32 / 4;   // 20 per K-warp
-  constexpr int kXStrideU4 = (MAX_R == 1) ? 320 : 321; // +1 uint4 pad -> 0 bank conflicts for g=0,1
+  constexpr int kXStrideU4 = 321;    // +1 uint4 pad -> 0 bank conflicts for g=0,1
 
   const int tid = threadIdx.x;
   const int wk = tid >> 5;
@@ -993,49 +1004,37 @@ __device__ __forceinline__ void moe_rep_gu_k4_smallr_impl(
 
 #if (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
-  if constexpr (MAX_R == 2) {
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  }
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const int e = active_experts[act_idx];
-  if (e < 0) {
-#if (__CUDA_ARCH__ >= 900)
-    if constexpr (MAX_R == 1) {
-      __syncthreads();
-      asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-    }
-#endif
-    return;
-  }
+  if (e < 0) return;
   const int start = expert_offsets[e];
-  const int cnt = (MAX_R == 1) ? 1 : (expert_offsets[e + 1] - start);
+  const int cnt = expert_offsets[e + 1] - start;
   const int slab = b32 >> 3;
   const int sub = b32 & 7;
   const uint2* w_base = reinterpret_cast<const uint2*>(w13) + ((((size_t)e * kSlabs + slab) * kK16 * 8) + sub) * 32 + lane;
   const uint32_t* s_base = s13 + ((((size_t)e * kSlabs + slab) * kK32 * 8) + sub) * 8 + g;
+  const uint64_t policy_ev = l2_policy_evict_first();
 
   for (int m0 = 0; m0 < cnt; m0 += MAX_R) {
-    const int bm = (MAX_R == 1) ? 1 : min(MAX_R, cnt - m0);
+    const int bm = min(MAX_R, cnt - m0);
     const uint4* x_u4_0 = reinterpret_cast<const uint4*>(x + (size_t)sorted_tok_idx[start + m0] * MOE_H);
     s_x[0][tid] = __ldg(x_u4_0 + tid);
     s_x[0][tid + 128] = __ldg(x_u4_0 + tid + 128);
     if (tid < 64) s_x[0][tid + 256] = __ldg(x_u4_0 + tid + 256);
-    if constexpr (MAX_R == 2) {
-      if (bm > 1) {
-        const uint4* x_u4_1 = reinterpret_cast<const uint4*>(x + (size_t)sorted_tok_idx[start + m0 + 1] * MOE_H);
-        s_x[1][tid] = __ldg(x_u4_1 + tid);
-        s_x[1][tid + 128] = __ldg(x_u4_1 + tid + 128);
-        if (tid < 64) s_x[1][tid + 256] = __ldg(x_u4_1 + tid + 256);
-      }
+    if (bm > 1) {
+      const uint4* x_u4_1 = reinterpret_cast<const uint4*>(x + (size_t)sorted_tok_idx[start + m0 + 1] * MOE_H);
+      s_x[1][tid] = __ldg(x_u4_1 + tid);
+      s_x[1][tid + 128] = __ldg(x_u4_1 + tid + 128);
+      if (tid < 64) s_x[1][tid + 256] = __ldg(x_u4_1 + tid + 256);
     }
 
-    // 2-step weight prefetch overlapped with s_x load + barrier!
-    uint2 q0_cur = ld_w_64_nc(w_base + (size_t)(wk * 2) * 8 * 32);
-    uint2 q1_cur = ld_w_64_nc(w_base + (size_t)(wk * 2 + 1) * 8 * 32);
+    uint2 q0_cur = ld_w_64_nc_evict(w_base + (size_t)(wk * 2) * 8 * 32, policy_ev);
+    uint2 q1_cur = ld_w_64_nc_evict(w_base + (size_t)(wk * 2 + 1) * 8 * 32, policy_ev);
     uint32_t sc_cur = __ldg(s_base + (size_t)wk * 8 * 8);
-    uint2 q0_p1 = ld_w_64_nc(w_base + (size_t)((wk + 4) * 2) * 8 * 32);
-    uint2 q1_p1 = ld_w_64_nc(w_base + (size_t)((wk + 4) * 2 + 1) * 8 * 32);
+    uint2 q0_p1 = ld_w_64_nc_evict(w_base + (size_t)((wk + 4) * 2) * 8 * 32, policy_ev);
+    uint2 q1_p1 = ld_w_64_nc_evict(w_base + (size_t)((wk + 4) * 2 + 1) * 8 * 32, policy_ev);
     uint32_t sc_p1 = __ldg(s_base + (size_t)(wk + 4) * 8 * 8);
 
     __syncthreads();
@@ -1051,8 +1050,8 @@ __device__ __forceinline__ void moe_rep_gu_k4_smallr_impl(
       uint32_t sc_next = 0;
       if (step + 2 < kSteps) {
         const int nk32 = k32 + 8;
-        q0_next = ld_w_64_nc(w_base + (size_t)(nk32 * 2) * 8 * 32);
-        q1_next = ld_w_64_nc(w_base + (size_t)(nk32 * 2 + 1) * 8 * 32);
+        q0_next = ld_w_64_nc_evict(w_base + (size_t)(nk32 * 2) * 8 * 32, policy_ev);
+        q1_next = ld_w_64_nc_evict(w_base + (size_t)(nk32 * 2 + 1) * 8 * 32, policy_ev);
         sc_next = __ldg(s_base + (size_t)nk32 * 8 * 8);
       }
 
@@ -1081,19 +1080,16 @@ __device__ __forceinline__ void moe_rep_gu_k4_smallr_impl(
       q0_p1 = q0_next; q1_p1 = q1_next; sc_p1 = sc_next;
     }
 
-    // Only t==0 holds valid row 0 (acc[0], acc[2]) and row 1 (acc[1], acc[3]) -> 0 bank conflicts!
     if (wk > 0 && t == 0) {
       s_red[wk - 1][g]      = acc_g[0];
       s_red[wk - 1][g + 8]  = acc_g[2];
       s_red[wk - 1][g + 16] = acc_u[0];
       s_red[wk - 1][g + 24] = acc_u[2];
-      if constexpr (MAX_R == 2) {
-        if (bm > 1) {
-          s_red[wk - 1][32 + g]      = acc_g[1];
-          s_red[wk - 1][32 + g + 8]  = acc_g[3];
-          s_red[wk - 1][32 + g + 16] = acc_u[1];
-          s_red[wk - 1][32 + g + 24] = acc_u[3];
-        }
+      if (bm > 1) {
+        s_red[wk - 1][32 + g]      = acc_g[1];
+        s_red[wk - 1][32 + g + 8]  = acc_g[3];
+        s_red[wk - 1][32 + g + 16] = acc_u[1];
+        s_red[wk - 1][32 + g + 24] = acc_u[3];
       }
     }
     __syncthreads();
@@ -1105,64 +1101,26 @@ __device__ __forceinline__ void moe_rep_gu_k4_smallr_impl(
         const float u1 = acc_u[2] + s_red[0][g + 24] + s_red[1][g + 24] + s_red[2][g + 24];
         s_out[0][g]     = swiglu_clamped_bf16(g0, u0, limit);
         s_out[0][g + 8] = swiglu_clamped_bf16(g1, u1, limit);
-        if constexpr (MAX_R == 2) {
-          if (bm > 1) {
-            const float g0b = acc_g[1] + s_red[0][32 + g]      + s_red[1][32 + g]      + s_red[2][32 + g];
-            const float u0b = acc_u[1] + s_red[0][32 + g + 16] + s_red[1][32 + g + 16] + s_red[2][32 + g + 16];
-            const float g1b = acc_g[3] + s_red[0][32 + g + 8]  + s_red[1][32 + g + 8]  + s_red[2][32 + g + 8];
-            const float u1b = acc_u[3] + s_red[0][32 + g + 24] + s_red[1][32 + g + 24] + s_red[2][32 + g + 24];
-            s_out[1][g]     = swiglu_clamped_bf16(g0b, u0b, limit);
-            s_out[1][g + 8] = swiglu_clamped_bf16(g1b, u1b, limit);
-          }
+        if (bm > 1) {
+          const float g0b = acc_g[1] + s_red[0][32 + g]      + s_red[1][32 + g]      + s_red[2][32 + g];
+          const float u0b = acc_u[1] + s_red[0][32 + g + 16] + s_red[1][32 + g + 16] + s_red[2][32 + g + 16];
+          const float g1b = acc_g[3] + s_red[0][32 + g + 8]  + s_red[1][32 + g + 8]  + s_red[2][32 + g + 8];
+          const float u1b = acc_u[3] + s_red[0][32 + g + 24] + s_red[1][32 + g + 24] + s_red[2][32 + g + 24];
+          s_out[1][g]     = swiglu_clamped_bf16(g0b, u0b, limit);
+          s_out[1][g + 8] = swiglu_clamped_bf16(g1b, u1b, limit);
         }
       }
       __syncwarp();
       if (lane < 2) {
         *reinterpret_cast<uint4*>(inter + (size_t)(start + m0) * MOE_I + b32 * 16 + lane * 8) =
             *reinterpret_cast<const uint4*>(&s_out[0][lane * 8]);
-      } else if constexpr (MAX_R == 2) {
-        if (bm > 1 && lane < 4) {
-          *reinterpret_cast<uint4*>(inter + (size_t)(start + m0 + 1) * MOE_I + b32 * 16 + (lane - 2) * 8) =
-              *reinterpret_cast<const uint4*>(&s_out[1][(lane - 2) * 8]);
-        }
+      } else if (bm > 1 && lane < 4) {
+        *reinterpret_cast<uint4*>(inter + (size_t)(start + m0 + 1) * MOE_I + b32 * 16 + (lane - 2) * 8) =
+            *reinterpret_cast<const uint4*>(&s_out[1][(lane - 2) * 8]);
       }
     }
-    if constexpr (MAX_R == 2) {
-      if (m0 + MAX_R < cnt) __syncthreads();
-    }
+    if (m0 + MAX_R < cnt) __syncthreads();
   }
-#if (__CUDA_ARCH__ >= 900)
-  if constexpr (MAX_R == 1) {
-    __syncthreads();
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  }
-#endif
-}
-
-extern "C" __global__ void __launch_bounds__(128, 8) moe_rep_gu_k4_m1(
-    const bf16* __restrict__ x,
-    const uint32_t* __restrict__ w13,
-    const uint32_t* __restrict__ s13,
-    const int* __restrict__ active_experts,
-    const int* __restrict__ expert_offsets,
-    const int* __restrict__ sorted_tok_idx,
-    bf16* __restrict__ inter,
-    float limit,
-    int* __restrict__ moe_meta) {
-  moe_rep_gu_k4_smallr_impl<1>(x, w13, s13, active_experts, expert_offsets, sorted_tok_idx, inter, limit);
-}
-
-extern "C" __global__ void __launch_bounds__(128, 8) moe_rep_gu_k4_m2(
-    const bf16* __restrict__ x,
-    const uint32_t* __restrict__ w13,
-    const uint32_t* __restrict__ s13,
-    const int* __restrict__ active_experts,
-    const int* __restrict__ expert_offsets,
-    const int* __restrict__ sorted_tok_idx,
-    bf16* __restrict__ inter,
-    float limit,
-    int* __restrict__ moe_meta) {
-  moe_rep_gu_k4_smallr_impl<2>(x, w13, s13, active_experts, expert_offsets, sorted_tok_idx, inter, limit);
 }
 
 // Grid: [80, 8, 1], Block: [256, 1, 1] -> 2.5 KB SMEM, 5 CTAs/SM, 100% w2 preloaded before PDL wait
@@ -1208,13 +1166,14 @@ extern "C" __global__ void __launch_bounds__(256, 5) moe_rep_dn_k8_m1(
   const uint2* w_base = reinterpret_cast<const uint2*>(w2) + ((((size_t)e * kSlabs + slab) * kK16 * 8) + sub) * 32 + lane;
   const uint32_t* s_base = s2 + ((((size_t)e * kSlabs + slab) * kK32 * 8) + sub) * 8 + g;
 
-  // Issue 100% of w2 + s2 BEFORE PDL wait!
-  const uint2 q0_0 = ld_w_64_nc(w_base + (size_t)((wk + 0) * 2) * 8 * 32);
-  const uint2 q1_0 = ld_w_64_nc(w_base + (size_t)((wk + 0) * 2 + 1) * 8 * 32);
-  const uint2 q0_1 = ld_w_64_nc(w_base + (size_t)((wk + 8) * 2) * 8 * 32);
-  const uint2 q1_1 = ld_w_64_nc(w_base + (size_t)((wk + 8) * 2 + 1) * 8 * 32);
-  const uint2 q0_2 = ld_w_64_nc(w_base + (size_t)((wk + 16) * 2) * 8 * 32);
-  const uint2 q1_2 = ld_w_64_nc(w_base + (size_t)((wk + 16) * 2 + 1) * 8 * 32);
+  // Issue 100% of w2 + s2 with L2::evict_first BEFORE PDL wait!
+  const uint64_t policy_ev = l2_policy_evict_first();
+  const uint2 q0_0 = ld_w_64_nc_evict(w_base + (size_t)((wk + 0) * 2) * 8 * 32, policy_ev);
+  const uint2 q1_0 = ld_w_64_nc_evict(w_base + (size_t)((wk + 0) * 2 + 1) * 8 * 32, policy_ev);
+  const uint2 q0_1 = ld_w_64_nc_evict(w_base + (size_t)((wk + 8) * 2) * 8 * 32, policy_ev);
+  const uint2 q1_1 = ld_w_64_nc_evict(w_base + (size_t)((wk + 8) * 2 + 1) * 8 * 32, policy_ev);
+  const uint2 q0_2 = ld_w_64_nc_evict(w_base + (size_t)((wk + 16) * 2) * 8 * 32, policy_ev);
+  const uint2 q1_2 = ld_w_64_nc_evict(w_base + (size_t)((wk + 16) * 2 + 1) * 8 * 32, policy_ev);
   const uint32_t sc_0 = __ldg(s_base + (size_t)(wk + 0) * 8 * 8);
   const uint32_t sc_1 = __ldg(s_base + (size_t)(wk + 8) * 8 * 8);
   const uint32_t sc_2 = __ldg(s_base + (size_t)(wk + 16) * 8 * 8);
@@ -1282,6 +1241,136 @@ extern "C" __global__ void __launch_bounds__(256, 5) moe_rep_dn_k8_m1(
     }
   }
 
+#if (__CUDA_ARCH__ >= 900)
+  __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// Grid: [48, 8, 1] (= 384 CTAs = 8 CTAs/SM = 1.000 EXACT wave @ 40 warps/SM!), Block: [160, 1, 1]
+extern "C" __global__ void __launch_bounds__(160, 8) moe_rep_gu_k5_m1(
+    const bf16* __restrict__ x,
+    const uint32_t* __restrict__ w13,
+    const uint32_t* __restrict__ s13,
+    const int* __restrict__ active_experts,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_tok_idx,
+    bf16* __restrict__ inter,
+    float limit,
+    int* __restrict__ moe_meta) {
+  constexpr int kSlabs = 6;
+  constexpr int kK16 = MOE_H / 16;   // 160
+  constexpr int kK32 = MOE_H / 32;   // 80
+  constexpr int kSteps = kK32 / 5;   // 16 exact steps per K-warp
+
+  const int tid = threadIdx.x;
+  const int wk = tid >> 5;           // 0..4
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int b32 = blockIdx.x;
+  const int act_idx = blockIdx.y;
+
+  __shared__ alignas(16) uint4 s_x[320]; // 5,120 B
+  __shared__ float s_red[4][32];         // 512 B
+  __shared__ alignas(16) bf16 s_out[16]; // 32 B
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  const int e = active_experts[act_idx];
+  if (e < 0) {
+#if (__CUDA_ARCH__ >= 900)
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    return;
+  }
+  const int start = expert_offsets[e];
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(x + (size_t)sorted_tok_idx[start] * MOE_H);
+  // 160 threads x 2 loads = 320 uint4 = exact 5 KB with ZERO branch divergence!
+  s_x[tid] = __ldg(x_u4 + tid);
+  s_x[tid + 160] = __ldg(x_u4 + tid + 160);
+
+  const int slab = b32 >> 3;
+  const int sub = b32 & 7;
+  const uint2* w_base = reinterpret_cast<const uint2*>(w13) + ((((size_t)e * kSlabs + slab) * kK16 * 8) + sub) * 32 + lane;
+  const uint32_t* s_base = s13 + ((((size_t)e * kSlabs + slab) * kK32 * 8) + sub) * 8 + g;
+  const uint64_t policy_ev = l2_policy_evict_first();
+
+  uint2 q0_cur = ld_w_64_nc_evict(w_base + (size_t)(wk * 2) * 8 * 32, policy_ev);
+  uint2 q1_cur = ld_w_64_nc_evict(w_base + (size_t)(wk * 2 + 1) * 8 * 32, policy_ev);
+  uint32_t sc_cur = __ldg(s_base + (size_t)wk * 8 * 8);
+  uint2 q0_p1 = ld_w_64_nc_evict(w_base + (size_t)((wk + 5) * 2) * 8 * 32, policy_ev);
+  uint2 q1_p1 = ld_w_64_nc_evict(w_base + (size_t)((wk + 5) * 2 + 1) * 8 * 32, policy_ev);
+  uint32_t sc_p1 = __ldg(s_base + (size_t)(wk + 5) * 8 * 8);
+
+  __syncthreads();
+
+  const uint32_t* sx_u32 = reinterpret_cast<const uint32_t*>(s_x);
+  float acc_g[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc_u[4] = {0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll 1
+  for (int step = 0; step < kSteps; ++step) {
+    const int k32 = wk + step * 5;
+    uint2 q0_next, q1_next;
+    uint32_t sc_next = 0;
+    if (step + 2 < kSteps) {
+      const int nk32 = k32 + 10;
+      q0_next = ld_w_64_nc_evict(w_base + (size_t)(nk32 * 2) * 8 * 32, policy_ev);
+      q1_next = ld_w_64_nc_evict(w_base + (size_t)(nk32 * 2 + 1) * 8 * 32, policy_ev);
+      sc_next = __ldg(s_base + (size_t)nk32 * 8 * 8);
+    }
+
+    const int kp = k32 * 16 + t;
+    const uint32_t x0_0 = (g == 0) ? sx_u32[kp] : 0u;
+    const uint32_t x1_0 = (g == 0) ? sx_u32[kp + 4] : 0u;
+    const uint32_t x0_1 = (g == 0) ? sx_u32[kp + 8] : 0u;
+    const uint32_t x1_1 = (g == 0) ? sx_u32[kp + 12] : 0u;
+
+    const uint32_t sg0 = unpack_ue8m0_byte_bf16x2(sc_cur, 0x4040u);
+    const uint32_t sg1 = unpack_ue8m0_byte_bf16x2(sc_cur, 0x4141u);
+    const uint32_t su0 = unpack_ue8m0_byte_bf16x2(sc_cur, 0x4242u);
+    const uint32_t su1 = unpack_ue8m0_byte_bf16x2(sc_cur, 0x4343u);
+
+    uint32_t a0, a1, a2, a3;
+    dequant_rep_u32(q0_cur.x, sg0, sg1, a0, a1, a2, a3);
+    mma_m16n8k16_bf16(acc_g[0], acc_g[1], acc_g[2], acc_g[3], a0, a1, a2, a3, x0_0, x1_0);
+    dequant_rep_u32(q0_cur.y, su0, su1, a0, a1, a2, a3);
+    mma_m16n8k16_bf16(acc_u[0], acc_u[1], acc_u[2], acc_u[3], a0, a1, a2, a3, x0_0, x1_0);
+    dequant_rep_u32(q1_cur.x, sg0, sg1, a0, a1, a2, a3);
+    mma_m16n8k16_bf16(acc_g[0], acc_g[1], acc_g[2], acc_g[3], a0, a1, a2, a3, x0_1, x1_1);
+    dequant_rep_u32(q1_cur.y, su0, su1, a0, a1, a2, a3);
+    mma_m16n8k16_bf16(acc_u[0], acc_u[1], acc_u[2], acc_u[3], a0, a1, a2, a3, x0_1, x1_1);
+
+    q0_cur = q0_p1; q1_cur = q1_p1; sc_cur = sc_p1;
+    q0_p1 = q0_next; q1_p1 = q1_next; sc_p1 = sc_next;
+  }
+
+  if (wk > 0 && t == 0) {
+    s_red[wk - 1][g]      = acc_g[0];
+    s_red[wk - 1][g + 8]  = acc_g[2];
+    s_red[wk - 1][g + 16] = acc_u[0];
+    s_red[wk - 1][g + 24] = acc_u[2];
+  }
+  __syncthreads();
+  if (wk == 0) {
+    if (t == 0) {
+      const float g0 = acc_g[0] + s_red[0][g]      + s_red[1][g]      + s_red[2][g]      + s_red[3][g];
+      const float u0 = acc_u[0] + s_red[0][g + 16] + s_red[1][g + 16] + s_red[2][g + 16] + s_red[3][g + 16];
+      const float g1 = acc_g[2] + s_red[0][g + 8]  + s_red[1][g + 8]  + s_red[2][g + 8]  + s_red[3][g + 8];
+      const float u1 = acc_u[2] + s_red[0][g + 24] + s_red[1][g + 24] + s_red[2][g + 24] + s_red[3][g + 24];
+      s_out[g]     = swiglu_clamped_bf16(g0, u0, limit);
+      s_out[g + 8] = swiglu_clamped_bf16(g1, u1, limit);
+    }
+    __syncwarp();
+    if (lane < 2) {
+      *reinterpret_cast<uint4*>(inter + (size_t)start * MOE_I + b32 * 16 + lane * 8) =
+          *reinterpret_cast<const uint4*>(&s_out[lane * 8]);
+    }
+  }
 #if (__CUDA_ARCH__ >= 900)
   __syncthreads();
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -1361,13 +1450,14 @@ __device__ __forceinline__ void moe_rep_dn_k8_allreg_impl(
     const uint2* w_base = w_u2 + ((((size_t)e * (kB32 / 8) + slab) * kK16 * 8) + sub) * 32 + lane;
     const uint32_t* s_base = s2 + ((((size_t)e * (kB32 / 8) + slab) * kK32 * 8) + sub) * 8 + g;
 
-    // Issue 100% of w2 + s2 (ALL 3 k32 blocks = 6 uint2 + 3 u32) in ONE parallel burst BEFORE PDL wait!
-    const uint2 q0_0 = ld_w_64_nc(w_base + (size_t)((wk + 0) * 2) * 8 * 32);
-    const uint2 q1_0 = ld_w_64_nc(w_base + (size_t)((wk + 0) * 2 + 1) * 8 * 32);
-    const uint2 q0_1 = ld_w_64_nc(w_base + (size_t)((wk + 8) * 2) * 8 * 32);
-    const uint2 q1_1 = ld_w_64_nc(w_base + (size_t)((wk + 8) * 2 + 1) * 8 * 32);
-    const uint2 q0_2 = ld_w_64_nc(w_base + (size_t)((wk + 16) * 2) * 8 * 32);
-    const uint2 q1_2 = ld_w_64_nc(w_base + (size_t)((wk + 16) * 2 + 1) * 8 * 32);
+    // Issue 100% of w2 + s2 (ALL 3 k32 blocks = 6 uint2 + 3 u32) with L2::evict_first BEFORE PDL wait!
+    const uint64_t policy_ev = l2_policy_evict_first();
+    const uint2 q0_0 = ld_w_64_nc_evict(w_base + (size_t)((wk + 0) * 2) * 8 * 32, policy_ev);
+    const uint2 q1_0 = ld_w_64_nc_evict(w_base + (size_t)((wk + 0) * 2 + 1) * 8 * 32, policy_ev);
+    const uint2 q0_1 = ld_w_64_nc_evict(w_base + (size_t)((wk + 8) * 2) * 8 * 32, policy_ev);
+    const uint2 q1_1 = ld_w_64_nc_evict(w_base + (size_t)((wk + 8) * 2 + 1) * 8 * 32, policy_ev);
+    const uint2 q0_2 = ld_w_64_nc_evict(w_base + (size_t)((wk + 16) * 2) * 8 * 32, policy_ev);
+    const uint2 q1_2 = ld_w_64_nc_evict(w_base + (size_t)((wk + 16) * 2 + 1) * 8 * 32, policy_ev);
     const uint32_t sc_0 = __ldg(s_base + (size_t)(wk + 0) * 8 * 8);
     const uint32_t sc_1 = __ldg(s_base + (size_t)(wk + 8) * 8 * 8);
     const uint32_t sc_2 = __ldg(s_base + (size_t)(wk + 16) * 8 * 8);

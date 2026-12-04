@@ -1495,7 +1495,7 @@ def test_moe_mxfp4_repacked_all(T: int, limit: float):
         ("moe_rep_dn_sm_bm32_bn128", (144, 1, 1), (128, 1, 1)),
     ]
     if T == 1:
-        gu_non_tma.insert(0, ("moe_rep_gu_k4_m1", (48, grid_y, 1), (128, 1, 1)))
+        gu_non_tma.insert(0, ("moe_rep_gu_k5_m1", (48, grid_y, 1), (160, 1, 1)))
         dn_non_tma.insert(0, ("moe_rep_dn_k8_m1", (80, grid_y, 1), (256, 1, 1)))
     if T > 64:
         gu_non_tma = [k for k in gu_non_tma if "_m2" not in k[0]]
@@ -1575,6 +1575,51 @@ def test_moe_mxfp4_repacked_all(T: int, limit: float):
                [("bytes", desc_a), ("bytes", desc_w2), ("bytes", desc_s2), offsets, sorted_orig, out, moe_meta],
                smem=smem)
         _check(entry, out, ref_eo_cmp)
+
+
+@pytest.mark.parametrize("T", [1, 4, 32, 512, 1024])
+def test_moe_combine_rms_norm_bitexact(T: int):
+    torch.manual_seed(503 + T)
+    H, K_top = 2560, 8
+    eps = 1e-6
+    res_init = torch.randn(T, H, device="cuda", dtype=torch.bfloat16) * 0.5
+    expert_out = torch.randn(T, K_top, H, device="cuda", dtype=torch.bfloat16) * 0.3
+    topk_w = torch.softmax(torch.randn(T, K_top, device="cuda", dtype=torch.float32), dim=-1) * 2.5
+    shared_out = torch.randn(T, H, device="cuda", dtype=torch.bfloat16) * 0.3
+    norm_w = torch.randn(H, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+
+    # Reference: separate moe_combine_add_residual_v2 -> rms_norm_bf16_v2 / rms_norm_bf16_fp8_v2
+    res_ref = res_init.clone()
+    launch("moe_mxfp4", "moe_combine_add_residual_v2", (T, 1, 1), (320, 1, 1),
+           [res_ref, expert_out, topk_w, shared_out, ("i32", T)])
+    norm_ref = torch.empty(T, H, device="cuda", dtype=torch.bfloat16)
+    aq_ref = torch.empty(T, H, device="cuda", dtype=torch.uint8)
+    sa_ref = torch.empty(H // 128, T, device="cuda", dtype=torch.float32)
+    launch("ops_basic", "rms_norm_bf16_v2", (T, 1, 1), (256, 1, 1),
+           [res_ref, norm_w, norm_ref, ("i32", T), ("i32", H), ("f32", eps)])
+    norm_ref_fp8 = torch.empty(T, H, device="cuda", dtype=torch.bfloat16)
+    launch("ops_basic", "rms_norm_bf16_fp8_v2", (T, 1, 1), (256, 1, 1),
+           [res_ref, norm_w, norm_ref_fp8, aq_ref, sa_ref, ("i32", T), ("i32", H), ("f32", eps)])
+
+    # Fused BF16-only (320 threads = 10 warps = 20 half-warps, single-pass parallel!)
+    res_bf16 = res_init.clone()
+    norm_bf16 = torch.empty_like(norm_ref)
+    launch("moe_mxfp4", "moe_combine_rms_norm_bf16", (T, 1, 1), (320, 1, 1),
+           [res_bf16, expert_out, topk_w, shared_out, norm_w, norm_bf16, ("i32", T), ("f32", eps)])
+    assert torch.equal(res_bf16, res_ref), f"bf16 residual not bit-exact at T={T}"
+    assert torch.equal(norm_bf16, norm_ref), f"bf16 norm_out not bit-exact at T={T}"
+
+    # Fused dual BF16 + SM120 FP8
+    res_fp8 = res_init.clone()
+    norm_fp8 = torch.empty_like(norm_ref_fp8)
+    aq_got = torch.empty_like(aq_ref)
+    sa_got = torch.empty_like(sa_ref)
+    launch("moe_mxfp4", "moe_combine_rms_norm_bf16_fp8", (T, 1, 1), (320, 1, 1),
+           [res_fp8, expert_out, topk_w, shared_out, norm_w, norm_fp8, aq_got, sa_got, ("i32", T), ("f32", eps)])
+    assert torch.equal(res_fp8, res_ref), f"fp8 residual not bit-exact at T={T}"
+    assert torch.equal(norm_fp8, norm_ref_fp8), f"fp8 norm_out not bit-exact at T={T}"
+    assert torch.equal(aq_got, aq_ref), f"fp8 aq not bit-exact at T={T}"
+    assert torch.equal(sa_got, sa_ref), f"fp8 sa not bit-exact at T={T}"
 
 
 # ============================================================================

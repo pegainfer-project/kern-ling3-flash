@@ -1699,7 +1699,7 @@ def build_manifest(
             ],
         )
         gu_launches: list[dict[str, Any]] = [
-            {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_k4_m1", "grid": [(2 * moe_inter) // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 1}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_k5_m1", "grid": [(2 * moe_inter) // 32, grid_y, 1], "block": [160, 1, 1], "pdl": True, "when": {"var": rv, "max": 1}},
             {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_k4_m2", "grid": [(2 * moe_inter) // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
             {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_sm_bm8_bn128", "grid": [192, 1, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 8}},
             {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_sm_bm16_bn128", "grid": [144, 1, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
@@ -1745,13 +1745,33 @@ def build_manifest(
             dn_launches,
         )
         mb.op(
-            f"moe_combine_add_{rv}",
-            ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<bf16>", "i32"],
-            [
-                {"module": "moe_mxfp4", "entry": "moe_combine_add_residual_pdl", "grid": [rv, H // 256, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "max": 32}},
-                {"module": "moe_mxfp4", "entry": "moe_combine_add_residual_v2", "grid": [rv, 1, 1], "block": [320, 1, 1], "pdl": True, "when": {"var": rv, "min": 33}},
-            ],
+            f"moe_combine_rms_norm_bf16_{rv}",
+            ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "f32"],
+            [{"module": "moe_mxfp4", "entry": "moe_combine_rms_norm_bf16", "grid": [rv, 1, 1], "block": [320, 1, 1], "pdl": True}],
         )
+        if rv == "tokens":
+            mb.op(
+                "moe_combine_rms_norm_fp8_tokens",
+                [
+                    "inout buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<bf16>",
+                    "in buffer<bf16>", "out buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>",
+                    "i32", "f32",
+                ],
+                [
+                    {
+                        "module": "moe_mxfp4", "entry": "moe_combine_rms_norm_bf16",
+                        "grid": ["tokens", 1, 1], "block": [320, 1, 1], "pdl": True,
+                        "when": {"var": "tokens", "max": 511},
+                        "params": ["inout buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<bf16>", "in buffer<bf16>", "out buffer<bf16>", "i32", "f32"],
+                        "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5}, {"param": 8}, {"param": 9}],
+                    },
+                    {
+                        "module": "moe_mxfp4", "entry": "moe_combine_rms_norm_bf16_fp8",
+                        "grid": ["tokens", 1, 1], "block": [320, 1, 1], "pdl": True,
+                        "when": {"var": "tokens", "min": 512},
+                    },
+                ],
+            )
 
     # Sampling ops
     for rv in ("seqs", "tokens"):
@@ -1853,6 +1873,9 @@ def build_manifest(
         rv: str,
         res_buf: str,
         norm_buf: str,
+        next_norm_w: str,
+        next_norm_out: str,
+        emit_fp8: bool = False,
     ) -> None:
         exp_lim = float(expert_swiglu_limits[L]) if L < len(expert_swiglu_limits) else 0.0
         sh_lim = float(share_swiglu_limits[L]) if L < len(share_swiglu_limits) else 0.0
@@ -1898,9 +1921,15 @@ def build_manifest(
              [_b("moe_inter"), _b(f"l{L}.moe.w2"), _b(f"l{L}.moe.s2"), _b("active_experts"),
               _b("expert_offsets"), _b("sorted_orig_slot"), _b("moe_expert_out"), _b("moe_meta")])
 
-        # Deterministic combine + shared + residual add
-        call(calls, f"{prefix}.combine", f"moe_combine_add_{rv}",
-             [_b(res_buf), _b("moe_expert_out"), _b("topk_weights"), _b("mlp_out"), _v(rv)])
+        # Deterministic combine + shared + residual add fused with next-layer / final RMSNorm (+ FP8 quant at T>=512)
+        if emit_fp8:
+            call(calls, f"{prefix}.combine_norm", "moe_combine_rms_norm_fp8_tokens",
+                 [_b(res_buf), _b("moe_expert_out"), _b("topk_weights"), _b("mlp_out"),
+                  _b(next_norm_w), _b(next_norm_out), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _f32(eps)])
+        else:
+            call(calls, f"{prefix}.combine_norm", f"moe_combine_rms_norm_bf16_{rv}",
+                 [_b(res_buf), _b("moe_expert_out"), _b("topk_weights"), _b("mlp_out"),
+                  _b(next_norm_w), _b(next_norm_out), _v(rv), _f32(eps)])
 
     def emit_target_backbone(calls: list[dict[str, Any]], mode: str, ids_buf: str, verify_rows: int = 2) -> None:
         """Emit all 42 main layers + final norm for mode in ('prefill', 'decode', 'verify')."""
@@ -1908,8 +1937,10 @@ def build_manifest(
 
         for L in range(num_layers):
             lp = f"l{L}"
-            call(calls, f"{lp}.in_norm", "rms_norm_fp8_tokens",
-                 [_b("hidden"), _b(f"{lp}.in_norm"), _b("h_norm"), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(H), _f32(eps)])
+            # L = 3..41 in_norm (+ FP8 quant at T>=512) is fused into previous layer's moe.combine_norm!
+            if L <= first_k_dense:
+                call(calls, f"{lp}.in_norm", "rms_norm_fp8_tokens",
+                     [_b("hidden"), _b(f"{lp}.in_norm"), _b("h_norm"), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(H), _f32(eps)])
 
             is_mla = (L + 1) % layer_group_size == 0
             if not is_mla:
@@ -2001,11 +2032,10 @@ def build_manifest(
                 emit_fp8_mm(calls, f"{lp}.mlp.down", "tokens", "dense_act", f"{lp}.mlp.down_w", f"{lp}.mlp.down_s", "mlp_out", H, dense_inter)
                 call(calls, f"{lp}.mlp.res", "add_h_tokens", [_b("hidden"), _b("mlp_out"), _v("tokens"), _i32(H)])
             else:
-                emit_moe_block(calls, f"{lp}.moe", L, "tokens", "hidden", "h_norm")
-
-        # Final norm -> h_final
-        call(calls, "final_norm", "rms_norm_tokens",
-             [_b("hidden"), _b("model_norm"), _b("h_final"), _v("tokens"), _i32(H), _f32(eps)])
+                if L + 1 < num_layers:
+                    emit_moe_block(calls, f"{lp}.moe", L, "tokens", "hidden", "h_norm", f"l{L + 1}.in_norm", "h_norm", emit_fp8=True)
+                else:
+                    emit_moe_block(calls, f"{lp}.moe", L, "tokens", "hidden", "h_norm", "model_norm", "h_final", emit_fp8=False)
 
     def emit_mtp_kv_only(calls: list[dict[str, Any]], label_prefix: str, rv: str) -> None:
         """Populate MTP layer 42's FP8 MLA KV cache (mla_idx = 7) from (mtp_tok, mtp_h_in, mtp_pos, mtp_slot)."""
@@ -2055,14 +2085,12 @@ def build_manifest(
              [_b("mla_o_lat"), _b("l42.mla.kv_b_w"), _b("mla_g_raw"), _b("mla_attn_h"), _v("seqs")])
         emit_fp8_mm(calls, f"{pfx}.dense", "seqs", "mla_attn_h", "l42.mla.o_w", "l42.mla.o_s", "attn_out", H, 4096)
 
-        # Residual + post_norm + MoE (layer 42, no swiglu clamp)
+        # Residual + post_norm + MoE (layer 42, no swiglu clamp; combine fused with l42.final_norm -> mtp_final)
         call(calls, f"{pfx}.post_norm", "add_rms_norm_seqs",
              [_b("mtp_hidden"), _b("attn_out"), _b("l42.post_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
-        emit_moe_block(calls, f"{pfx}.moe", L, "seqs", "mtp_hidden", "mtp_h_norm")
+        emit_moe_block(calls, f"{pfx}.moe", L, "seqs", "mtp_hidden", "mtp_h_norm", "l42.final_norm", "mtp_final", emit_fp8=False)
 
-        # Final MTP layernorm + group-128 INT4 draft lm_head fused with greedy draft argmax
-        call(calls, f"{pfx}.final_norm", "rms_norm_seqs",
-             [_b("mtp_hidden"), _b("l42.final_norm"), _b("mtp_final"), _v("seqs"), _i32(H), _f32(eps)])
+        # Group-128 INT4 draft lm_head fused with greedy draft argmax
         call(calls, f"{pfx}.lm_head", "lm_head_int4_argmax_seqs",
              [_b("mtp_final"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _b("mtp_draft_tok"), _v("seqs"), _i32(V), _i32(H)])
 

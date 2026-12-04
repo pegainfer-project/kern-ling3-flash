@@ -5404,3 +5404,257 @@ extern "C" __global__ void __launch_bounds__(128, 4) moe_mxfp4_down_v6_nr4_bm8(
   down_v6_nr4_dbuf_impl<8>(inter, w2, s2, active_experts, expert_offsets, sorted_orig_slot, expert_out);
 }
 
+// ============================================================================
+// 11. Bit-Exact Fused MoE Combine + Residual Add + RMSNorm (+ SM120 FP8 Quant)
+//     Grid: [T, 1, 1], Block: [320, 1, 1] (10 warps = 20 half-warps = 320 uint4!)
+//     - 100% parallel single-pass combine + single-pass 20-group FP8 quant!
+//     - L2::evict_first on streaming expert_out/shared_out/residual/h_norm at T>=512
+//       keeps fp8_aq (10.5 MB) + fp8_sa (0.3 MB) 100% hot in GB10's 24 MiB L2!
+//     - 0 bit diffs vs moe_combine_add_residual_v2 + rms_norm_bf16{_fp8}_v2.
+// ============================================================================
+
+__device__ __forceinline__ uint64_t moe_l2_evict_first() {
+  uint64_t p = 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+#endif
+  return p;
+}
+
+__device__ __forceinline__ uint4 moe_ld_u4_evict(const uint4* ptr, uint64_t policy) {
+  uint4 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr), "l"(policy));
+#else
+  v = __ldg(ptr);
+#endif
+  return v;
+}
+
+__device__ __forceinline__ uint4 moe_ld_rw_u4_evict(const uint4* ptr, uint64_t policy) {
+  uint4 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr), "l"(policy));
+#else
+  v = *ptr;
+#endif
+  return v;
+}
+
+__device__ __forceinline__ void moe_st_u4_evict(uint4* ptr, uint4 v, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+               :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(policy)
+               : "memory");
+#else
+  *ptr = v;
+#endif
+}
+
+__device__ __forceinline__ void moe_unpack_bf16x8_to_f32(uint4 v, float out[8]) {
+  const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out[2 * i + 0] = __uint_as_float(words[i] << 16);
+    out[2 * i + 1] = __uint_as_float(words[i] & 0xFFFF0000u);
+  }
+}
+
+__device__ __forceinline__ uint4 moe_pack_f32x8_to_bf16x8(const float in[8]) {
+  uint4 out;
+  __nv_bfloat162 b0 = __floats2bfloat162_rn(in[0], in[1]);
+  __nv_bfloat162 b1 = __floats2bfloat162_rn(in[2], in[3]);
+  __nv_bfloat162 b2 = __floats2bfloat162_rn(in[4], in[5]);
+  __nv_bfloat162 b3 = __floats2bfloat162_rn(in[6], in[7]);
+  out.x = *reinterpret_cast<const uint32_t*>(&b0);
+  out.y = *reinterpret_cast<const uint32_t*>(&b1);
+  out.z = *reinterpret_cast<const uint32_t*>(&b2);
+  out.w = *reinterpret_cast<const uint32_t*>(&b3);
+  return out;
+}
+
+__device__ __forceinline__ void moe_quant_bf16x8_halfwarp_sm120(
+    uint4 bv,
+    int kb,
+    int row,
+    int rows,
+    int vec_idx,
+    uint8_t* __restrict__ aq_out,
+    float* __restrict__ sa_out) {
+  const int lane16 = threadIdx.x & 15;
+  const uint32_t hw_mask = ((threadIdx.x >> 4) & 1) ? 0xFFFF0000u : 0x0000FFFFu;
+  float q[8];
+  moe_unpack_bf16x8_to_f32(bv, q);
+  float amax = fmaxf(fmaxf(fabsf(q[0]), fabsf(q[1])), fmaxf(fabsf(q[2]), fabsf(q[3])));
+  amax = fmaxf(amax, fmaxf(fmaxf(fabsf(q[4]), fabsf(q[5])), fmaxf(fabsf(q[6]), fabsf(q[7]))));
+#pragma unroll
+  for (int off = 8; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, off, 16));
+  }
+  const float scale = fmaxf(amax, 1e-12f) * (1.0f / 448.0f);
+  if (lane16 == 0) {
+    sa_out[static_cast<int64_t>(kb) * rows + row] = scale;
+  }
+  uint16_t e4[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
+        : "=h"(e4[i])
+        : "f"(__fdiv_rn(q[2 * i], scale)), "f"(__fdiv_rn(q[2 * i + 1], scale)));
+  }
+  reinterpret_cast<uint2*>(aq_out + static_cast<int64_t>(row) * MOE_H)[vec_idx] =
+      *reinterpret_cast<const uint2*>(e4);
+}
+
+// Grid: [T, 1, 1], Block: [320, 1, 1], PDL.
+template <bool USE_FP8>
+__device__ __forceinline__ void moe_combine_rms_norm_impl(
+    bf16* __restrict__ residual,
+    const bf16* __restrict__ expert_out,
+    const float* __restrict__ topk_weights,
+    const bf16* __restrict__ shared_out,
+    const bf16* __restrict__ norm_weight,
+    bf16* __restrict__ norm_out,
+    uint8_t* __restrict__ aq_out,
+    float* __restrict__ sa_out,
+    int T,
+    float eps) {
+  const int row = blockIdx.x;
+  if (row >= T) return;
+  const int tid = threadIdx.x; // 0..319 (10 warps = 20 half-warps = 320 uint4 = 2560 bf16!)
+
+  __shared__ float s_x[MOE_H]; // 10,240 B
+  __shared__ float s_red[8];   // 32 B
+  __shared__ float s_inv_rms;  // 4 B
+
+  const uint64_t policy_ev = moe_l2_evict_first();
+
+  // Preload topk_weights, norm_weight, residual, shared_out BEFORE PDL wait!
+  const float4* w4 = reinterpret_cast<const float4*>(topk_weights + (long long)row * MOE_TOPK);
+  const float4 wA = __ldg(w4 + 0);
+  const float4 wB = __ldg(w4 + 1);
+  const float ws[8] = {wA.x, wA.y, wA.z, wA.w, wB.x, wB.y, wB.z, wB.w};
+
+  const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_weight) + tid);
+  uint4* r4 = reinterpret_cast<uint4*>(residual + (long long)row * MOE_H);
+  const uint4* sh4 = reinterpret_cast<const uint4*>(shared_out + (long long)row * MOE_H);
+  const uint4 r_in = USE_FP8 ? moe_ld_rw_u4_evict(r4 + tid, policy_ev) : r4[tid];
+  const uint4 sh_in = USE_FP8 ? moe_ld_u4_evict(sh4 + tid, policy_ev) : __ldg(sh4 + tid);
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  // 100% parallel single-pass 8-expert combine across all 320 threads!
+  const uint4* eo4 = reinterpret_cast<const uint4*>(expert_out) + (long long)row * MOE_TOPK * 320 + tid;
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const uint4 u = USE_FP8 ? moe_ld_u4_evict(eo4 + (long long)k * 320, policy_ev) : __ldg(eo4 + (long long)k * 320);
+    float4 a, b;
+    bf16u4_to_f32x2(u, a, b);
+    const float wk = ws[k];
+    s0 = fmaf(wk, a.x, s0); s1 = fmaf(wk, a.y, s1);
+    s2 = fmaf(wk, a.z, s2); s3 = fmaf(wk, a.w, s3);
+    s4 = fmaf(wk, b.x, s4); s5 = fmaf(wk, b.y, s5);
+    s6 = fmaf(wk, b.z, s6); s7 = fmaf(wk, b.w, s7);
+  }
+  float4 ra, rb, sha, shb;
+  bf16u4_to_f32x2(r_in, ra, rb);
+  bf16u4_to_f32x2(sh_in, sha, shb);
+  float tot[8] = {
+    (ra.x + s0) + sha.x, (ra.y + s1) + sha.y, (ra.z + s2) + sha.z, (ra.w + s3) + sha.w,
+    (rb.x + s4) + shb.x, (rb.y + s5) + shb.y, (rb.z + s6) + shb.z, (rb.w + s7) + shb.w,
+  };
+  const uint4 rv_new = moe_pack_f32x8_to_bf16x8(tot);
+  if constexpr (USE_FP8) {
+    moe_st_u4_evict(r4 + tid, rv_new, policy_ev);
+  } else {
+    r4[tid] = rv_new;
+  }
+
+  float f0[8];
+  moe_unpack_bf16x8_to_f32(rv_new, f0);
+  float4* sx4 = reinterpret_cast<float4*>(s_x);
+  sx4[tid * 2 + 0] = make_float4(f0[0], f0[1], f0[2], f0[3]);
+  sx4[tid * 2 + 1] = make_float4(f0[4], f0[5], f0[6], f0[7]);
+  __syncthreads();
+
+  // Exact bit-for-bit rms_norm_bf16_v2 reduction order (warps 0..7 = tid 0..255)
+  if (tid < 256) {
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+      const float v = s_x[k * 256 + tid];
+      sq = fmaf(v, v, sq);
+    }
+    sq = warp_sum(sq);
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    float out = (tid < 8) ? s_red[tid] : 0.0f;
+    out = warp_sum(out);
+    if (tid == 0) s_inv_rms = rsqrtf(out / 2560.0f + eps);
+  }
+  __syncthreads();
+
+  const float inv_rms = s_inv_rms;
+
+  // 100% parallel normalize + store norm_out + 20-group SM120 FP8 quant across all 320 threads!
+  uint4* y4 = reinterpret_cast<uint4*>(norm_out + (long long)row * MOE_H);
+  float wf[8], outv[8];
+  moe_unpack_bf16x8_to_f32(wv, wf);
+#pragma unroll
+  for (int u = 0; u < 8; ++u) {
+    const float v = f0[u] * inv_rms;
+    outv[u] = v * wf[u];
+  }
+  const uint4 yv = moe_pack_f32x8_to_bf16x8(outv);
+  if constexpr (USE_FP8) {
+    // Evict h_norm first at T>=512 so fp8_aq (10.5 MB) + fp8_sa stay 100% L2-hot for qkvfg/q_proj!
+    moe_st_u4_evict(y4 + tid, yv, policy_ev);
+    moe_quant_bf16x8_halfwarp_sm120(yv, tid >> 4, row, T, tid, aq_out, sa_out);
+  } else {
+    y4[tid] = yv;
+  }
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(320, 4) moe_combine_rms_norm_bf16(
+    bf16* __restrict__ residual,
+    const bf16* __restrict__ expert_out,
+    const float* __restrict__ topk_weights,
+    const bf16* __restrict__ shared_out,
+    const bf16* __restrict__ norm_weight,
+    bf16* __restrict__ norm_out,
+    int T,
+    float eps) {
+  moe_combine_rms_norm_impl<false>(
+      residual, expert_out, topk_weights, shared_out, norm_weight, norm_out, nullptr, nullptr, T, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(320, 4) moe_combine_rms_norm_bf16_fp8(
+    bf16* __restrict__ residual,
+    const bf16* __restrict__ expert_out,
+    const float* __restrict__ topk_weights,
+    const bf16* __restrict__ shared_out,
+    const bf16* __restrict__ norm_weight,
+    bf16* __restrict__ norm_out,
+    uint8_t* __restrict__ aq_out,
+    float* __restrict__ sa_out,
+    int T,
+    float eps) {
+  moe_combine_rms_norm_impl<true>(
+      residual, expert_out, topk_weights, shared_out, norm_weight, norm_out, aq_out, sa_out, T, eps);
+}
+
+

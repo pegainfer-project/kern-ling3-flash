@@ -69,13 +69,13 @@ flags = "plain"
 includes = []
 
 [kernels.moe_mxfp4]
-sha256 = { sm_121a = "c9ac4d36b31dd628314425540a99e9fd1a211a74cd5a82befc0cc5ad404b55fb" }
+sha256 = { sm_121a = "c397c2b47a33a0c506ea70fc9da246224b357fdebf43d48fcef58b6dd937629a" }
 source = "source/moe_mxfp4.cu"
 flags = "plain"
 includes = []
 
 [kernels.moe_mxfp4_tc]
-sha256 = { sm_121a = "bcfcaa404c39e4a3a470fc4e568a5301e4544d1d33d6fc7045ffd5cee6d28537" }
+sha256 = { sm_121a = "f0831c25d8511d972740e2b88ff4ae049cb807ed5bd0a89f7f86faecca4f9b24" }
 source = "source/moe_mxfp4_tc.cu"
 flags = "plain"
 includes = []
