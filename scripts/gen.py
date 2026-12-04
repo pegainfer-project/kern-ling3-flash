@@ -995,15 +995,16 @@ def build_manifest(
     }
 
     fp8_shapes_tokens = [
-        (20480, 2560),
-        (2560, 4096),
-        (6144, 2560),
-        (12288, 2560),
-        (2560, 6144),
-        (2560, 768),
-        (2560, 5120),
+        (20480, 2560, ""),
+        (2560, 4096, ""),
+        (2560, 4096, "_kda"),
+        (6144, 2560, ""),
+        (12288, 2560, ""),
+        (2560, 6144, ""),
+        (2560, 768, ""),
+        (2560, 5120, ""),
     ]
-    for N_out, K_in in fp8_shapes_tokens:
+    for N_out, K_in, op_suffix in fp8_shapes_tokens:
         fp8_scratch = _make_fp8_scratch(N_out, K_in)
         launches: list[dict[str, Any]] = _fp8_gemv_launches(
             "tokens", N_out, K_in, with_params=True, max_m=32
@@ -1033,7 +1034,7 @@ def build_manifest(
                 "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
             },
         ])
-        is_prequant = (N_out, K_in) in fp8_prequant_shapes
+        is_prequant = ((N_out, K_in) in fp8_prequant_shapes) or (op_suffix == "_kda")
         if is_prequant:
             launches.append({
                 "module": "fp8_gemm_sm120",
@@ -1079,7 +1080,7 @@ def build_manifest(
 
         aq_dir = "inout" if is_prequant else "out"
         mb.op(
-            f"fp8_mm_{N_out}x{K_in}_tokens",
+            f"fp8_mm_{N_out}x{K_in}{op_suffix}_tokens",
             [
                 "in buffer<bf16>",          # 0: A
                 "in buffer<fp8e4m3>",       # 1: W
@@ -1254,7 +1255,9 @@ def build_manifest(
             "i32",               # 11: layer_kda_idx
             "i32",               # 12: max_seqs
             "f32",               # 13: eps
-            "out buffer<bf16>",  # 14: kda_qkv_conv (T<=8 scratch)
+            "out buffer<bf16>",     # 14: kda_qkv_conv (T<=511 scratch)
+            "out buffer<fp8e4m3>",  # 15: fp8_aq (T>=512 fused prequant)
+            "out buffer<f32>",      # 16: fp8_sa (T>=512 fused prequant scales)
         ],
         [
             {
@@ -1289,14 +1292,14 @@ def build_manifest(
             },
             {
                 "module": "kda_ops",
-                "entry": "kda_wy_prefill_bf16_tc",
+                "entry": "kda_wy_prefill_bf16_tc_fp8",
                 "grid": [32, 1, 1],
                 "block": [512, 1, 1],
                 "shared_mem": 99200,
                 "pdl": True,
                 "when": {"var": "tokens", "min": 512},
-                "params": ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32", "f32"],
-                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}, {"param": 11}, {"param": 12}, {"param": 13}],
+                "params": ["in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<f32>", "in buffer<f32>", "in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i64>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i32", "f32"],
+                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 15}, {"param": 16}, {"param": 10}, {"param": 11}, {"param": 12}, {"param": 13}],
             },
         ],
     )
@@ -1842,12 +1845,13 @@ def build_manifest(
         c_buf: str,
         N_out: int,
         K_in: int,
+        op_suffix: str = "",
     ) -> None:
         if rv == "tokens":
             call(
                 calls,
                 label,
-                f"fp8_mm_{N_out}x{K_in}_tokens",
+                f"fp8_mm_{N_out}x{K_in}{op_suffix}_tokens",
                 [_b(a_buf), _b(w_buf), _b(s_buf), _b(c_buf), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(N_out), _i32(K_in)],
             )
         else:
@@ -1934,7 +1938,7 @@ def build_manifest(
                     call(calls, f"{lp}.kda.core", "kda_recurrent_prefill",
                          [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _b("kda_b"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
                           _b(f"{lp}.kda.o_norm_w"), _s("kda"), _b("kda_lines"), _b("positions"), _b("kda_o_normed"),
-                          _v("tokens"), _i32(lk), _i32(max_seqs), _f32(eps), _b("kda_qkv_conv")])
+                          _v("tokens"), _i32(lk), _i32(max_seqs), _f32(eps), _b("kda_qkv_conv"), _b("fp8_aq"), _b("fp8_sa")])
                 elif mode == "decode":
                     call(calls, f"{lp}.kda.core", "kda_decode_step",
                          [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _b("h_norm"), _b(f"{lp}.kda.b_w"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
@@ -1946,7 +1950,11 @@ def build_manifest(
                           _b(f"{lp}.kda.o_norm_w"), _s("kda"), _b("kda_lines"), _b("kda_conv_raw_step"), _b("kda_replay_kvdb"),
                           _b("kda_o_normed"), _v("seqs"), _i32(verify_rows), _i32(lk), _i32(max_seqs), _f32(eps)])
 
-                emit_fp8_mm(calls, f"{lp}.kda.o_proj", "tokens", "kda_o_normed", f"{lp}.kda.o_w", f"{lp}.kda.o_s", "attn_out", H, 4096)
+                emit_fp8_mm(
+                    calls, f"{lp}.kda.o_proj", "tokens", "kda_o_normed",
+                    f"{lp}.kda.o_w", f"{lp}.kda.o_s", "attn_out", H, 4096,
+                    op_suffix="_kda" if mode == "prefill" else "",
+                )
             else:
                 lm = mla_idx_map[L]
                 emit_fp8_mm(calls, f"{lp}.mla.q_proj", "tokens", "h_norm", f"{lp}.mla.q_w", f"{lp}.mla.q_s", "mla_q_proj", 6144, H)

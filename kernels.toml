@@ -57,7 +57,7 @@ flags = "plain"
 includes = []
 
 [kernels.kda_ops]
-sha256 = { sm_121a = "d0520456a52c5adffd30237481db50d4a72e549dfa2f4755769725b48e1cb3e4" }
+sha256 = { sm_121a = "1f5792d9f060d45a58ad660153eceaf939c22630b08b4352a0a48bdd76018cdf" }
 source = "source/kda_ops.cu"
 flags = "plain"
 includes = []

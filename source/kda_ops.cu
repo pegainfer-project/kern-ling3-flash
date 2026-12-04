@@ -2868,7 +2868,8 @@ __device__ __forceinline__ void kda_conv4_eval_qbf16(
   out[0] = q0.x; out[1] = q0.y; out[2] = q1.x; out[3] = q1.y;
 }
 
-extern "C" __global__ __launch_bounds__(512, 1) void kda_wy_prefill_bf16_tc(
+template <bool FUSE_FP8>
+__device__ __forceinline__ void kda_wy_prefill_bf16_tc_impl(
     const bf16* __restrict__ qkvfg,
     const bf16* __restrict__ conv_w,
     const bf16* __restrict__ b_raw,
@@ -2879,6 +2880,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void kda_wy_prefill_bf16_tc(
     const int* __restrict__ kda_lines,
     const long long* __restrict__ positions,
     bf16* __restrict__ out_normed,
+    uint8_t* __restrict__ aq_out,
+    float* __restrict__ sa_out,
     int T,
     int layer_kda_idx,
     int max_seqs,
@@ -3618,7 +3621,41 @@ extern "C" __global__ __launch_bounds__(512, 1) void kda_wy_prefill_bf16_tc(
           kda_f32x2_to_bf16x2(of[2] * inv_rms * ow0.z * kda_fast_sigmoid_f32(g1.x), of[3] * inv_rms * ow0.w * kda_fast_sigmoid_f32(g1.y)),
           kda_f32x2_to_bf16x2(of[4] * inv_rms * ow1.x * kda_fast_sigmoid_f32(g2.x), of[5] * inv_rms * ow1.y * kda_fast_sigmoid_f32(g2.y)),
           kda_f32x2_to_bf16x2(of[6] * inv_rms * ow1.z * kda_fast_sigmoid_f32(g3.x), of[7] * inv_rms * ow1.w * kda_fast_sigmoid_f32(g3.y)));
-      *reinterpret_cast<uint4*>(out_normed + (long long)(t0 + r_u4) * KDA_PROJ + q_ch + c8_u4) = out_u4;
+      if constexpr (!FUSE_FP8) {
+        *reinterpret_cast<uint4*>(out_normed + (long long)(t0 + r_u4) * KDA_PROJ + q_ch + c8_u4) = out_u4;
+      } else {
+        // Bit-exact 1x128 SM120 FP8 E4M3 quantization matching fp8_quant_and_prep_row_sm120 (0 bit diffs).
+        auto bf16x2_amax = [](uint32_t u) -> float {
+          return fmaxf(fabsf(__uint_as_float(u << 16)), fabsf(__uint_as_float(u & 0xFFFF0000u)));
+        };
+        float amax = fmaxf(fmaxf(bf16x2_amax(out_u4.x), bf16x2_amax(out_u4.y)),
+                           fmaxf(bf16x2_amax(out_u4.z), bf16x2_amax(out_u4.w)));
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          amax = fmaxf(amax, __shfl_xor_sync(mask16, amax, off, 16));
+        }
+        const float scale = fmaxf(amax, 1e-12f) * (1.0f / 448.0f);
+        const int row = t0 + r_u4;
+        if ((tid & 15) == 0) {
+          sa_out[(long long)h * T + row] = scale;
+        }
+        auto quant_pair = [&](uint32_t u) -> uint16_t {
+          const float v0 = __uint_as_float(u << 16);
+          const float v1 = __uint_as_float(u & 0xFFFF0000u);
+          uint16_t q;
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
+              : "=h"(q)
+              : "f"(__fdiv_rn(v0, scale)), "f"(__fdiv_rn(v1, scale)));
+          return q;
+        };
+        uint16_t q2[4];
+        q2[0] = quant_pair(out_u4.x);
+        q2[1] = quant_pair(out_u4.y);
+        q2[2] = quant_pair(out_u4.z);
+        q2[3] = quant_pair(out_u4.w);
+        *reinterpret_cast<uint2*>(aq_out + (long long)row * KDA_PROJ + q_ch + c8_u4) =
+            *reinterpret_cast<const uint2*>(q2);
+      }
     }
 
     // Phase 3e (ZERO barrier after 3d!): S = S * s_dec + V_new^T @ K_d
@@ -3647,6 +3684,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void kda_wy_prefill_bf16_tc(
     __syncthreads();
   }
 
+  kda_pdl_launch_dependents();
   char* line_ptr_out = reinterpret_cast<char*>(kda_state) + (long long)line * KDA_LINE_BYTES;
   float* S_glob = reinterpret_cast<float*>(line_ptr_out) + (long long)h * KDA_D * KDA_D;
   bf16* hist_glob = reinterpret_cast<bf16*>(line_ptr_out + KDA_STATE_BYTES);
@@ -3661,6 +3699,48 @@ extern "C" __global__ __launch_bounds__(512, 1) void kda_wy_prefill_bf16_tc(
     *reinterpret_cast<uint4*>(hist_glob + tap * KDA_QKV + part * KDA_PROJ + h * KDA_D + c8) =
         *reinterpret_cast<const uint4*>(&s_hist[part][tap][c8]);
   }
-  kda_pdl_launch_dependents();
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void kda_wy_prefill_bf16_tc(
+    const bf16* __restrict__ qkvfg,
+    const bf16* __restrict__ conv_w,
+    const bf16* __restrict__ b_raw,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const bf16* __restrict__ o_norm_w,
+    void* __restrict__ kda_state,
+    const int* __restrict__ kda_lines,
+    const long long* __restrict__ positions,
+    bf16* __restrict__ out_normed,
+    int T,
+    int layer_kda_idx,
+    int max_seqs,
+    float eps) {
+  kda_wy_prefill_bf16_tc_impl<false>(
+      qkvfg, conv_w, b_raw, A_log, dt_bias, o_norm_w,
+      kda_state, kda_lines, positions, out_normed, nullptr, nullptr,
+      T, layer_kda_idx, max_seqs, eps);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void kda_wy_prefill_bf16_tc_fp8(
+    const bf16* __restrict__ qkvfg,
+    const bf16* __restrict__ conv_w,
+    const bf16* __restrict__ b_raw,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const bf16* __restrict__ o_norm_w,
+    void* __restrict__ kda_state,
+    const int* __restrict__ kda_lines,
+    const long long* __restrict__ positions,
+    uint8_t* __restrict__ aq_out,
+    float* __restrict__ sa_out,
+    int T,
+    int layer_kda_idx,
+    int max_seqs,
+    float eps) {
+  kda_wy_prefill_bf16_tc_impl<true>(
+      qkvfg, conv_w, b_raw, A_log, dt_bias, o_norm_w,
+      kda_state, kda_lines, positions, nullptr, aq_out, sa_out,
+      T, layer_kda_idx, max_seqs, eps);
 }
 

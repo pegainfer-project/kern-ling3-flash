@@ -2792,3 +2792,87 @@ def test_kda_wy_prefill_bf16_tc():
         assert rel_o < 6e-3, f"T={T} pos={start_pos} rel_o={rel_o}"
         assert rel_s < 4e-3, f"T={T} pos={start_pos} rel_s={rel_s}"
         assert max_s < 1.5e-3, f"T={T} pos={start_pos} max_s={max_s}"
+
+
+def test_kda_wy_prefill_bf16_tc_fp8():
+    """Verify bit-exact (0 bit diffs) fused SM120 1x128 FP8 quant epilogue in kda_wy_prefill_bf16_tc_fp8."""
+    torch.manual_seed(202614)
+    dev = torch.device("cuda")
+    H, D, QKV = 32, 128, 12288
+    K = H * D  # 4096
+    STATE_BYTES = H * D * D * 4
+    LINE_BYTES = STATE_BYTES + 3 * QKV * 2
+    SMEM = 99200
+
+    idx = json.loads(BUILD_INDEX.read_text())["modules"]["fp8_gemm_sm120"]
+    sz = idx["abi"]["ping64"]["sizeof"]
+    dummy_ws = {
+        "sw_f32": torch.empty(20 * 32, device=dev, dtype=torch.float32),
+        "problem_sizes": torch.empty(sz["problem_shape"], device=dev, dtype=torch.uint8),
+        "A_ptr": torch.empty(1, device=dev, dtype=torch.int64),
+        "B_ptr": torch.empty(1, device=dev, dtype=torch.int64),
+        "SFA_ptr": torch.empty(1, device=dev, dtype=torch.int64),
+        "SFB_ptr": torch.empty(1, device=dev, dtype=torch.int64),
+        "D_ptr": torch.empty(1, device=dev, dtype=torch.int64),
+        "stride_A": torch.empty(sz["stride_a"], device=dev, dtype=torch.uint8),
+        "stride_B": torch.empty(sz["stride_b"], device=dev, dtype=torch.uint8),
+        "stride_D": torch.empty(sz["stride_d"], device=dev, dtype=torch.uint8),
+        "layout_SFA": torch.empty(sz["layout_sfa"], device=dev, dtype=torch.uint8),
+        "layout_SFB": torch.empty(sz["layout_sfb"], device=dev, dtype=torch.uint8),
+    }
+    W_dum = torch.zeros(128, K, device=dev, dtype=torch.uint8)
+    S_dum = torch.full((1, H), 127, device=dev, dtype=torch.uint8)
+    C_dum = torch.empty(4096, 128, device=dev, dtype=torch.bfloat16)
+
+    conv_w = torch.randn(QKV, 4, device=dev, dtype=torch.bfloat16) * 0.3
+    A_log = torch.randn(H, device=dev, dtype=torch.float32) * 0.3
+    dt_bias = torch.randn(K, device=dev, dtype=torch.float32) * 0.3
+    o_norm_w = torch.randn(D, device=dev, dtype=torch.bfloat16)
+    kda_lines = torch.zeros(35, 16, device=dev, dtype=torch.int32)
+
+    for T, start_pos, a_shift, dt_shift, zero_ow in [
+        (1, 0, 0.0, 0.0, False),
+        (33, 0, 0.0, 0.0, True),   # all-zero output tests 1e-12 amax floor
+        (34, 19, 0.0, 0.0, False),
+        (512, 0, 0.0, 0.0, False),
+        (1024, 64, 1.5, 2.0, False),
+        (2048, 0, 0.0, 0.0, False),
+        (4096, 0, 0.0, 0.0, False),
+    ]:
+        qkvfg = torch.randn(T, 20480, device=dev, dtype=torch.bfloat16) * 0.3
+        b_raw = torch.randn(T, H, device=dev, dtype=torch.bfloat16) * 0.5
+        positions = torch.arange(start_pos, start_pos + T, device=dev, dtype=torch.int64)
+        a_l = A_log + a_shift
+        dt_b = dt_bias + dt_shift
+        ow = torch.zeros_like(o_norm_w) if zero_ow else o_norm_w
+
+        st_init = torch.zeros(LINE_BYTES, device=dev, dtype=torch.uint8)
+        if start_pos > 0:
+            st_init[:STATE_BYTES].view(torch.float32).copy_(torch.randn(H * D * D, device=dev) * 0.1)
+            st_init[STATE_BYTES:].view(torch.bfloat16).copy_(torch.randn(3 * QKV, device=dev, dtype=torch.bfloat16) * 0.3)
+
+        # Reference: unfused kda_wy_prefill_bf16_tc -> fp8_quant_and_prep_row_sm120
+        st_ref = st_init.clone()
+        o_ref = torch.empty(T, K, device=dev, dtype=torch.bfloat16)
+        aq_ref = torch.empty(T, K, device=dev, dtype=torch.uint8)
+        sa_ref = torch.empty(H, T, device=dev, dtype=torch.float32)
+        launch("kda_ops", "kda_wy_prefill_bf16_tc", (32, 1, 1), (512, 1, 1),
+               [qkvfg, conv_w, b_raw, a_l, dt_b, ow, st_ref, kda_lines, positions, o_ref,
+                ("i32", T), ("i32", 0), ("i32", 16), ("f32", 1e-6)], smem=SMEM)
+        launch("fp8_gemm_sm120", "fp8_quant_and_prep_row_sm120", (T, 1, 1), (256, 1, 1),
+               [o_ref, W_dum, S_dum, C_dum, aq_ref, sa_ref, dummy_ws["sw_f32"], dummy_ws["problem_sizes"],
+                dummy_ws["A_ptr"], dummy_ws["B_ptr"], dummy_ws["SFA_ptr"], dummy_ws["SFB_ptr"], dummy_ws["D_ptr"],
+                dummy_ws["stride_A"], dummy_ws["stride_B"], dummy_ws["stride_D"], dummy_ws["layout_SFA"], dummy_ws["layout_SFB"],
+                ("i32", T), ("i32", 128), ("i32", K)])
+
+        # Fused: kda_wy_prefill_bf16_tc_fp8
+        st_fus = st_init.clone()
+        aq_fus = torch.empty_like(aq_ref)
+        sa_fus = torch.empty_like(sa_ref)
+        launch("kda_ops", "kda_wy_prefill_bf16_tc_fp8", (32, 1, 1), (512, 1, 1),
+               [qkvfg, conv_w, b_raw, a_l, dt_b, ow, st_fus, kda_lines, positions, aq_fus, sa_fus,
+                ("i32", T), ("i32", 0), ("i32", 16), ("f32", 1e-6)], smem=SMEM)
+
+        assert torch.equal(aq_ref, aq_fus), f"aq bit mismatch T={T} zero_ow={zero_ow}"
+        assert torch.equal(sa_ref.view(torch.int32), sa_fus.view(torch.int32)), f"sa bit mismatch T={T} zero_ow={zero_ow}"
+        assert torch.equal(st_ref, st_fus), f"state/hist bit mismatch T={T} zero_ow={zero_ow}"
