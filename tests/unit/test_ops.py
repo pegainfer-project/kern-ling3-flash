@@ -49,8 +49,59 @@ def _cuda():
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
         ]
         lib.cuLaunchKernel.restype = ctypes.c_int
+        lib.cuTensorMapEncodeTiled.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.cuTensorMapEncodeTiled.restype = ctypes.c_int
         _CUDA = lib
     return _CUDA
+
+
+def _encode_tma_tiled(
+    tensor: torch.Tensor,
+    dtype: str,
+    dims: list[int],
+    strides: list[int],
+    box: list[int],
+    swizzle: int = 0,
+    l2_promotion: int = 128,
+) -> ctypes.Array:
+    dt_map = {"u8": 0, "u32": 2, "u64": 4, "bf16": 9}
+    sw_map = {0: 0, 32: 1, 64: 2, 128: 3}
+    l2_map = {0: 0, 64: 1, 128: 2, 256: 3}
+    rank = len(dims)
+    tmap = (ctypes.c_uint64 * 16)()
+    c_dims = (ctypes.c_uint64 * rank)(*dims)
+    c_strides = (ctypes.c_uint64 * max(1, rank - 1))(*strides) if rank > 1 else (ctypes.c_uint64 * 1)(0)
+    c_box = (ctypes.c_uint32 * rank)(*box)
+    c_elem = (ctypes.c_uint32 * rank)(*([1] * rank))
+    rc = _cuda().cuTensorMapEncodeTiled(
+        ctypes.byref(tmap),
+        dt_map[dtype],
+        rank,
+        ctypes.c_void_p(tensor.data_ptr()),
+        c_dims,
+        c_strides,
+        c_box,
+        c_elem,
+        0,  # INTERLEAVE_NONE
+        sw_map[swizzle],
+        l2_map[l2_promotion],
+        0,  # OOB_FILL_NONE
+    )
+    assert rc == 0, f"cuTensorMapEncodeTiled failed: {rc}"
+    return tmap
 
 
 def _get_func(mod_name: str, entry: str) -> tuple[ctypes.c_void_p, dict]:
@@ -87,6 +138,8 @@ def launch(mod_name: str, entry: str, grid: tuple[int, int, int], block: tuple[i
                 c_args.append(ctypes.c_int64(val))
             elif ty == "f32":
                 c_args.append(ctypes.c_float(val))
+            elif ty == "bytes":
+                c_args.append(val)
             else:
                 raise ValueError(f"unknown scalar type {ty}")
         else:
@@ -1307,6 +1360,221 @@ def test_moe_mxfp4_tc_kernels(T: int, limit: float):
         cos = F.cosine_similarity(eo_tc.float().flatten(), eo_ref.float().flatten(), dim=0).item()
         assert cos > 0.99995, f"{entry} cosine too low: {cos}"
         torch.testing.assert_close(eo_tc.float(), eo_ref.float(), atol=1.5e-1, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "T,limit",
+    [
+        (1, 0.0),
+        (2, 4.0),
+        (4, 0.0),
+        (8, 4.0),
+        (16, 0.0),
+        (32, 4.0),
+        (64, 0.0),
+        (300, 4.0),
+        (1024, 4.0),
+    ],
+)
+def test_moe_mxfp4_repacked_all(T: int, limit: float):
+    torch.manual_seed(307 + T)
+    E, H, I, K_top = 512, 2560, 768, 8
+
+    # Skewed routing so experts span cnt=1, partial tiles, and multi-tile (>64)
+    logits = torch.randn(T, E, device="cuda", dtype=torch.float32) * 0.7
+    ranks = torch.arange(E, device="cuda", dtype=torch.float32)
+    bias = 1.6 * torch.exp(-ranks / 30.0) - 0.3
+    topk_ids = torch.empty(T, K_top, device="cuda", dtype=torch.int32)
+    topk_wts = torch.empty(T, K_top, device="cuda", dtype=torch.float32)
+    offsets = torch.empty(E + 1, device="cuda", dtype=torch.int32)
+    write_pos = torch.empty(E, device="cuda", dtype=torch.int32)
+    active_exp = torch.empty(E, device="cuda", dtype=torch.int32)
+    sorted_tok = torch.empty(T * K_top, device="cuda", dtype=torch.int32)
+    sorted_orig = torch.empty(T * K_top, device="cuda", dtype=torch.int32)
+    moe_meta = torch.full((4,), -1, device="cuda", dtype=torch.int32)
+
+    if T == 1:
+        launch("moe_mxfp4", "moe_route_bucket_m1_meta", (1, 1, 1), (256, 1, 1),
+               [logits, bias, topk_ids, topk_wts, offsets, active_exp, sorted_tok, sorted_orig, moe_meta, ("i32", T)])
+    elif T == 2:
+        launch("moe_mxfp4", "moe_route_bucket_fused_w8_meta", (1, 1, 1), (512, 1, 1),
+               [logits, bias, topk_ids, topk_wts, offsets, active_exp, sorted_tok, sorted_orig, moe_meta, ("i32", T)])
+    elif T <= 64:
+        launch("moe_mxfp4", "moe_route_noaux_tc_v2", (T, 1, 1), (256, 1, 1),
+               [logits, bias, topk_ids, topk_wts, ("i32", T)])
+        launch("moe_mxfp4", "moe_bucket_scan_scatter_fused_meta", (1, 1, 1), (512, 1, 1),
+               [topk_ids, offsets, active_exp, sorted_tok, sorted_orig, moe_meta, ("i32", T)])
+    else:
+        launch("moe_mxfp4", "moe_route_noaux_tc_v2", (T, 1, 1), (256, 1, 1),
+               [logits, bias, topk_ids, topk_wts, ("i32", T)])
+        launch("moe_mxfp4", "moe_bucket_scan_v2_meta", (1, 1, 1), (512, 1, 1),
+               [topk_ids, offsets, write_pos, active_exp, moe_meta, ("i32", T)])
+        launch("moe_mxfp4", "moe_bucket_scatter_v2", (_cdiv(T * K_top, 256), 1, 1), (256, 1, 1),
+               [topk_ids, write_pos, sorted_tok, sorted_orig, ("i32", T)])
+
+    expected_act = int((active_exp >= 0).sum().item())
+    assert moe_meta[0].item() == expected_act
+    assert moe_meta[1].item() == 0 and moe_meta[2].item() == 0
+
+    x = torch.randn(T, H, device="cuda", dtype=torch.bfloat16) * 0.5
+    w13 = torch.randint(-128, 128, (E, 2 * I, H // 2), device="cuda", dtype=torch.int8)
+    s13 = torch.randint(119, 124, (E, 2 * I, H // 32), device="cuda", dtype=torch.uint8)
+    w2 = torch.randint(-128, 128, (E, H, I // 2), device="cuda", dtype=torch.int8)
+    s2 = torch.randint(119, 124, (E, H, I // 32), device="cuda", dtype=torch.uint8)
+
+    # Derive repack kernels (slab-contiguous [E, N/256, K/16, 8, 64] u32 & [E, N/256, K/32, 256] u8)
+    w13_rep = torch.empty(E, (2 * I) // 256, H // 16, 8, 64, device="cuda", dtype=torch.int32)
+    s13_rep = torch.empty(E, (2 * I) // 256, H // 32, 256, device="cuda", dtype=torch.uint8)
+    w2_rep = torch.empty(E, H // 256, I // 16, 8, 64, device="cuda", dtype=torch.int32)
+    s2_rep = torch.empty(E, H // 256, I // 32, 256, device="cuda", dtype=torch.uint8)
+    launch("moe_mxfp4_tc", "moe_repack_w13_mxfp4", (48, E, 1), (256, 1, 1), [w13, w13_rep])
+    launch("moe_mxfp4_tc", "moe_repack_s13_mxfp4", (48, E, 1), (256, 1, 1), [s13, s13_rep])
+    launch("moe_mxfp4_tc", "moe_repack_w2_mxfp4", (80, E, 1), (256, 1, 1), [w2, w2_rep])
+    launch("moe_mxfp4_tc", "moe_repack_s2_mxfp4", (80, E, 1), (256, 1, 1), [s2, s2_rep])
+
+    # Reference outputs (legacy CUDA kernel, plus exact FP32 math on T <= 16)
+    inter_ref = torch.empty(T * K_top, I, device="cuda", dtype=torch.bfloat16)
+    eo_ref = torch.empty(T * K_top, H, device="cuda", dtype=torch.bfloat16)
+    grid_y = min(E, T * K_top)
+    launch("moe_mxfp4", "moe_mxfp4_gate_up_swiglu", (I // 8, grid_y, 1), (256, 1, 1),
+           [x, w13, s13, active_exp, offsets, sorted_tok, inter_ref, ("f32", limit)])
+    launch("moe_mxfp4", "moe_mxfp4_down", (H // 8, grid_y, 1), (256, 1, 1),
+           [inter_ref, w2, s2, active_exp, offsets, sorted_orig, eo_ref])
+
+    if T <= 16:
+        inter_fp32 = torch.empty(T * K_top, I, device="cuda", dtype=torch.float32)
+        eo_fp32 = torch.empty(T * K_top, H, device="cuda", dtype=torch.float32)
+        off_cpu = offsets.cpu().tolist()
+        st_cpu = sorted_tok.cpu().tolist()
+        so_cpu = sorted_orig.cpu().tolist()
+        for e in range(E):
+            s0, s1 = off_cpu[e], off_cpu[e + 1]
+            if s0 == s1:
+                continue
+            w13_f = _dequant_mxfp4_ref(w13[e], s13[e])
+            w2_f = _dequant_mxfp4_ref(w2[e], s2[e])
+            toks = st_cpu[s0:s1]
+            gu = x[toks].float() @ w13_f.T
+            g = F.silu(gu[:, :I])
+            u = gu[:, I:]
+            if limit > 0:
+                g = g.clamp(max=limit)
+                u = u.clamp(min=-limit, max=limit)
+            h_mid = g * u
+            inter_fp32[s0:s1] = h_mid
+            eo_e = inter_ref[s0:s1].float() @ w2_f.T
+            for idx_r, orig in enumerate(so_cpu[s0:s1]):
+                eo_fp32[orig] = eo_e[idx_r]
+        ref_inter_cmp = inter_fp32
+        ref_eo_cmp = eo_fp32
+    else:
+        ref_inter_cmp = inter_ref.float()
+        ref_eo_cmp = eo_ref.float()
+
+    def _check(name: str, got: torch.Tensor, ref: torch.Tensor):
+        assert torch.isnan(got).sum().item() == 0, f"{name} T={T}: NaNs found"
+        g_f = got.float()
+        rel_l2 = (g_f - ref).norm().item() / (ref.norm().item() + 1e-12)
+        assert rel_l2 < 2e-3, f"{name} T={T} limit={limit}: rel_l2={rel_l2:.6e} >= 2e-3"
+
+    def _reset_meta():
+        moe_meta[1] = 0
+        moe_meta[2] = 0
+
+    # Test all shipped small/mid-M repacked kernels
+    gu_non_tma = [
+        ("moe_rep_gu_k4_m2", (48, grid_y, 1), (128, 1, 1)),
+        ("moe_rep_gu_sm_bm8_bn128", (192, 1, 1), (128, 1, 1)),
+        ("moe_rep_gu_sm_bm16_bn128", (144, 1, 1), (128, 1, 1)),
+        ("moe_rep_gu_sm_bm32_bn128", (144, 1, 1), (128, 1, 1)),
+    ]
+    dn_non_tma = [
+        ("moe_rep_dn_k8_allreg_direct", (80, grid_y, 1), (256, 1, 1)),
+        ("moe_rep_dn_k8_allreg_persist", (192, 1, 1), (256, 1, 1)),
+        ("moe_rep_dn_sm_bm16_bn128", (144, 1, 1), (128, 1, 1)),
+        ("moe_rep_dn_sm_bm32_bn128", (144, 1, 1), (128, 1, 1)),
+    ]
+    if T == 1:
+        gu_non_tma.insert(0, ("moe_rep_gu_k4_m1", (48, grid_y, 1), (128, 1, 1)))
+        dn_non_tma.insert(0, ("moe_rep_dn_k8_m1", (80, grid_y, 1), (256, 1, 1)))
+    if T > 64:
+        gu_non_tma = [k for k in gu_non_tma if "_m2" not in k[0]]
+        dn_non_tma = [k for k in dn_non_tma if "direct" not in k[0]]
+    if T == 1024:
+        gu_non_tma = []
+        dn_non_tma = []
+
+    for entry, grid, blk in gu_non_tma:
+        _reset_meta()
+        out = torch.full_like(inter_ref, float("nan"))
+        launch("moe_mxfp4_tc", entry, grid, blk,
+               [x, w13_rep, s13_rep, active_exp, offsets, sorted_tok, out, ("f32", limit), moe_meta])
+        _check(entry, out, ref_inter_cmp)
+
+    for entry, grid, blk in dn_non_tma:
+        _reset_meta()
+        out = torch.full_like(eo_ref, float("nan"))
+        launch("moe_mxfp4_tc", entry, grid, blk,
+               [inter_ref, w2_rep, s2_rep, active_exp, offsets, sorted_orig, out, moe_meta])
+        _check(entry, out, ref_eo_cmp)
+
+    # Test TMA prefill kernels (slab-contiguous 3D TMA: ONE 8 KB contiguous burst per BK=64!)
+    desc_w13 = _encode_tma_tiled(
+        w13_rep, "u64",
+        dims=[256, H // 16, E * ((2 * I) // 256)],
+        strides=[2048, (H // 16) * 2048],
+        box=[256, 4, 1],
+        swizzle=0, l2_promotion=256,
+    )
+    desc_s13 = _encode_tma_tiled(
+        s13_rep, "u8",
+        dims=[256, H // 32, E * ((2 * I) // 256)],
+        strides=[256, (H // 32) * 256],
+        box=[256, 2, 1],
+        swizzle=0, l2_promotion=128,
+    )
+    desc_w2 = _encode_tma_tiled(
+        w2_rep, "u64",
+        dims=[256, I // 16, E * (H // 256)],
+        strides=[2048, (I // 16) * 2048],
+        box=[256, 4, 1],
+        swizzle=0, l2_promotion=256,
+    )
+    desc_s2 = _encode_tma_tiled(
+        s2_rep, "u8",
+        dims=[256, I // 32, E * (H // 256)],
+        strides=[256, (I // 32) * 256],
+        box=[256, 2, 1],
+        swizzle=0, l2_promotion=128,
+    )
+    desc_a32 = _encode_tma_tiled(
+        inter_ref, "bf16",
+        dims=[I, T * K_top],
+        strides=[I * 2],
+        box=[64, 32],
+        swizzle=128, l2_promotion=128,
+    )
+
+    for entry, grid_x, smem in (
+        ("moe_rep_gu_tma_bm32_bn256_s4", 96, 48640),
+        ("moe_rep_gu_tma_bm32_bn256_s4_ev", 96, 48640),
+    ):
+        _reset_meta()
+        out = torch.full_like(inter_ref, float("nan"))
+        launch("moe_mxfp4_tc", entry, (grid_x, 1, 1), (256, 1, 1),
+               [x, ("bytes", desc_w13), ("bytes", desc_s13), offsets, sorted_tok, out, ("f32", limit), moe_meta],
+               smem=smem)
+        _check(entry, out, ref_inter_cmp)
+
+    for entry, desc_a, grid_x, smem in (
+        ("moe_rep_dn_tma_bm32_bn256_ev", desc_a32, 96, 43008),
+    ):
+        _reset_meta()
+        out = torch.full_like(eo_ref, float("nan"))
+        launch("moe_mxfp4_tc", entry, (grid_x, 1, 1), (256, 1, 1),
+               [("bytes", desc_a), ("bytes", desc_w2), ("bytes", desc_s2), offsets, sorted_orig, out, moe_meta],
+               smem=smem)
+        _check(entry, out, ref_eo_cmp)
 
 
 # ============================================================================

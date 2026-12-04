@@ -255,6 +255,7 @@ def build_manifest(
     mb.buffer("expert_offsets", "i32", [num_experts + 1], "workspace")
     mb.buffer("expert_write_pos", "i32", [num_experts], "workspace")
     mb.buffer("active_experts", "i32", [num_experts], "workspace")
+    mb.buffer("moe_meta", "i32", [4], "workspace")
     mb.buffer("sorted_tok_idx", "i32", ["tokens", top_k], "workspace")
     mb.buffer("sorted_orig_slot", "i32", ["tokens", top_k], "workspace")
     mb.buffer("moe_inter", "bf16", ["tokens", top_k, moe_inter], "workspace")
@@ -408,10 +409,14 @@ def build_manifest(
                 s13_bind.append({"tensor": f"{ep}.up_proj.weight_scale_inv"})
                 w2_bind.append({"tensor": f"{ep}.down_proj.weight"})
                 s2_bind.append({"tensor": f"{ep}.down_proj.weight_scale_inv"})
-            mb.buffer(f"l{L}.moe.w13", "i8", [num_experts, 2 * moe_inter, H // 2], "weight", bind=w13_bind)
-            mb.buffer(f"l{L}.moe.s13", "fp8e8m0", [num_experts, 2 * moe_inter, H // 32], "weight", bind=s13_bind)
-            mb.buffer(f"l{L}.moe.w2", "i8", [num_experts, H, moe_inter // 2], "weight", bind=w2_bind)
-            mb.buffer(f"l{L}.moe.s2", "fp8e8m0", [num_experts, H, moe_inter // 32], "weight", bind=s2_bind)
+            mb.buffer(f"l{L}.moe.w13_src", "i8", [num_experts, 2 * moe_inter, H // 2], "source", bind=w13_bind)
+            mb.buffer(f"l{L}.moe.s13_src", "fp8e8m0", [num_experts, 2 * moe_inter, H // 32], "source", bind=s13_bind)
+            mb.buffer(f"l{L}.moe.w2_src", "i8", [num_experts, H, moe_inter // 2], "source", bind=w2_bind)
+            mb.buffer(f"l{L}.moe.s2_src", "fp8e8m0", [num_experts, H, moe_inter // 32], "source", bind=s2_bind)
+            mb.buffer(f"l{L}.moe.w13", "u32", [num_experts, (2 * moe_inter) // 256, H // 16, 8, 64], "carry")
+            mb.buffer(f"l{L}.moe.s13", "fp8e8m0", [num_experts, (2 * moe_inter) // 256, H // 32, 256], "carry")
+            mb.buffer(f"l{L}.moe.w2", "u32", [num_experts, H // 256, moe_inter // 16, 8, 64], "carry")
+            mb.buffer(f"l{L}.moe.s2", "fp8e8m0", [num_experts, H // 256, moe_inter // 32, 256], "carry")
 
         if L == num_layers:
             mb.buffer("l42.enorm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.enorm.weight"}])
@@ -1546,7 +1551,77 @@ def build_manifest(
     mb.op("mla_attn_reduce_r2", mla_red_params, _mla_red_launches("tokens", mla_buckets_r2))
     mb.op("mla_attn_reduce_r4", mla_red_params, _mla_red_launches("tokens", mla_buckets_r4))
 
+    # MoE load-time derive repack ops (zero-padding coalesced MMA-tile layout)
+    mb.op(
+        "moe_repack_w13",
+        ["in buffer<i8>", "out buffer<u32>"],
+        [{"module": "moe_mxfp4_tc", "entry": "moe_repack_w13_mxfp4", "grid": [(2 * moe_inter) // 32, num_experts, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "moe_repack_s13",
+        ["in buffer<fp8e8m0>", "out buffer<fp8e8m0>"],
+        [{"module": "moe_mxfp4_tc", "entry": "moe_repack_s13_mxfp4", "grid": [(2 * moe_inter) // 32, num_experts, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "moe_repack_w2",
+        ["in buffer<i8>", "out buffer<u32>"],
+        [{"module": "moe_mxfp4_tc", "entry": "moe_repack_w2_mxfp4", "grid": [H // 32, num_experts, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "moe_repack_s2",
+        ["in buffer<fp8e8m0>", "out buffer<fp8e8m0>"],
+        [{"module": "moe_mxfp4_tc", "entry": "moe_repack_s2_mxfp4", "grid": [H // 32, num_experts, 1], "block": [256, 1, 1]}],
+    )
+
     # MoE ops (parameterized by row_var)
+    gu_tma_params = [
+        "in buffer<bf16>", "bytes<128>", "bytes<128>",
+        "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "f32", "inout buffer<i32>",
+    ]
+    gu_tma_args = [
+        {"param": 0},
+        {"pack": {"size": 128, "fields": [{"at": 0, "tensormap": {
+            "param": 1, "dtype": "u64",
+            "dims": [256, H // 16, num_experts * ((2 * moe_inter) // 256)],
+            "strides": [2048, (H // 16) * 2048],
+            "box": [256, 4, 1], "swizzle": 0, "l2_promotion": 256,
+        }}]}},
+        {"pack": {"size": 128, "fields": [{"at": 0, "tensormap": {
+            "param": 2, "dtype": "u8",
+            "dims": [256, H // 32, num_experts * ((2 * moe_inter) // 256)],
+            "strides": [256, (H // 32) * 256],
+            "box": [256, 2, 1], "swizzle": 0, "l2_promotion": 128,
+        }}]}},
+        {"param": 4}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8},
+    ]
+    dn_tma_params = [
+        "bytes<128>", "bytes<128>", "bytes<128>",
+        "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "inout buffer<i32>",
+    ]
+
+    def _dn_tma_args(bm: int) -> list[dict[str, Any]]:
+        return [
+            {"pack": {"size": 128, "fields": [{"at": 0, "tensormap": {
+                "param": 0, "dtype": "bf16",
+                "dims": [moe_inter, 0],
+                "strides": [moe_inter * 2],
+                "box": [64, bm], "swizzle": 128, "l2_promotion": 128,
+            }}]}},
+            {"pack": {"size": 128, "fields": [{"at": 0, "tensormap": {
+                "param": 1, "dtype": "u64",
+                "dims": [256, moe_inter // 16, num_experts * (H // 256)],
+                "strides": [2048, (moe_inter // 16) * 2048],
+                "box": [256, 4, 1], "swizzle": 0, "l2_promotion": 256,
+            }}]}},
+            {"pack": {"size": 128, "fields": [{"at": 0, "tensormap": {
+                "param": 2, "dtype": "u8",
+                "dims": [256, moe_inter // 32, num_experts * (H // 256)],
+                "strides": [256, (moe_inter // 32) * 256],
+                "box": [256, 2, 1], "swizzle": 0, "l2_promotion": 128,
+            }}]}},
+            {"param": 4}, {"param": 5}, {"param": 6}, {"param": 7},
+        ]
+
     for rv in ("tokens", "seqs"):
         grid_y = _clamp(_mul(rv, top_k), 0, num_experts)
         mb.op(
@@ -1561,27 +1636,28 @@ def build_manifest(
                 "out buffer<i32>",  # 6: active_experts
                 "out buffer<i32>",  # 7: sorted_tok_idx
                 "out buffer<i32>",  # 8: sorted_orig_slot
-                "i32",              # 9: T
+                "out buffer<i32>",  # 9: moe_meta
+                "i32",              # 10: T
             ],
             [
                 {
                     "module": "moe_mxfp4",
-                    "entry": "moe_route_bucket_m1",
+                    "entry": "moe_route_bucket_m1_meta",
                     "grid": [1, 1, 1],
                     "block": [256, 1, 1],
                     "when": {"var": rv, "max": 1},
-                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
-                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}],
+                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}],
                 },
                 {
                     "module": "moe_mxfp4",
-                    "entry": "moe_route_bucket_fused_w8",
+                    "entry": "moe_route_bucket_fused_w8_meta",
                     "grid": [1, 1, 1],
                     "block": [512, 1, 1],
                     "pdl": True,
                     "when": {"var": rv, "min": 2, "max": 2},
-                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
-                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}],
+                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}],
                 },
                 {
                     "module": "moe_mxfp4",
@@ -1591,37 +1667,37 @@ def build_manifest(
                     "pdl": True,
                     "when": {"var": rv, "min": 3, "max": 64},
                     "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "i32"],
-                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 9}],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 10}],
                 },
                 {
                     "module": "moe_mxfp4",
-                    "entry": "moe_bucket_scan_scatter_fused",
+                    "entry": "moe_bucket_scan_scatter_fused_meta",
                     "grid": [1, 1, 1],
                     "block": [512, 1, 1],
                     "pdl": True,
                     "when": {"var": rv, "min": 3, "max": 64},
+                    "params": ["in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
+                    "args": [{"param": 2}, {"param": 4}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}],
+                },
+                {
+                    "module": "moe_mxfp4",
+                    "entry": "moe_route_noaux_tc_v2",
+                    "grid": [rv, 1, 1],
+                    "block": [256, 1, 1],
+                    "pdl": True,
+                    "when": {"var": rv, "min": 65},
+                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "i32"],
+                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 10}],
+                },
+                {
+                    "module": "moe_mxfp4",
+                    "entry": "moe_bucket_scan_v2_meta",
+                    "grid": [1, 1, 1],
+                    "block": [512, 1, 1],
+                    "pdl": True,
+                    "when": {"var": rv, "min": 65},
                     "params": ["in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
-                    "args": [{"param": 2}, {"param": 4}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 9}],
-                },
-                {
-                    "module": "moe_mxfp4",
-                    "entry": "moe_route_noaux_tc_v2",
-                    "grid": [rv, 1, 1],
-                    "block": [256, 1, 1],
-                    "pdl": True,
-                    "when": {"var": rv, "min": 65},
-                    "params": ["in buffer<f32>", "in buffer<f32>", "out buffer<i32>", "out buffer<f32>", "i32"],
-                    "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 9}],
-                },
-                {
-                    "module": "moe_mxfp4",
-                    "entry": "moe_bucket_scan_v2",
-                    "grid": [1, 1, 1],
-                    "block": [512, 1, 1],
-                    "pdl": True,
-                    "when": {"var": rv, "min": 65},
-                    "params": ["in buffer<i32>", "out buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
-                    "args": [{"param": 2}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 9}],
+                    "args": [{"param": 2}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 9}, {"param": 10}],
                 },
                 {
                     "module": "moe_mxfp4",
@@ -1631,37 +1707,54 @@ def build_manifest(
                     "pdl": True,
                     "when": {"var": rv, "min": 65},
                     "params": ["in buffer<i32>", "inout buffer<i32>", "out buffer<i32>", "out buffer<i32>", "i32"],
-                    "args": [{"param": 2}, {"param": 5}, {"param": 7}, {"param": 8}, {"param": 9}],
+                    "args": [{"param": 2}, {"param": 5}, {"param": 7}, {"param": 8}, {"param": 10}],
                 },
             ],
         )
         gu_launches: list[dict[str, Any]] = [
-            {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v5_smallm", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 7}},
-            {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v5_smallm_nopdl", "grid": [moe_inter // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 8, "max": 63}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_k4_m1", "grid": [(2 * moe_inter) // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 1}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_k4_m2", "grid": [(2 * moe_inter) // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_sm_bm8_bn128", "grid": [192, 1, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 8}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_sm_bm16_bn128", "grid": [144, 1, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_gu_sm_bm32_bn128", "grid": [144, 1, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 17, "max": 64}},
         ]
         if rv == "tokens":
             gu_launches.extend([
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_gate_up_swiglu_v6_bm8", "grid": [moe_inter // 32, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 64, "max": 255}},
-                {"module": "moe_mxfp4_tc", "entry": "moe_tc_gu_bn64_bm64", "grid": [384, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 256}},
+                {
+                    "module": "moe_mxfp4_tc", "entry": "moe_rep_gu_tma_bm32_bn256_s4_ev",
+                    "grid": [96, 1, 1], "block": [256, 1, 1], "shared_mem": 48640, "pdl": True,
+                    "when": {"var": rv, "min": 65, "max": 2047},
+                    "params": gu_tma_params, "args": gu_tma_args,
+                },
+                {
+                    "module": "moe_mxfp4_tc", "entry": "moe_rep_gu_tma_bm32_bn256_s4",
+                    "grid": [96, 1, 1], "block": [256, 1, 1], "shared_mem": 48640, "pdl": True,
+                    "when": {"var": rv, "min": 2048},
+                    "params": gu_tma_params, "args": gu_tma_args,
+                },
             ])
         mb.op(
             f"moe_gate_up_swiglu_{rv}",
-            ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "f32"],
+            ["in buffer<bf16>", "in buffer<u32>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "f32", "inout buffer<i32>"],
             gu_launches,
         )
         dn_launches: list[dict[str, Any]] = [
-            {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v2", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "max": 2}},
-            {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v5_bn16", "grid": [H // 16, grid_y, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 7}},
-            {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v6_smallm_nr2", "grid": [H // 32, grid_y, 1], "block": [128, 1, 1], "when": {"var": rv, "min": 8, "max": 64}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_dn_k8_m1", "grid": [H // 32, grid_y, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "max": 1}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_dn_k8_allreg_direct", "grid": [H // 32, grid_y, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 2, "max": 2}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_dn_k8_allreg_persist", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 3, "max": 8}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_dn_sm_bm16_bn128", "grid": [144, 1, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 9, "max": 16}},
+            {"module": "moe_mxfp4_tc", "entry": "moe_rep_dn_sm_bm32_bn128", "grid": [144, 1, 1], "block": [128, 1, 1], "pdl": True, "when": {"var": rv, "min": 17, "max": 64}},
         ]
         if rv == "tokens":
-            dn_launches.extend([
-                {"module": "moe_mxfp4", "entry": "moe_mxfp4_down_v6_nr4_bm8", "grid": [H // 64, grid_y, 1], "block": [128, 1, 1], "when": {"var": rv, "min": 65, "max": 255}},
-                {"module": "moe_mxfp4_tc", "entry": "moe_tc_dn_bn128_bm64", "grid": [384, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": rv, "min": 256}},
-            ])
+            dn_launches.append({
+                "module": "moe_mxfp4_tc", "entry": "moe_rep_dn_tma_bm32_bn256_ev",
+                "grid": [96, 1, 1], "block": [256, 1, 1], "shared_mem": 43008, "pdl": True,
+                "when": {"var": rv, "min": 65},
+                "params": dn_tma_params, "args": _dn_tma_args(32),
+            })
         mb.op(
             f"moe_down_{rv}",
-            ["in buffer<bf16>", "in buffer<i8>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>"],
+            ["in buffer<bf16>", "in buffer<u32>", "in buffer<fp8e8m0>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<bf16>", "inout buffer<i32>"],
             dn_launches,
         )
         mb.op(
@@ -1807,15 +1900,15 @@ def build_manifest(
         call(calls, f"{prefix}.route", f"moe_route_{rv}",
              [_b("router_scores"), _b(f"l{L}.moe.gate_bias"), _b("topk_ids"), _b("topk_weights"),
               _b("expert_offsets"), _b("expert_write_pos"), _b("active_experts"),
-              _b("sorted_tok_idx"), _b("sorted_orig_slot"), _v(rv)])
+              _b("sorted_tok_idx"), _b("sorted_orig_slot"), _b("moe_meta"), _v(rv)])
 
         # Routed MXFP4 experts (GEMM1+SwiGLU -> GEMM2)
         call(calls, f"{prefix}.mxfp4_gu", f"moe_gate_up_swiglu_{rv}",
              [_b(norm_buf), _b(f"l{L}.moe.w13"), _b(f"l{L}.moe.s13"), _b("active_experts"),
-              _b("expert_offsets"), _b("sorted_tok_idx"), _b("moe_inter"), _f32(exp_lim)])
+              _b("expert_offsets"), _b("sorted_tok_idx"), _b("moe_inter"), _f32(exp_lim), _b("moe_meta")])
         call(calls, f"{prefix}.mxfp4_down", f"moe_down_{rv}",
              [_b("moe_inter"), _b(f"l{L}.moe.w2"), _b(f"l{L}.moe.s2"), _b("active_experts"),
-              _b("expert_offsets"), _b("sorted_orig_slot"), _b("moe_expert_out")])
+              _b("expert_offsets"), _b("sorted_orig_slot"), _b("moe_expert_out"), _b("moe_meta")])
 
         # Deterministic combine + shared + residual add
         call(calls, f"{prefix}.combine", f"moe_combine_add_{rv}",
@@ -1988,22 +2081,26 @@ def build_manifest(
     # ------------------------------------------------------------------------
     # 8. Programs: derive, prefill, decode, round, round_k3
     # ------------------------------------------------------------------------
-    mb.program(
-        "derive",
-        [
-            {
-                "label": "derive.lm_head_int8",
-                "op": "lm_head_quant_int8",
-                "args": [_b("lm_head"), _b("lm_head_int8"), _b("lm_head_scale"), _i32(V), _i32(H)],
-            },
-            {
-                "label": "derive.lm_head_int4",
-                "op": "lm_head_quant_int4_g128",
-                "args": [_b("lm_head"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _i32(V), _i32(H)],
-            },
-        ],
-        derive=True,
-    )
+    derive_calls: list[dict[str, Any]] = [
+        {
+            "label": "derive.lm_head_int8",
+            "op": "lm_head_quant_int8",
+            "args": [_b("lm_head"), _b("lm_head_int8"), _b("lm_head_scale"), _i32(V), _i32(H)],
+        },
+        {
+            "label": "derive.lm_head_int4",
+            "op": "lm_head_quant_int4_g128",
+            "args": [_b("lm_head"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _i32(V), _i32(H)],
+        },
+    ]
+    for L in range(first_k_dense, num_layers + num_mtp):
+        derive_calls.extend([
+            {"label": f"derive.l{L}.moe.w13", "op": "moe_repack_w13", "args": [_b(f"l{L}.moe.w13_src"), _b(f"l{L}.moe.w13")]},
+            {"label": f"derive.l{L}.moe.s13", "op": "moe_repack_s13", "args": [_b(f"l{L}.moe.s13_src"), _b(f"l{L}.moe.s13")]},
+            {"label": f"derive.l{L}.moe.w2",  "op": "moe_repack_w2",  "args": [_b(f"l{L}.moe.w2_src"),  _b(f"l{L}.moe.w2")]},
+            {"label": f"derive.l{L}.moe.s2",  "op": "moe_repack_s2",  "args": [_b(f"l{L}.moe.s2_src"),  _b(f"l{L}.moe.s2")]},
+        ])
+    mb.program("derive", derive_calls, derive=True)
 
     # Program 1: prefill (groups = 1, rows = tokens)
     prefill_calls: list[dict[str, Any]] = []

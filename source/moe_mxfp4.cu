@@ -2572,6 +2572,173 @@ extern "C" __global__ void __launch_bounds__(256, 4) moe_route_bucket_m1(
   active_experts[id1] = -1;
 }
 
+extern "C" __global__ void __launch_bounds__(256, 4) moe_route_bucket_m1_meta(
+    const float* __restrict__ logits,
+    const float* __restrict__ expert_bias,
+    int* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int* __restrict__ expert_offsets,
+    int* __restrict__ active_experts,
+    int* __restrict__ sorted_tok_idx,
+    int* __restrict__ sorted_orig_slot,
+    int* __restrict__ moe_meta,
+    int T) {
+  if (T <= 0) return;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int grp = tid >> 5;
+
+  __shared__ float s_grp_score[MOE_NGROUP];
+  __shared__ float s_cand_v[32];
+  __shared__ int   s_cand_i[32];
+  __shared__ float s_cand_sc[32];
+  __shared__ int   s_picked[8];
+
+  const float2* row2 = reinterpret_cast<const float2*>(logits);
+  const float2* bias2 = reinterpret_cast<const float2*>(expert_bias);
+  const int pair_idx = grp * 32 + lane;
+  const int e0 = pair_idx * 2;
+  const int e1 = e0 + 1;
+
+  const float2 lg = __ldg(row2 + pair_idx);
+  const float2 eb = __ldg(bias2 + pair_idx);
+  const float sc0 = 1.0f / (1.0f + expf(-lg.x));
+  const float sc1 = 1.0f / (1.0f + expf(-lg.y));
+  const float b0 = sc0 + eb.x;
+  const float b1 = sc1 + eb.y;
+
+  ValIdx best1 = warp_max_idx(better({b0, e0}, {b1, e1}));
+  const float top1_v = __shfl_sync(0xffffffffu, best1.v, 0);
+  const int   top1_i = __shfl_sync(0xffffffffu, best1.i, 0);
+
+  float v0 = (e0 == top1_i) ? -__builtin_inff() : b0;
+  float v1 = (e1 == top1_i) ? -__builtin_inff() : b1;
+  ValIdx best2 = warp_max_idx(better({v0, e0}, {v1, e1}));
+  const float top2_v = __shfl_sync(0xffffffffu, best2.v, 0);
+  const int   top2_i = __shfl_sync(0xffffffffu, best2.i, 0);
+
+  if (lane == 0) s_grp_score[grp] = top1_v + top2_v;
+  __syncthreads();
+
+  int my_rank = -1;
+  if (lane == 0) {
+    float gs[MOE_NGROUP];
+#pragma unroll
+    for (int g = 0; g < MOE_NGROUP; ++g) gs[g] = s_grp_score[g];
+#pragma unroll
+    for (int k = 0; k < MOE_TOPK_GROUP; ++k) {
+      int best_g = 0;
+      float best_v = -__builtin_inff();
+#pragma unroll
+      for (int g = 0; g < MOE_NGROUP; ++g) {
+        if (gs[g] > best_v) { best_v = gs[g]; best_g = g; }
+      }
+      if (best_g == grp) my_rank = k;
+      gs[best_g] = -__builtin_inff();
+    }
+  }
+  my_rank = __shfl_sync(0xffffffffu, my_rank, 0);
+
+  if (my_rank >= 0) {
+    const int base = my_rank * 8;
+    auto fetch_sc = [&](int eid) -> float {
+      const int wl = (eid & 63) >> 1;
+      const float s0 = __shfl_sync(0xffffffffu, sc0, wl);
+      const float s1 = __shfl_sync(0xffffffffu, sc1, wl);
+      return (eid & 1) ? s1 : s0;
+    };
+    const float sc_top1 = fetch_sc(top1_i);
+    const float sc_top2 = fetch_sc(top2_i);
+    if (lane == 0) {
+      s_cand_v[base + 0] = top1_v; s_cand_i[base + 0] = top1_i; s_cand_sc[base + 0] = sc_top1;
+      s_cand_v[base + 1] = top2_v; s_cand_i[base + 1] = top2_i; s_cand_sc[base + 1] = sc_top2;
+    }
+    if (e0 == top2_i) v0 = -__builtin_inff();
+    if (e1 == top2_i) v1 = -__builtin_inff();
+#pragma unroll
+    for (int k = 2; k < 8; ++k) {
+      ValIdx wm = warp_max_idx(better({v0, e0}, {v1, e1}));
+      const float wv = __shfl_sync(0xffffffffu, wm.v, 0);
+      const int   wi = __shfl_sync(0xffffffffu, wm.i, 0);
+      const float ws = fetch_sc(wi);
+      if (e0 == wi) v0 = -__builtin_inff();
+      if (e1 == wi) v1 = -__builtin_inff();
+      if (lane == 0) {
+        s_cand_v[base + k] = wv;
+        s_cand_i[base + k] = wi;
+        s_cand_sc[base + k] = ws;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (grp == 0) {
+    ValIdx x = {s_cand_v[lane], s_cand_i[lane]};
+    const float x_sc = s_cand_sc[lane];
+    int picked_id[8];
+    float picked_sc[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      ValIdx wm = warp_max_idx(x);
+      const int wi = __shfl_sync(0xffffffffu, wm.i, 0);
+      const unsigned mask = __ballot_sync(0xffffffffu, x.i == wi);
+      const int wl = __ffs(mask) - 1;
+      const float ws = __shfl_sync(0xffffffffu, x_sc, wl);
+      if (lane == wl) x.v = -__builtin_inff();
+      if (lane == 0) { picked_id[k] = wi; picked_sc[k] = ws; }
+    }
+    if (lane == 0) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) { sum += picked_sc[k]; s_picked[k] = picked_id[k]; }
+      const float inv = MOE_ROUTE_SCALE / (sum + 1e-20f);
+      *reinterpret_cast<int4*>(topk_ids + 0) = make_int4(picked_id[0], picked_id[1], picked_id[2], picked_id[3]);
+      *reinterpret_cast<int4*>(topk_ids + 4) = make_int4(picked_id[4], picked_id[5], picked_id[6], picked_id[7]);
+      *reinterpret_cast<float4*>(topk_weights + 0) = make_float4(picked_sc[0]*inv, picked_sc[1]*inv, picked_sc[2]*inv, picked_sc[3]*inv);
+      *reinterpret_cast<float4*>(topk_weights + 4) = make_float4(picked_sc[4]*inv, picked_sc[5]*inv, picked_sc[6]*inv, picked_sc[7]*inv);
+    }
+  }
+  __syncthreads();
+
+  const int id0 = tid;
+  const int id1 = tid + 256;
+  int c0 = 0, c1 = 0;
+  int m0 = -1, m1 = -1;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int pe = s_picked[k];
+    if (pe < id0) ++c0;
+    else if (pe == id0) m0 = k;
+    if (pe < id1) ++c1;
+    else if (pe == id1) m1 = k;
+  }
+  expert_offsets[id0] = c0;
+  expert_offsets[id1] = c1;
+  if (tid == 0) {
+    expert_offsets[MOE_E] = MOE_TOPK;
+    moe_meta[0] = MOE_TOPK;
+    moe_meta[1] = 0;
+    moe_meta[2] = 0;
+    moe_meta[3] = 0;
+  }
+  if (m0 >= 0) {
+    active_experts[c0] = id0;
+    sorted_tok_idx[c0] = 0;
+    sorted_orig_slot[c0] = m0;
+  }
+  if (m1 >= 0) {
+    active_experts[c1] = id1;
+    sorted_tok_idx[c1] = 0;
+    sorted_orig_slot[c1] = m1;
+  }
+  if (id0 >= MOE_TOPK) active_experts[id0] = -1;
+  active_experts[id1] = -1;
+#if (__CUDA_ARCH__ >= 900)
+  __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 extern "C" __global__ void __launch_bounds__(256, 4) moe_route_noaux_tc_v2(
     const float* __restrict__ logits,
     const float* __restrict__ expert_bias,
@@ -2788,6 +2955,94 @@ extern "C" __global__ void __launch_bounds__(512, 1) moe_bucket_scan_scatter_fus
   }
 }
 
+extern "C" __global__ void __launch_bounds__(512, 1) moe_bucket_scan_scatter_fused_meta(
+    const int* __restrict__ topk_ids,
+    int* __restrict__ expert_offsets,
+    int* __restrict__ active_experts,
+    int* __restrict__ sorted_tok_idx,
+    int* __restrict__ sorted_orig_slot,
+    int* __restrict__ moe_meta,
+    int T) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+
+  __shared__ int s_cnt[MOE_E];
+  __shared__ int s_warp_off[16];
+  __shared__ int s_warp_act[16];
+  __shared__ int s_total_act;
+
+  s_cnt[tid] = 0;
+  __syncthreads();
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  const int total = T * MOE_TOPK;
+  const int my_e = (tid < total) ? topk_ids[tid] : -1;
+  const int local_rank = (my_e >= 0) ? atomicAdd(&s_cnt[my_e], 1) : 0;
+  __syncthreads();
+
+  const int c = s_cnt[tid];
+  int off = c;
+  int act = (c > 0) ? 1 : 0;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int vo = __shfl_up_sync(0xffffffffu, off, d);
+    const int va = __shfl_up_sync(0xffffffffu, act, d);
+    if (lane >= d) { off += vo; act += va; }
+  }
+  if (lane == 31) {
+    s_warp_off[wid] = off;
+    s_warp_act[wid] = act;
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+    int wo = (lane < 16) ? s_warp_off[lane] : 0;
+    int wa = (lane < 16) ? s_warp_act[lane] : 0;
+    const int own_o = wo;
+    const int own_a = wa;
+#pragma unroll
+    for (int d = 1; d < 16; d <<= 1) {
+      const int vo = __shfl_up_sync(0xffffffffu, wo, d);
+      const int va = __shfl_up_sync(0xffffffffu, wa, d);
+      if (lane >= d) { wo += vo; wa += va; }
+    }
+    if (lane < 16) {
+      s_warp_off[lane] = wo - own_o;
+      s_warp_act[lane] = wa - own_a;
+    }
+    if (lane == 15) {
+      s_total_act = wa;
+      moe_meta[0] = wa;
+      moe_meta[1] = 0;
+      moe_meta[2] = 0;
+      moe_meta[3] = 0;
+    }
+  }
+  __syncthreads();
+
+  const int exc_off = (off - c) + s_warp_off[wid];
+  s_cnt[tid] = exc_off;
+  expert_offsets[tid] = exc_off;
+  if (tid == MOE_E - 1) expert_offsets[MOE_E] = total;
+  if (c > 0) active_experts[(act - 1) + s_warp_act[wid]] = tid;
+  if (tid >= s_total_act) active_experts[tid] = -1;
+  __syncthreads();
+
+  if (my_e >= 0) {
+    const int dst = s_cnt[my_e] + local_rank;
+    sorted_tok_idx[dst] = tid >> 3;
+    sorted_orig_slot[dst] = tid;
+  }
+#if (__CUDA_ARCH__ >= 900)
+  __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 extern "C" __global__ void __launch_bounds__(512, 1) moe_bucket_scan_v2(
     const int* __restrict__ topk_ids,
     int* __restrict__ expert_offsets,
@@ -2852,6 +3107,93 @@ extern "C" __global__ void __launch_bounds__(512, 1) moe_bucket_scan_v2(
       s_warp_act[lane] = wa - own_a;
     }
     if (lane == 15) s_total_act = wa;
+  }
+  __syncthreads();
+
+  const int exc_off = (off - c) + s_warp_off[wid];
+  expert_offsets[tid] = exc_off;
+  expert_write_pos[tid] = exc_off;
+  if (tid == MOE_E - 1) expert_offsets[MOE_E] = off + s_warp_off[wid];
+  if (c > 0) active_experts[(act - 1) + s_warp_act[wid]] = tid;
+  if (tid >= s_total_act) active_experts[tid] = -1;
+
+#if (__CUDA_ARCH__ >= 900)
+  __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) moe_bucket_scan_v2_meta(
+    const int* __restrict__ topk_ids,
+    int* __restrict__ expert_offsets,
+    int* __restrict__ expert_write_pos,
+    int* __restrict__ active_experts,
+    int* __restrict__ moe_meta,
+    int T) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+
+  __shared__ int s_cnt[MOE_E];
+  __shared__ int s_warp_off[16];
+  __shared__ int s_warp_act[16];
+  __shared__ int s_total_act;
+
+  s_cnt[tid] = 0;
+  __syncthreads();
+
+#if (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  const int total_v4 = T * 2;
+  const int4* topk_v4 = reinterpret_cast<const int4*>(topk_ids);
+  for (int i = tid; i < total_v4; i += MOE_E) {
+    const int4 v = topk_v4[i];
+    atomicAdd(&s_cnt[v.x], 1);
+    atomicAdd(&s_cnt[v.y], 1);
+    atomicAdd(&s_cnt[v.z], 1);
+    atomicAdd(&s_cnt[v.w], 1);
+  }
+  __syncthreads();
+
+  const int c = s_cnt[tid];
+  int off = c;
+  int act = (c > 0) ? 1 : 0;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int vo = __shfl_up_sync(0xffffffffu, off, d);
+    const int va = __shfl_up_sync(0xffffffffu, act, d);
+    if (lane >= d) { off += vo; act += va; }
+  }
+  if (lane == 31) {
+    s_warp_off[wid] = off;
+    s_warp_act[wid] = act;
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+    int wo = (lane < 16) ? s_warp_off[lane] : 0;
+    int wa = (lane < 16) ? s_warp_act[lane] : 0;
+    const int own_o = wo;
+    const int own_a = wa;
+#pragma unroll
+    for (int d = 1; d < 16; d <<= 1) {
+      const int vo = __shfl_up_sync(0xffffffffu, wo, d);
+      const int va = __shfl_up_sync(0xffffffffu, wa, d);
+      if (lane >= d) { wo += vo; wa += va; }
+    }
+    if (lane < 16) {
+      s_warp_off[lane] = wo - own_o;
+      s_warp_act[lane] = wa - own_a;
+    }
+    if (lane == 15) {
+      s_total_act = wa;
+      moe_meta[0] = wa;
+      moe_meta[1] = 0;
+      moe_meta[2] = 0;
+      moe_meta[3] = 0;
+    }
   }
   __syncthreads();
 
@@ -4056,7 +4398,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) moe_mxfp4_down_v5_nr4_bm12(
 // 10a. Multi-warp-per-token fused 1-CTA route + bucket scan + scatter (T=2..8)
 // Grid: [1, 1, 1], Block: [512, 1, 1], PDL enabled
 // ----------------------------------------------------------------------------
-template <int WPT>
+template <int WPT, bool WRITE_META = false>
 __device__ __forceinline__ void moe_route_bucket_fused_impl(
     const float* __restrict__ logits,
     const float* __restrict__ expert_bias,
@@ -4066,6 +4408,7 @@ __device__ __forceinline__ void moe_route_bucket_fused_impl(
     int* __restrict__ active_experts,
     int* __restrict__ sorted_tok_idx,
     int* __restrict__ sorted_orig_slot,
+    int* __restrict__ moe_meta,
     int T) {
   static constexpr int MAX_T = 16 / WPT;
   static constexpr int GPW = 8 / WPT;
@@ -4246,7 +4589,16 @@ __device__ __forceinline__ void moe_route_bucket_fused_impl(
       if (lane >= d) { wo += vo; wa += va; }
     }
     if (lane < 16) { s_warp_off[lane] = wo - own_o; s_warp_act[lane] = wa - own_a; }
-    if (lane == 15) { expert_offsets[MOE_E] = wo; s_total_act = wa; }
+    if (lane == 15) {
+      expert_offsets[MOE_E] = wo;
+      s_total_act = wa;
+      if constexpr (WRITE_META) {
+        moe_meta[0] = wa;
+        moe_meta[1] = 0;
+        moe_meta[2] = 0;
+        moe_meta[3] = 0;
+      }
+    }
   }
   __syncthreads();
 
@@ -4272,8 +4624,16 @@ __device__ __forceinline__ void moe_route_bucket_fused_impl(
 extern "C" __global__ void __launch_bounds__(512, 1) moe_route_bucket_fused_w8(
     const float* logits, const float* expert_bias, int* topk_ids, float* topk_weights,
     int* expert_offsets, int* active_experts, int* sorted_tok_idx, int* sorted_orig_slot, int T) {
-  moe_route_bucket_fused_impl<8>(logits, expert_bias, topk_ids, topk_weights,
-                                 expert_offsets, active_experts, sorted_tok_idx, sorted_orig_slot, T);
+  moe_route_bucket_fused_impl<8, false>(logits, expert_bias, topk_ids, topk_weights,
+                                        expert_offsets, active_experts, sorted_tok_idx, sorted_orig_slot, nullptr, T);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) moe_route_bucket_fused_w8_meta(
+    const float* logits, const float* expert_bias, int* topk_ids, float* topk_weights,
+    int* expert_offsets, int* active_experts, int* sorted_tok_idx, int* sorted_orig_slot,
+    int* moe_meta, int T) {
+  moe_route_bucket_fused_impl<8, true>(logits, expert_bias, topk_ids, topk_weights,
+                                       expert_offsets, active_experts, sorted_tok_idx, sorted_orig_slot, moe_meta, T);
 }
 
 // ----------------------------------------------------------------------------
@@ -5043,3 +5403,4 @@ extern "C" __global__ void __launch_bounds__(128, 4) moe_mxfp4_down_v6_nr4_bm8(
     bf16* expert_out) {
   down_v6_nr4_dbuf_impl<8>(inter, w2, s2, active_experts, expert_offsets, sorted_orig_slot, expert_out);
 }
+
