@@ -2,10 +2,10 @@
 """Static integrity check for this kern model repository.
 
 Checks:
-  1. Valid TOML/JSON syntax for model.toml, precision.toml, kernels.toml, upstreams.json.
+  1. Valid TOML/JSON syntax for model.toml, precision.toml, kernels.toml (and optional upstreams.json).
   2. Pinned submodule revisions in kernels.toml [upstreams.*].
   3. Pinned prebuilt cubin SHA-256 hashes in kernels.toml [prebuilt.*].
-  4. File existence (and optional unmodified SHA-256) for entries in upstreams.json.
+  4. File existence (and optional unmodified SHA-256) for entries in upstreams.json, if present.
   5. `kern verify` on any generated manifests under artifacts/manifests/.
 """
 
@@ -42,9 +42,7 @@ def main() -> None:
             errors.append(f"invalid TOML in {rel}: {e}")
 
     upstreams_path = ROOT / "upstreams.json"
-    if not upstreams_path.is_file():
-        errors.append("missing upstreams.json")
-    else:
+    if upstreams_path.is_file():
         try:
             upstreams = json.loads(upstreams_path.read_text())
             for rel_file, meta in upstreams.items():

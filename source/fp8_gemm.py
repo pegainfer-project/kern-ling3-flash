@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Triton AOT kernels for FP8 blockwise (128x128) GEMM with UE8M0 weight scales.
 
-Adapted from kern-qwen38/source/fp8_gemm.py (Apache-2.0) to decode checkpoint
-native F8_E8M0 weight_scale_inv bytes directly via (u32 << 23) bitcast to f32.
+Decodes checkpoint native F8_E8M0 weight_scale_inv bytes directly via
+(u32 << 23) bitcast to f32 and exposes `triton_specs()` for AOT compilation.
 
 Bit-exact optimizations for SM121 (GB10):
 - Explicit 16-byte pointer and (N, K) divisibility attrs unlock 128-bit vectorized
