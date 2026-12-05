@@ -2321,7 +2321,9 @@ def main() -> None:
         rel_kernels = os.path.relpath(ROOT / "artifacts" / "kernels" / arch, ROOT)
         prof_cfg = model_cfg["profiles"][args.profile]
         default_capacity = max(65536, int(prof_cfg.get("max_context", 32768)) * 4)
-        write_kern_toml(rel_manifest, rel_kernels, ckpt_path or None, args.profile, capacity=default_capacity)
+        local_ckpt = args.checkpoint or (ckpt_path if ckpt_path and Path(ckpt_path).is_dir() else "")
+        local_ckpt = local_ckpt or os.environ.get("KERN_WEIGHTS", "")
+        write_kern_toml(rel_manifest, rel_kernels, local_ckpt or None, args.profile, capacity=default_capacity)
 
     if not args.no_verify:
         if shutil.which(args.kern_bin):

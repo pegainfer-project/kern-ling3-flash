@@ -3,7 +3,7 @@
 [model]
 name = "ling-3.0-flash-fp4"
 model_type = "bailing_hybrid"
-checkpoint = "/home/lucas/data/models/Ling-3.0-flash-fp4"
+checkpoint = "inclusionAI/Ling-3.0-flash-fp4"
 architecture_reference = "https://github.com/inclusionAI/sglang/tree/ling_v3_support_mxfp4"
 
 [targets]

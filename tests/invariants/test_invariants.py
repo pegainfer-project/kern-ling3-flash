@@ -58,13 +58,13 @@ def _load_target_config() -> dict[str, str]:
         "KERN_KERNELS",
         cfg.get("kernels", str(REPO_ROOT / "artifacts/kernels/sm_121a")),
     )
-    cfg["weights"] = os.environ.get(
-        "KERN_WEIGHTS",
-        cfg.get("weights", "/home/lucas/data/models/Ling-3.0-flash-fp4"),
-    )
+    cfg["weights"] = os.environ.get("KERN_WEIGHTS", cfg.get("weights", ""))
     cfg["tokenizer"] = os.environ.get(
         "KERN_TOKENIZER",
-        cfg.get("tokenizer", str(Path(cfg["weights"]) / "tokenizer.json")),
+        cfg.get(
+            "tokenizer",
+            str(Path(cfg["weights"]) / "tokenizer.json") if cfg["weights"] else "",
+        ),
     )
     return cfg
 
@@ -74,9 +74,9 @@ CFG = _load_target_config()
 
 def _require_artifacts() -> None:
     for key in ("manifest", "kernels", "weights"):
-        p = Path(CFG[key])
-        if not p.exists():
-            pytest.skip(f"Missing {key} path: {p}")
+        val = CFG[key]
+        if not val or not Path(val).exists():
+            pytest.skip(f"Missing {key} path: {val or '<unset>'}")
 
 
 def _run_kern(

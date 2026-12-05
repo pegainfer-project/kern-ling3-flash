@@ -12,13 +12,13 @@ Usage:
   1. Start `kern-serve`:
        kern-serve --manifest artifacts/manifests/sm_121a/serve.json \
                   --kernels artifacts/kernels/sm_121a \
-                  --weights /home/lucas/data/models/Ling-3.0-flash-fp4 \
-                  --max-seqs 16 --port 8000
+                  --weights /path/to/Ling-3.0-flash-fp4 \
+                  --max-seqs 8 --port 8000
   2. Run GSM8K acceptance against local parquet files:
        .venv/bin/python tests/e2e/run_eval.py \
          --url http://127.0.0.1:8000/v1/chat/completions \
          --model ling-3.0-flash-fp4 \
-         --dataset-dir /home/lucas/data/datasets/gsm8k/main \
+         --dataset-dir /path/to/gsm8k/main \
          --limit 200 \
          --out results/gsm8k-limit200-sm121a.json
 """
@@ -133,12 +133,12 @@ def main() -> None:
     ap.add_argument("--model", default="ling-3.0-flash-fp4")
     ap.add_argument(
         "--dataset-dir",
-        default="/home/lucas/data/datasets/gsm8k/main",
-        help="Directory containing local GSM8K train/test parquet files",
+        default=os.environ.get("GSM8K_DATASET_DIR", ""),
+        help="Directory containing local GSM8K train/test parquet files (or set GSM8K_DATASET_DIR)",
     )
     ap.add_argument("--num-fewshot", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0, help="0 = full 1319 test split")
-    ap.add_argument("--concurrent", type=int, default=16)
+    ap.add_argument("--concurrent", type=int, default=8)
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=20)
@@ -156,6 +156,8 @@ def main() -> None:
     ap.add_argument("--out", default="results/gsm8k.json")
     args = ap.parse_args()
 
+    if not args.dataset_dir:
+        raise SystemExit("Pass --dataset-dir /path/to/gsm8k/main or set GSM8K_DATASET_DIR")
     lm_eval_cmd = _find_lm_eval_cmd()
     ds_dir = Path(args.dataset_dir).resolve()
     train_pq = ds_dir / "train-00000-of-00001.parquet"
