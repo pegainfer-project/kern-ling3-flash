@@ -3453,3 +3453,599 @@ def test_kda_wy_prefill_bf16_tc_fp8():
         assert torch.equal(aq_ref, aq_fus), f"aq bit mismatch T={T} zero_ow={zero_ow}"
         assert torch.equal(sa_ref.view(torch.int32), sa_fus.view(torch.int32)), f"sa bit mismatch T={T} zero_ow={zero_ow}"
         assert torch.equal(st_ref, st_fus), f"state/hist bit mismatch T={T} zero_ow={zero_ow}"
+
+
+# ============================================================================
+# 10. M = 4 Dynamic Speculative Tree Kernels (MLA, KDA, MTP Sampling & Commit)
+# ============================================================================
+
+def _pack_tree4_topo(p1: int, p2: int, p3: int) -> int:
+    assert p1 == 0 and p2 in (0, 1) and p3 in (0, 1, 2)
+    p = [0, p1, p2, p3]
+    d = [0, 0, 0, 0]
+    m = [0x1, 0, 0, 0]
+    for i in range(1, 4):
+        d[i] = d[p[i]] + 1
+        m[i] = m[p[i]] | (1 << i)
+    parents = (p[0] & 3) | ((p[1] & 3) << 2) | ((p[2] & 3) << 4) | ((p[3] & 3) << 6)
+    masks = (m[0] & 0xF) | ((m[1] & 0xF) << 4) | ((m[2] & 0xF) << 8) | ((m[3] & 0xF) << 12)
+    depths = (d[0] & 3) | ((d[1] & 3) << 2) | ((d[2] & 3) << 4) | ((d[3] & 3) << 6)
+    return parents | (masks << 8) | (depths << 24)
+
+
+def _tree4_root_path(parents: list[int], node: int) -> list[int]:
+    path = [node]
+    cur = node
+    while cur != 0:
+        cur = parents[cur]
+        path.append(cur)
+    path.reverse()
+    return path
+
+
+def test_mla_tree4_verify_and_compact():
+    """Verify M=4 tree MLA attention + KV compaction across all 6 topologies and 16-token page boundaries."""
+    torch.manual_seed(202620)
+    dev = torch.device("cuda")
+    PAGE = 16
+    LAYERS = 8
+    SLOT_BYTES = 672
+    PAGE_LAYER_BYTES = PAGE * SLOT_BYTES
+    PAGE_TOTAL_BYTES = LAYERS * PAGE_LAYER_BYTES
+    eps = 1e-6
+
+    all_topos = [
+        ("deep_chain", (0, 1, 2)),
+        ("mid_fork",   (0, 1, 1)),
+        ("root_fork",  (0, 1, 0)),
+        ("main_ext",   (0, 0, 1)),
+        ("alt_ext",    (0, 0, 2)),
+        ("fan3",       (0, 0, 0)),
+    ]
+
+    kv_norm_w = torch.randn(512, device=dev, dtype=torch.bfloat16) * 0.3 + 1.0
+    kv_b_w = torch.randn(32, 256, 512, device=dev, dtype=torch.bfloat16) * 0.08
+
+    # Part A: End-to-end MLA tree verify (q_absorb_rope + kv_cache + split_tc_m64_tree4 + reduce)
+    # against sequential rows=1 decode path along every node's true ancestor path,
+    # including 16-token page boundary crossings P in {14, 15, 30, 31, 63} and mixed seqs=4 batches!
+    batch_configs = [
+        # (seqs, P_list, topo_indices, num_splits)
+        (4, [14, 15, 30, 31], [0, 1, 2, 5], 6),
+        (4, [63, 15, 30, 14], [3, 4, 0, 5], 6),
+        (1, [31], [4], 24),
+        (1, [14], [5], 24),
+        (1, [0],  [2], 24),
+    ]
+    for seqs, P_list, topo_idxs, sp in batch_configs:
+        max_p = max(P_list) + 4
+        max_blocks = max(8, _cdiv(max_p, PAGE) + 2)
+        total_pages = seqs * max_blocks
+        kv_base = torch.zeros(total_pages * PAGE_TOTAL_BYTES, device=dev, dtype=torch.uint8)
+        # Non-contiguous shuffled page mapping per seq
+        perm = torch.randperm(total_pages, device=dev, dtype=torch.int32)
+        bt = perm.view(seqs, max_blocks).contiguous()
+
+        # Populate exact FP8 prefix KV [0 .. P-1] for each seq across layer mla_idx=3
+        mla_idx = 3
+        for s in range(seqs):
+            P = P_list[s]
+            if P > 0:
+                kv_a_pre = torch.randn(P, 576, device=dev, dtype=torch.bfloat16) * 0.5
+                pos_pre = torch.arange(P, device=dev, dtype=torch.int64)
+                slots_pre = torch.tensor(
+                    [int(bt[s, p // PAGE].item()) * PAGE + (p % PAGE) for p in range(P)],
+                    device=dev, dtype=torch.int64,
+                )
+                launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (P, 1, 1), (256, 1, 1),
+                       [kv_a_pre, kv_norm_w, pos_pre, slots_pre, kv_base, ("i32", P), ("i32", mla_idx), ("f32", eps)])
+
+        # Tree verify inputs for [seqs * 4]
+        rows = seqs * 4
+        q_proj = torch.randn(rows, 32, 192, device=dev, dtype=torch.bfloat16) * 0.4
+        kv_a = torch.randn(rows, 576, device=dev, dtype=torch.bfloat16) * 0.5
+
+        orig_pos = torch.empty(rows, device=dev, dtype=torch.int64)
+        tree_pos = torch.empty(rows, device=dev, dtype=torch.int64)
+        slots = torch.empty(rows, device=dev, dtype=torch.int64)
+        topo_vals = []
+        for s in range(seqs):
+            P = P_list[s]
+            _, (p1, p2, p3) = all_topos[topo_idxs[s]]
+            topo = _pack_tree4_topo(p1, p2, p3)
+            topo_vals.append(topo)
+            _, _, depths = _decode_tree4_topo(topo)
+            for j in range(4):
+                orig_pos[s * 4 + j] = P + j
+                tree_pos[s * 4 + j] = P + depths[j]
+                slots[s * 4 + j] = int(bt[s, (P + j) // PAGE].item()) * PAGE + ((P + j) % PAGE)
+        tree_topo = torch.tensor(topo_vals, device=dev, dtype=torch.uint32)
+
+        # Run tree4 verify pipeline
+        kv_tree = kv_base.clone()
+        q_abs = torch.empty(rows, 32, 576, device=dev, dtype=torch.bfloat16)
+        launch("mla_ops", "mla_q_absorb_rope_tc", (4, _cdiv(rows, 64), 32), (256, 1, 1),
+               [q_proj, kv_b_w, tree_pos, q_abs, ("i32", rows)])
+        launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (rows, 1, 1), (256, 1, 1),
+               [kv_a, kv_norm_w, tree_pos, slots, kv_tree, ("i32", rows), ("i32", mla_idx), ("f32", eps)])
+
+        po = torch.full((rows, 32, sp, 512), float("nan"), device=dev, dtype=torch.float32)
+        pm = torch.full((rows, 32, sp), float("nan"), device=dev, dtype=torch.float32)
+        pl = torch.full((rows, 32, sp), float("nan"), device=dev, dtype=torch.float32)
+        o_tree = torch.full((rows, 32, 512), float("nan"), device=dev, dtype=torch.bfloat16)
+        launch("mla_ops", "mla_attn_fp8_split_tc_m64_tree4", (2, seqs, sp), (256, 1, 1),
+               [q_abs, kv_tree, bt, orig_pos, tree_topo, po, pm, pl,
+                ("i32", seqs), ("i32", 4), ("i32", mla_idx), ("i32", max_blocks), ("i32", sp)], smem=94976)
+        launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (rows, 32, 1), (128, 1, 1),
+               [po, pm, pl, o_tree, ("i32", rows), ("i32", sp)])
+        assert not torch.isnan(o_tree).any()
+
+        # On deep chain seqs, verify 100% BIT-EXACT against mla_attn_fp8_split_tc_m64_v2!
+        if all(topo_idxs[s] == 0 for s in range(seqs)):
+            po_v2 = torch.full_like(po, float("nan"))
+            pm_v2 = torch.full_like(pm, float("nan"))
+            pl_v2 = torch.full_like(pl, float("nan"))
+            o_v2 = torch.full_like(o_tree, float("nan"))
+            launch("mla_ops", "mla_attn_fp8_split_tc_m64_v2", (2, seqs, sp), (256, 1, 1),
+                   [q_abs, kv_tree, bt, orig_pos, po_v2, pm_v2, pl_v2,
+                    ("i32", seqs), ("i32", 4), ("i32", mla_idx), ("i32", max_blocks), ("i32", sp)], smem=94976)
+            launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (rows, 32, 1), (128, 1, 1),
+                   [po_v2, pm_v2, pl_v2, o_v2, ("i32", rows), ("i32", sp)])
+            assert torch.equal(o_tree.view(torch.int16), o_v2.view(torch.int16))
+
+        # Reference: for every seq and every node j in 0..3, run sequential rows=1 decode
+        # along node j's true root->j path on a fresh copy of kv_base!
+        # Also run tree4 with sp=1 to verify exact single-split agreement alongside multi-split `sp`!
+        po_s1 = torch.full((rows, 32, 1, 512), float("nan"), device=dev, dtype=torch.float32)
+        pm_s1 = torch.full((rows, 32, 1), float("nan"), device=dev, dtype=torch.float32)
+        pl_s1 = torch.full((rows, 32, 1), float("nan"), device=dev, dtype=torch.float32)
+        o_tree_s1 = torch.full((rows, 32, 512), float("nan"), device=dev, dtype=torch.bfloat16)
+        launch("mla_ops", "mla_attn_fp8_split_tc_m64_tree4", (2, seqs, 1), (256, 1, 1),
+               [q_abs, kv_tree, bt, orig_pos, tree_topo, po_s1, pm_s1, pl_s1,
+                ("i32", seqs), ("i32", 4), ("i32", mla_idx), ("i32", max_blocks), ("i32", 1)], smem=94976)
+        launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (rows, 32, 1), (128, 1, 1),
+               [po_s1, pm_s1, pl_s1, o_tree_s1, ("i32", rows), ("i32", 1)])
+
+        for s in range(seqs):
+            P = P_list[s]
+            parents, _, depths = _decode_tree4_topo(topo_vals[s])
+            bt_s = bt[s:s + 1].contiguous()
+            for j in range(4):
+                path = _tree4_root_path(parents, j)
+                kv_seq = kv_base.clone()
+                o_ref_j = None
+                for step_d, node in enumerate(path):
+                    pos_d = torch.tensor([P + step_d], device=dev, dtype=torch.int64)
+                    slot_d = torch.tensor(
+                        [int(bt[s, (P + step_d) // PAGE].item()) * PAGE + ((P + step_d) % PAGE)],
+                        device=dev, dtype=torch.int64,
+                    )
+                    q_in = q_proj[s * 4 + node:s * 4 + node + 1].contiguous()
+                    kva_in = kv_a[s * 4 + node:s * 4 + node + 1].contiguous()
+                    q_abs_1 = torch.empty(1, 32, 576, device=dev, dtype=torch.bfloat16)
+                    launch("mla_ops", "mla_q_absorb_rope_tc", (4, 1, 32), (256, 1, 1),
+                           [q_in, kv_b_w, pos_d, q_abs_1, ("i32", 1)])
+                    launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (1, 1, 1), (256, 1, 1),
+                           [kva_in, kv_norm_w, pos_d, slot_d, kv_seq, ("i32", 1), ("i32", mla_idx), ("f32", eps)])
+                    if step_d == len(path) - 1:
+                        po1 = torch.full((1, 32, 1, 512), float("nan"), device=dev, dtype=torch.float32)
+                        pm1 = torch.full((1, 32, 1), float("nan"), device=dev, dtype=torch.float32)
+                        pl1 = torch.full((1, 32, 1), float("nan"), device=dev, dtype=torch.float32)
+                        o_ref_j = torch.full((1, 32, 512), float("nan"), device=dev, dtype=torch.bfloat16)
+                        launch("mla_ops", "mla_attn_fp8_split_tc_r1_v2", (1, 1, 1), (128, 1, 1),
+                               [q_abs_1, kv_seq, bt_s, pos_d, po1, pm1, pl1,
+                                ("i32", 1), ("i32", 1), ("i32", mla_idx), ("i32", max_blocks), ("i32", 1)], smem=47232)
+                        launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (1, 32, 1), (128, 1, 1),
+                               [po1, pm1, pl1, o_ref_j, ("i32", 1), ("i32", 1)])
+                ref_j = o_ref_j[0]
+                # Single-split tree4 vs sequential rows=1 decode (bit-exact when same 32-tok tile; <=1 BF16 ULP across tile shift)
+                diff_s1 = (o_tree_s1[s * 4 + j].float() - ref_j.float()).abs()
+                rel_s1 = diff_s1.norm().item() / (ref_j.float().norm().item() + 1e-12)
+                assert diff_s1.max().item() <= 5e-3 and rel_s1 < 5e-4, (
+                    f"MLA tree4(sp=1) mismatch s={s} P={P} topo={all_topos[topo_idxs[s]][0]} node={j} "
+                    f"max_abs={diff_s1.max().item()} rel_l2={rel_s1}"
+                )
+                # Multi-split tree4 (sp=6/24) vs sequential rows=1 decode (sp=1)
+                diff = (o_tree[s * 4 + j].float() - ref_j.float()).abs()
+                rel_l2 = diff.norm().item() / (ref_j.float().norm().item() + 1e-12)
+                assert diff.max().item() <= 1e-2 and rel_l2 < 1e-3, (
+                    f"MLA tree4(sp={sp}) mismatch s={s} P={P} topo={all_topos[topo_idxs[s]][0]} node={j} "
+                    f"max_abs={diff.max().item()} rel_l2={rel_l2}"
+                )
+
+    # Also verify deep chain bit-exactness explicitly vs mla_attn_fp8_split_tc_m64_v2 across P=14,15,30,31,63!
+    seqs = 5
+    P_dc = [14, 15, 30, 31, 63]
+    max_blocks = 8
+    kv_dc = torch.zeros(seqs * max_blocks * PAGE_TOTAL_BYTES, device=dev, dtype=torch.uint8)
+    bt_dc = torch.randperm(seqs * max_blocks, device=dev, dtype=torch.int32).view(seqs, max_blocks).contiguous()
+    for s, P in enumerate(P_dc):
+        kv_a_pre = torch.randn(P + 4, 576, device=dev, dtype=torch.bfloat16) * 0.5
+        pos_all = torch.arange(P + 4, device=dev, dtype=torch.int64)
+        slots_all = torch.tensor(
+            [int(bt_dc[s, p // PAGE].item()) * PAGE + (p % PAGE) for p in range(P + 4)],
+            device=dev, dtype=torch.int64,
+        )
+        launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (P + 4, 1, 1), (256, 1, 1),
+               [kv_a_pre, kv_norm_w, pos_all, slots_all, kv_dc, ("i32", P + 4), ("i32", 0), ("f32", eps)])
+    q_abs_dc = torch.randn(seqs * 4, 32, 576, device=dev, dtype=torch.bfloat16) * 0.4
+    pos_dc = torch.tensor([P + j for P in P_dc for j in range(4)], device=dev, dtype=torch.int64)
+    topo_dc = torch.full((seqs,), _pack_tree4_topo(0, 1, 2), device=dev, dtype=torch.uint32)
+    for sp in (1, 3, 6):
+        po_a = torch.full((seqs * 4, 32, sp, 512), float("nan"), device=dev, dtype=torch.float32)
+        pm_a = torch.full((seqs * 4, 32, sp), float("nan"), device=dev, dtype=torch.float32)
+        pl_a = torch.full((seqs * 4, 32, sp), float("nan"), device=dev, dtype=torch.float32)
+        o_a = torch.empty(seqs * 4, 32, 512, device=dev, dtype=torch.bfloat16)
+        launch("mla_ops", "mla_attn_fp8_split_tc_m64_v2", (2, seqs, sp), (256, 1, 1),
+               [q_abs_dc, kv_dc, bt_dc, pos_dc, po_a, pm_a, pl_a,
+                ("i32", seqs), ("i32", 4), ("i32", 0), ("i32", max_blocks), ("i32", sp)], smem=94976)
+        launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (seqs * 4, 32, 1), (128, 1, 1),
+               [po_a, pm_a, pl_a, o_a, ("i32", seqs * 4), ("i32", sp)])
+
+        po_b = torch.full_like(po_a, float("nan"))
+        pm_b = torch.full_like(pm_a, float("nan"))
+        pl_b = torch.full_like(pl_a, float("nan"))
+        o_b = torch.empty_like(o_a)
+        launch("mla_ops", "mla_attn_fp8_split_tc_m64_tree4", (2, seqs, sp), (256, 1, 1),
+               [q_abs_dc, kv_dc, bt_dc, pos_dc, topo_dc, po_b, pm_b, pl_b,
+                ("i32", seqs), ("i32", 4), ("i32", 0), ("i32", max_blocks), ("i32", sp)], smem=94976)
+        launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (seqs * 4, 32, 1), (128, 1, 1),
+               [po_b, pm_b, pl_b, o_b, ("i32", seqs * 4), ("i32", sp)])
+        assert torch.equal(o_a.view(torch.int16), o_b.view(torch.int16)), f"deep chain bit diff sp={sp}"
+
+    # Part B: mla_kv_compact_tree4 across 16-token page boundaries & all winning paths!
+    compact_cases = [
+        # (P, nacc, path)
+        (14, 3, [0, 2, 3, 0]),  # crosses page 0 (14,15) -> page 1 (16,17); copies 16->15, 17->16!
+        (15, 3, [0, 2, 3, 0]),  # crosses page 0 (15) -> page 1 (16,17,18); copies 17->16, 18->17!
+        (14, 3, [0, 1, 3, 0]),  # skips 2, copies 17->16
+        (15, 2, [0, 3, 0, 0]),  # copies 18->16
+        (30, 2, [0, 2, 0, 0]),  # crosses page 1 (30,31) -> page 2 (32,33); copies 32->31!
+        (31, 2, [0, 1, 0, 0]),  # contiguous nacc=2
+        (63, 4, [0, 1, 2, 3]),  # contiguous nacc=4
+        (14, 1, [0, 0, 0, 0]),  # nacc=1 (early return)
+    ]
+    seqs_c = len(compact_cases)
+    max_blk_c = 6
+    tot_pages_c = seqs_c * max_blk_c
+    kv_c = torch.randint(0, 256, (tot_pages_c * PAGE_TOTAL_BYTES,), device=dev, dtype=torch.uint8)
+    kv_orig = kv_c.clone()
+    bt_c = torch.randperm(tot_pages_c, device=dev, dtype=torch.int32).view(seqs_c, max_blk_c).contiguous()
+
+    slots_c = torch.empty(seqs_c * 4, device=dev, dtype=torch.int64)
+    nacc_c = torch.empty(seqs_c, device=dev, dtype=torch.int32)
+    wp_c = torch.empty(seqs_c, device=dev, dtype=torch.uint32)
+    for s, (P, n, path) in enumerate(compact_cases):
+        nacc_c[s] = n
+        wp_c[s] = (path[0] & 3) | ((path[1] & 3) << 2) | ((path[2] & 3) << 4) | ((path[3] & 3) << 6)
+        for j in range(4):
+            slots_c[s * 4 + j] = int(bt_c[s, (P + j) // PAGE].item()) * PAGE + ((P + j) % PAGE)
+
+    launch("mla_ops", "mla_kv_compact_tree4", (7, seqs_c, 1), (64, 1, 1),
+           [kv_c, slots_c, nacc_c, wp_c, ("i32", seqs_c)])
+
+    def _slot_slice(buf: torch.Tensor, slot: int, layer: int) -> torch.Tensor:
+        pg = slot >> 4
+        off = slot & 15
+        base = pg * PAGE_TOTAL_BYTES + layer * PAGE_LAYER_BYTES + off * SLOT_BYTES
+        return buf[base:base + SLOT_BYTES]
+
+    for s, (P, n, path) in enumerate(compact_cases):
+        s_slots = [int(slots_c[s * 4 + j].item()) for j in range(4)]
+        # Target layers 0..6: compacted slots 0..n-1 must match original path[0..n-1] bit-for-bit!
+        for layer in range(7):
+            for d in range(n):
+                got = _slot_slice(kv_c, s_slots[d], layer)
+                exp = _slot_slice(kv_orig, s_slots[path[d]], layer)
+                assert torch.equal(got, exp), f"compact mismatch s={s} P={P} n={n} path={path} layer={layer} d={d}"
+        # Layer 7 (MTP KV) must remain 100% untouched!
+        for j in range(4):
+            assert torch.equal(_slot_slice(kv_c, s_slots[j], 7), _slot_slice(kv_orig, s_slots[j], 7)), (
+                f"compact touched layer 7 s={s} j={j}"
+            )
+
+    # Part C: Subsequent rows=1 decode after tree4 KV write + mla_kv_compact_tree4 across page boundary
+    # (P=14, alt_ext 0->2->3, nacc=3 -> next decode at P+3=17) must be 100% BIT-EXACT vs sequential decode!
+    P_nxt = 14
+    max_blk_n = 4
+    kv_pre_n = torch.zeros(max_blk_n * PAGE_TOTAL_BYTES, device=dev, dtype=torch.uint8)
+    bt_n = torch.tensor([[2, 0, 3, 1]], device=dev, dtype=torch.int32)
+    kv_a_pre_n = torch.randn(P_nxt, 576, device=dev, dtype=torch.bfloat16) * 0.5
+    pos_pre_n = torch.arange(P_nxt, device=dev, dtype=torch.int64)
+    slots_pre_n = torch.tensor(
+        [int(bt_n[0, p // PAGE].item()) * PAGE + (p % PAGE) for p in range(P_nxt)],
+        device=dev, dtype=torch.int64,
+    )
+    launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (P_nxt, 1, 1), (256, 1, 1),
+           [kv_a_pre_n, kv_norm_w, pos_pre_n, slots_pre_n, kv_pre_n, ("i32", P_nxt), ("i32", 2), ("f32", eps)])
+
+    kv_a_tree = torch.randn(4, 576, device=dev, dtype=torch.bfloat16) * 0.5
+    kv_a_next = torch.randn(1, 576, device=dev, dtype=torch.bfloat16) * 0.5
+    q_abs_next = torch.randn(1, 32, 576, device=dev, dtype=torch.bfloat16) * 0.4
+
+    # Path 1: tree4 write with tree_positions (alt_ext: d=[0,1,1,2]) -> compact win_path=[0,2,3] -> decode at pos=17
+    kv_comp = kv_pre_n.clone()
+    tree_pos_n = torch.tensor([14, 15, 15, 16], device=dev, dtype=torch.int64)
+    slots_tree_n = torch.tensor(
+        [int(bt_n[0, (P_nxt + j) // PAGE].item()) * PAGE + ((P_nxt + j) % PAGE) for j in range(4)],
+        device=dev, dtype=torch.int64,
+    )
+    launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (4, 1, 1), (256, 1, 1),
+           [kv_a_tree, kv_norm_w, tree_pos_n, slots_tree_n, kv_comp, ("i32", 4), ("i32", 2), ("f32", eps)])
+    nacc_n = torch.tensor([3], device=dev, dtype=torch.int32)
+    wp_n = torch.tensor([0 | (2 << 2) | (3 << 4)], device=dev, dtype=torch.uint32)
+    launch("mla_ops", "mla_kv_compact_tree4", (7, 1, 1), (64, 1, 1),
+           [kv_comp, slots_tree_n, nacc_n, wp_n, ("i32", 1)])
+
+    pos_17 = torch.tensor([17], device=dev, dtype=torch.int64)
+    slot_17 = torch.tensor([int(bt_n[0, 17 // PAGE].item()) * PAGE + (17 % PAGE)], device=dev, dtype=torch.int64)
+    launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (1, 1, 1), (256, 1, 1),
+           [kv_a_next, kv_norm_w, pos_17, slot_17, kv_comp, ("i32", 1), ("i32", 2), ("f32", eps)])
+    po_c = torch.full((1, 32, 4, 512), float("nan"), device=dev, dtype=torch.float32)
+    pm_c = torch.full((1, 32, 4), float("nan"), device=dev, dtype=torch.float32)
+    pl_c = torch.full((1, 32, 4), float("nan"), device=dev, dtype=torch.float32)
+    o_comp = torch.empty(1, 32, 512, device=dev, dtype=torch.bfloat16)
+    launch("mla_ops", "mla_attn_fp8_split_tc_r1_v2", (1, 1, 4), (128, 1, 1),
+           [q_abs_next, kv_comp, bt_n, pos_17, po_c, pm_c, pl_c,
+            ("i32", 1), ("i32", 1), ("i32", 2), ("i32", max_blk_n), ("i32", 4)], smem=47232)
+    launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (1, 32, 1), (128, 1, 1),
+           [po_c, pm_c, pl_c, o_comp, ("i32", 1), ("i32", 4)])
+
+    # Path 2: sequential writes for nodes [0, 2, 3] at pos 14, 15, 16 -> decode at pos=17
+    kv_seq_n = kv_pre_n.clone()
+    for step_d, node in enumerate([0, 2, 3]):
+        pd = torch.tensor([P_nxt + step_d], device=dev, dtype=torch.int64)
+        sd = torch.tensor(
+            [int(bt_n[0, (P_nxt + step_d) // PAGE].item()) * PAGE + ((P_nxt + step_d) % PAGE)],
+            device=dev, dtype=torch.int64,
+        )
+        launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (1, 1, 1), (256, 1, 1),
+               [kv_a_tree[node:node + 1].contiguous(), kv_norm_w, pd, sd, kv_seq_n, ("i32", 1), ("i32", 2), ("f32", eps)])
+    launch("mla_ops", "mla_kv_norm_rope_cache_fp8_v2", (1, 1, 1), (256, 1, 1),
+           [kv_a_next, kv_norm_w, pos_17, slot_17, kv_seq_n, ("i32", 1), ("i32", 2), ("f32", eps)])
+    po_r = torch.full_like(po_c, float("nan"))
+    pm_r = torch.full_like(pm_c, float("nan"))
+    pl_r = torch.full_like(pl_c, float("nan"))
+    o_seq = torch.empty_like(o_comp)
+    launch("mla_ops", "mla_attn_fp8_split_tc_r1_v2", (1, 1, 4), (128, 1, 1),
+           [q_abs_next, kv_seq_n, bt_n, pos_17, po_r, pm_r, pl_r,
+            ("i32", 1), ("i32", 1), ("i32", 2), ("i32", max_blk_n), ("i32", 4)], smem=47232)
+    launch("mla_ops", "mla_attn_fp8_reduce_vec_pdl", (1, 32, 1), (128, 1, 1),
+           [po_r, pm_r, pl_r, o_seq, ("i32", 1), ("i32", 4)])
+    assert torch.equal(o_comp.view(torch.int16), o_seq.view(torch.int16))
+
+
+def test_kda_tree4_verify_and_commit():
+    """Verify 100% BIT-EXACT kda_verify_fused_b_tree4 + commit vs sequential kda_decode_fused_b across all 6 topologies."""
+    torch.manual_seed(202621)
+    dev = torch.device("cuda")
+    max_seqs = 8
+    H_in = 2560
+    line_bytes = 2170880
+    state_bytes = 2097152
+    eps = 1e-6
+
+    conv_w = torch.randn(12288, 4, device=dev, dtype=torch.bfloat16) * 0.25
+    b_w = torch.randn(32, H_in, device=dev, dtype=torch.bfloat16) * 0.08
+    A_log = torch.randn(32, device=dev, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn(4096, device=dev, dtype=torch.float32) * 0.5
+    o_norm_w = torch.randn(128, device=dev, dtype=torch.bfloat16) * 0.5 + 1.0
+
+    num_kda_layers = 35
+    lines = torch.zeros(num_kda_layers, max_seqs, device=dev, dtype=torch.int32)
+    # Test on 2 distinct layers (lk=0 and lk=1) with non-trivial line mapping
+    for lk in range(2):
+        for s in range(max_seqs):
+            lines[lk, s] = (lk * max_seqs + ((s * 3 + 1) % max_seqs))
+
+    # All 6 canonical M = 4 topologies paired with every non-trivial winning path (nacc 1..4)
+    cases = [
+        # (name, (p1, p2, p3), win_paths_to_test)
+        ("deep_chain", (0, 1, 2), [[0], [0, 1], [0, 1, 2], [0, 1, 2, 3]]),
+        ("mid_fork",   (0, 1, 1), [[0], [0, 1, 2], [0, 1, 3]]),
+        ("root_fork",  (0, 1, 0), [[0, 1, 2], [0, 3]]),
+        ("main_ext",   (0, 0, 1), [[0, 1, 3], [0, 2]]),
+        ("alt_ext",    (0, 0, 2), [[0, 1], [0, 2], [0, 2, 3]]),
+        ("fan3",       (0, 0, 0), [[0], [0, 1], [0, 2], [0, 3]]),
+    ]
+
+    # Build mixed seqs=4 batches covering every single (topology, winning_path) pair!
+    flat_cases = [(name, ps, wp) for name, ps, wps in cases for wp in wps]
+    for batch_start in range(0, len(flat_cases), 4):
+        batch = flat_cases[batch_start:batch_start + 4]
+        seqs = len(batch)
+        rows = seqs * 4
+        lk = (batch_start // 4) % 2
+
+        st_init = torch.empty(2 * max_seqs * line_bytes, device=dev, dtype=torch.uint8)
+        for idx_l in range(2 * max_seqs):
+            base = idx_l * line_bytes
+            st_init[base:base + state_bytes].view(torch.float32).copy_(
+                torch.randn(32 * 128 * 128, device=dev, dtype=torch.float32) * 0.1
+            )
+            st_init[base + state_bytes:base + line_bytes].view(torch.bfloat16).copy_(
+                torch.randn(3 * 12288, device=dev, dtype=torch.bfloat16) * 0.4
+            )
+
+        h_norm = torch.randn(rows, H_in, device=dev, dtype=torch.bfloat16) * 0.5
+        qkvfg = torch.randn(rows, 20480, device=dev, dtype=torch.bfloat16) * 0.4
+        topo_vals = [_pack_tree4_topo(*ps) for _, ps, _ in batch]
+        tree_topo = torch.tensor(topo_vals, device=dev, dtype=torch.uint32)
+        nacc = torch.tensor([len(wp) for _, _, wp in batch], device=dev, dtype=torch.int32)
+        win_path = torch.tensor(
+            [sum((wp[d] & 3) << (2 * d) for d in range(len(wp))) for _, _, wp in batch],
+            device=dev, dtype=torch.uint32,
+        )
+
+        # Run tree4 verify + conv1d commit + state replay commit on layer `lk`
+        st_tree = st_init.clone()
+        conv_raw = torch.empty(2, max_seqs, 4, 12288, device=dev, dtype=torch.bfloat16)
+        replay = torch.empty(2, max_seqs, 3, 32, 388, device=dev, dtype=torch.float32)
+        o_tree = torch.empty(rows, 4096, device=dev, dtype=torch.bfloat16)
+
+        launch("kda_ops", "kda_verify_fused_b_tree4", (32, seqs, 1), (256, 1, 1),
+               [qkvfg, conv_w, h_norm, b_w, A_log, dt_bias, o_norm_w, st_tree, lines, tree_topo,
+                conv_raw, replay, o_tree, ("i32", seqs), ("i32", lk), ("i32", max_seqs), ("f32", eps)])
+        # Commit only layer `lk` (launch z=1 with layer offset, or z=2 when lk==0..1; pass lk via slice!)
+        # Actually kda_conv1d_commit_tree4_vec uses lk = blockIdx.z; for unit testing all layers up to lk+1,
+        # also run verify on layer 0 if lk == 1 so both layers have valid conv_raw/replay!
+        if lk == 1:
+            o_dummy = torch.empty_like(o_tree)
+            launch("kda_ops", "kda_verify_fused_b_tree4", (32, seqs, 1), (256, 1, 1),
+                   [qkvfg, conv_w, h_norm, b_w, A_log, dt_bias, o_norm_w, st_tree, lines, tree_topo,
+                    conv_raw, replay, o_dummy, ("i32", seqs), ("i32", 0), ("i32", max_seqs), ("f32", eps)])
+        launch("kda_ops", "kda_conv1d_commit_tree4_vec", (12, seqs, lk + 1), (128, 1, 1),
+               [conv_raw, st_tree, lines, nacc, win_path, ("i32", seqs), ("i32", max_seqs)])
+        launch("kda_ops", "kda_state_commit_replay_tree4", (32, seqs, lk + 1), (256, 1, 1),
+               [replay, st_tree, lines, nacc, win_path, ("i32", seqs), ("i32", max_seqs)])
+
+        # Reference: run kda_decode_fused_b sequentially along EVERY node's ancestor path AND winning path!
+        lines_1 = torch.zeros(num_kda_layers, max_seqs, device=dev, dtype=torch.int32)
+        for s, (name, ps, wp) in enumerate(batch):
+            parents = [0, ps[0], ps[1], ps[2]]
+            line_id = int(lines[lk, s].item())
+            base = line_id * line_bytes
+            lines_1[lk, 0] = 0
+
+            # Verify every node j in 0..3 output is 100% BIT-EXACT vs sequential kda_decode_fused_b!
+            for j in range(4):
+                node_path = _tree4_root_path(parents, j)
+                st_ref = st_init[base:base + line_bytes].clone()
+                o_step = torch.empty(1, 4096, device=dev, dtype=torch.bfloat16)
+                for node in node_path:
+                    r_idx = s * 4 + node
+                    launch("kda_ops", "kda_decode_fused_b", (32, 1, 1), (256, 1, 1),
+                           [qkvfg[r_idx:r_idx + 1].contiguous(), conv_w,
+                            h_norm[r_idx:r_idx + 1].contiguous(), b_w, A_log, dt_bias, o_norm_w,
+                            st_ref, lines_1, o_step, ("i32", 1), ("i32", lk), ("i32", max_seqs), ("f32", eps)])
+                assert torch.equal(o_tree[s * 4 + j].view(torch.int16), o_step[0].view(torch.int16)), (
+                    f"KDA tree4 output bit diff name={name} wp={wp} node={j} "
+                    f"max_abs={(o_tree[s * 4 + j].float() - o_step[0].float()).abs().max().item()}"
+                )
+
+            # Verify committed state S and conv_hist after winning path `wp` are 100% BIT-EXACT!
+            st_win = st_init[base:base + line_bytes].clone()
+            o_step = torch.empty(1, 4096, device=dev, dtype=torch.bfloat16)
+            for node in wp:
+                r_idx = s * 4 + node
+                launch("kda_ops", "kda_decode_fused_b", (32, 1, 1), (256, 1, 1),
+                       [qkvfg[r_idx:r_idx + 1].contiguous(), conv_w,
+                        h_norm[r_idx:r_idx + 1].contiguous(), b_w, A_log, dt_bias, o_norm_w,
+                        st_win, lines_1, o_step, ("i32", 1), ("i32", lk), ("i32", max_seqs), ("f32", eps)])
+            got_line = st_tree[base:base + line_bytes]
+            assert torch.equal(got_line[:state_bytes].view(torch.int32), st_win[:state_bytes].view(torch.int32)), (
+                f"KDA tree4 state S bit diff name={name} wp={wp} "
+                f"max_abs={(got_line[:state_bytes].view(torch.float32) - st_win[:state_bytes].view(torch.float32)).abs().max().item()}"
+            )
+            assert torch.equal(got_line[state_bytes:], st_win[state_bytes:]), (
+                f"KDA tree4 conv_hist bit diff name={name} wp={wp}"
+            )
+
+
+def test_mtp_tree4_sampling_and_commit():
+    """Verify mtp_expand_sampling_tree4 + mtp_tree4_count_and_commit across all topologies & nacc=1..4."""
+    torch.manual_seed(202622)
+    dev = torch.device("cuda")
+    H = 2560
+    seqs = 8
+
+    # 8 sequences covering all 6 topologies and all nacc in {1, 2, 3, 4} & non-contiguous winning paths:
+    #   seq 0: deep_chain (0->1->2->3), all 3 draft tokens accepted -> nacc=4, path=[0,1,2,3]
+    #   seq 1: deep_chain (0->1->2->3), 0 draft tokens accepted     -> nacc=1, path=[0]
+    #   seq 2: mid_fork   (0->1->{2,3}), branch 0->1->3 wins        -> nacc=3, path=[0,1,3]
+    #   seq 3: root_fork  (0->1->2, 0->3), branch 0->3 wins         -> nacc=2, path=[0,3]
+    #   seq 4: main_ext   (0->1->3, 0->2), branch 0->2 wins         -> nacc=2, path=[0,2]
+    #   seq 5: alt_ext    (0->1, 0->2->3), branch 0->2->3 wins      -> nacc=3, path=[0,2,3]
+    #   seq 6: fan3       (0->{1,2,3}), branch 0->3 wins            -> nacc=2, path=[0,3]
+    #   seq 7: fan3       (0->{1,2,3}), none matches                -> nacc=1, path=[0]
+    specs = [
+        ((0, 1, 2), [10, 11, 12, 13], [11, 12, 13, 99], 4, [0, 1, 2, 3], [11, 12, 13, 99]),
+        ((0, 1, 2), [20, 21, 22, 23], [88, 22, 23, 99], 1, [0, 0, 0, 0], [88, 0,  0,  0]),
+        ((0, 1, 1), [30, 31, 32, 33], [31, 33, 77, 66], 3, [0, 1, 3, 0], [31, 33, 66, 0]),
+        ((0, 1, 0), [40, 41, 42, 43], [43, 42, 77, 55], 2, [0, 3, 0, 0], [43, 55, 0,  0]),
+        ((0, 0, 1), [50, 51, 52, 53], [52, 53, 44, 77], 2, [0, 2, 0, 0], [52, 44, 0,  0]),
+        ((0, 0, 2), [60, 61, 62, 63], [62, 77, 63, 71], 3, [0, 2, 3, 0], [62, 63, 71, 0]),
+        ((0, 0, 0), [70, 71, 72, 73], [73, 81, 82, 83], 2, [0, 3, 0, 0], [73, 83, 0,  0]),
+        ((0, 0, 0), [80, 81, 82, 83], [91, 92, 93, 94], 1, [0, 0, 0, 0], [91, 0,  0,  0]),
+    ]
+
+    topos = torch.tensor([_pack_tree4_topo(*sp[0]) for sp in specs], device=dev, dtype=torch.uint32)
+    verify_ids = torch.tensor([t for sp in specs for t in sp[1]], device=dev, dtype=torch.int64)
+    sampled_toks = torch.tensor([t for sp in specs for t in sp[2]], device=dev, dtype=torch.int64)
+
+    # 1) Test mtp_expand_sampling_tree4
+    temp = torch.linspace(0.1, 0.8, seqs, device=dev, dtype=torch.float32)
+    topk = torch.arange(10, 10 + seqs, device=dev, dtype=torch.int32)
+    topp = torch.linspace(0.5, 0.99, seqs, device=dev, dtype=torch.float32)
+    minp = torch.linspace(0.0, 0.1, seqs, device=dev, dtype=torch.float32)
+    seed = torch.arange(100, 100 + seqs, device=dev, dtype=torch.int64)
+    seq_lens = torch.tensor([20 + s * 7 for s in range(seqs)], device=dev, dtype=torch.int32)
+
+    r_temp = torch.empty(seqs * 4, device=dev, dtype=torch.float32)
+    r_topk = torch.empty(seqs * 4, device=dev, dtype=torch.int32)
+    r_topp = torch.empty(seqs * 4, device=dev, dtype=torch.float32)
+    r_minp = torch.empty(seqs * 4, device=dev, dtype=torch.float32)
+    r_seed = torch.empty(seqs * 4, device=dev, dtype=torch.int64)
+    r_slen = torch.empty(seqs * 4, device=dev, dtype=torch.int32)
+
+    launch("spec_mtp", "mtp_expand_sampling_tree4", (seqs, 1, 1), (32, 1, 1),
+           [temp, topk, topp, minp, seed, seq_lens, topos,
+            r_temp, r_topk, r_topp, r_minp, r_seed, r_slen, ("i32", seqs), ("i32", 4)])
+
+    for s in range(seqs):
+        _, _, depths = _decode_tree4_topo(int(topos[s].item()))
+        for j in range(4):
+            row = s * 4 + j
+            assert r_temp[row].item() == temp[s].item()
+            assert r_topk[row].item() == topk[s].item()
+            assert r_topp[row].item() == topp[s].item()
+            assert r_minp[row].item() == minp[s].item()
+            assert r_seed[row].item() == seed[s].item()
+            assert r_slen[row].item() == seq_lens[s].item() - 3 + depths[j]
+
+    # 2) Test mtp_tree4_count_and_commit
+    positions = torch.tensor([14 + s * 17 + j for s in range(seqs) for j in range(4)], device=dev, dtype=torch.int64)
+    slots = torch.tensor([100 + s * 20 + j for s in range(seqs) for j in range(4)], device=dev, dtype=torch.int64)
+    h_verify = torch.randn(seqs * 4, H, device=dev, dtype=torch.bfloat16)
+    mtp_carry = torch.zeros(seqs, H, device=dev, dtype=torch.bfloat16)
+    mtp_lines = torch.tensor([[seqs - 1 - s for s in range(seqs)]], device=dev, dtype=torch.int32)
+
+    out_tokens = torch.full((seqs * 4,), -1, device=dev, dtype=torch.int64)
+    nacc = torch.full((seqs,), -1, device=dev, dtype=torch.int32)
+    win_path = torch.full((seqs,), 0xFFFFFFFF, device=dev, dtype=torch.uint32)
+    c_tok = torch.full((seqs * 4,), -9, device=dev, dtype=torch.int64)
+    c_pos = torch.full((seqs * 4,), -9, device=dev, dtype=torch.int64)
+    c_slot = torch.full((seqs * 4,), -9, device=dev, dtype=torch.int64)
+    c_h = torch.full((seqs * 4, H), float("nan"), device=dev, dtype=torch.bfloat16)
+
+    sampled_orig = sampled_toks.clone()
+    launch("spec_mtp", "mtp_tree4_count_and_commit", (seqs, 1, 1), (256, 1, 1),
+           [verify_ids, topos, sampled_toks, positions, slots, h_verify, mtp_carry, mtp_lines,
+            out_tokens, nacc, win_path, c_tok, c_pos, c_slot, c_h, ("i32", seqs)])
+
+    # sampled_toks must be untouched (no in-place aliasing)
+    assert torch.equal(sampled_toks, sampled_orig)
+
+    for s, (_, _, _, exp_acc, exp_path, exp_out) in enumerate(specs):
+        assert nacc[s].item() == exp_acc, f"seq {s} nacc={nacc[s].item()} vs {exp_acc}"
+        assert out_tokens[s * 4:(s + 1) * 4].tolist() == exp_out, f"seq {s} out_tokens mismatch"
+        wp_got = int(win_path[s].item())
+        path_got = [(wp_got >> (2 * d)) & 3 for d in range(4)]
+        assert path_got == exp_path, f"seq {s} win_path={path_got} vs {exp_path}"
+
+        line = int(mtp_lines[0, s].item())
+        assert torch.equal(mtp_carry[line], h_verify[s * 4 + exp_path[exp_acc - 1]]), f"seq {s} carry mismatch"
+
+        for r in range(4):
+            row = s * 4 + r
+            if r < exp_acc - 1:
+                assert c_tok[row].item() == exp_out[r]
+                assert c_pos[row].item() == positions[row].item()
+                assert c_slot[row].item() == slots[row].item()
+                assert torch.equal(c_h[row], h_verify[s * 4 + exp_path[r]])
+            else:
+                assert c_tok[row].item() == 0
+                assert c_pos[row].item() == 0
+                assert c_slot[row].item() == -1
+                assert torch.equal(c_h[row], torch.zeros(H, device=dev, dtype=torch.bfloat16))
+

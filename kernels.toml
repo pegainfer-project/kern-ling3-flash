@@ -57,13 +57,13 @@ flags = "plain"
 includes = []
 
 [kernels.kda_ops]
-sha256 = { sm_121a = "1f5792d9f060d45a58ad660153eceaf939c22630b08b4352a0a48bdd76018cdf" }
+sha256 = { sm_121a = "6079f4b1056e486b1278bb6efc2fdbcaeb0c6767bda80432e4669d2a7294d59a" }
 source = "source/kda_ops.cu"
 flags = "plain"
 includes = []
 
 [kernels.mla_ops]
-sha256 = { sm_121a = "62155f60073abc34302f5efd14a5b12def3f1b19c024fc55a16505101e7f2268" }
+sha256 = { sm_121a = "87fc307df37785eb93e2053ba507cec3e2a13eca55f58518bbbd45179282894f" }
 source = "source/mla_ops.cu"
 flags = "plain"
 includes = []
@@ -87,7 +87,7 @@ flags = "plain"
 includes = []
 
 [kernels.spec_mtp]
-sha256 = { sm_121a = "ce8c4d53c3bc99735433b1c37061e8ab30b374e18d9802f6ce5b340e339d4439" }
+sha256 = { sm_121a = "3a19a7e752c873fe7fe9e7f6a3620f0142f5ea832e8da49cbbae0cd37a0f5a63" }
 source = "source/spec_mtp.cu"
 flags = "plain"
 includes = []
