@@ -583,6 +583,18 @@ def build_manifest(
     mb.buffer("mtp_draft_toks", "i64", ["seqs", max_spec_k], "workspace")
     mb.buffer("verify_ids", "i64", ["tokens"], "workspace")
 
+    # M = 4 dynamic speculative tree workspaces (round_k3 only)
+    mb.buffer("mtp_top4_ids", "i64", ["seqs", 4], "workspace")
+    mb.buffer("mtp_top4_probs", "f32", ["seqs", 4], "workspace")
+    mb.buffer("mtp_h_stage0", "bf16", ["seqs", H], "workspace")
+    mb.buffer("tree_cand_ids", "i64", ["seqs", 5], "workspace")
+    mb.buffer("tree_cand_probs", "f32", ["seqs", 5], "workspace")
+    mb.buffer("tree_branch", "i32", ["seqs"], "workspace")
+    mb.buffer("tree_positions", "i64", ["tokens"], "workspace")
+    mb.buffer("tree_topo", "u32", ["seqs"], "workspace")
+    mb.buffer("verify_sampled_toks", "i64", ["tokens"], "workspace")
+    mb.buffer("tree_win_path", "u32", ["seqs"], "workspace")
+
     # Round expanded sampling params (size = max_round_rows = 32)
     mb.buffer("row_temperature", "f32", [max_round_rows], "workspace")
     mb.buffer("row_top_k", "i32", [max_round_rows], "workspace")
@@ -1034,6 +1046,108 @@ def build_manifest(
         scratch={
             "part_val": {"dtype": "f32", "shape": [max_seqs, 144]},
             "part_idx": {"dtype": "i32", "shape": [max_seqs, 144]},
+        },
+    )
+    lm_head_int4_top4_part_params = [
+        "in buffer<bf16>",
+        "in buffer<u8>",
+        "in buffer<bf16>",
+        "out buffer<f32>",
+        "out buffer<i32>",
+        "out buffer<f32>",
+        "out buffer<f32>",
+        "i32",
+        "i32",
+        "i32",
+    ]
+    lm_head_int4_top4_part_args = [
+        {"param": 0},
+        {"param": 1},
+        {"param": 2},
+        {"scratch": "part_val"},
+        {"scratch": "part_idx"},
+        {"scratch": "part_max"},
+        {"scratch": "part_sum"},
+        {"param": 5},
+        {"param": 6},
+        {"param": 7},
+    ]
+    mb.op(
+        "lm_head_int4_top4_seqs",
+        [
+            "in buffer<bf16>",
+            "in buffer<u8>",
+            "in buffer<bf16>",
+            "out buffer<i64>",
+            "out buffer<f32>",
+            "i32",
+            "i32",
+            "i32",
+        ],
+        [
+            {
+                "module": "lm_head_int8",
+                "entry": "lm_head_int4_g128_m1_top4_part",
+                "grid": [144, 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "seqs", "max": 1},
+                "params": lm_head_int4_top4_part_params,
+                "args": lm_head_int4_top4_part_args,
+            },
+            {
+                "module": "lm_head_int8",
+                "entry": "lm_head_int4_g128_m8_top4_part",
+                "grid": [144, 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "seqs", "min": 2, "max": 8},
+                "params": lm_head_int4_top4_part_params,
+                "args": lm_head_int4_top4_part_args,
+            },
+            {
+                "module": "lm_head_int8",
+                "entry": "lm_head_int4_g128_m16_top4_part",
+                "grid": [144, 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "when": {"var": "seqs", "min": 9, "max": 16},
+                "params": lm_head_int4_top4_part_params,
+                "args": lm_head_int4_top4_part_args,
+            },
+            {
+                "module": "lm_head_int8",
+                "entry": "lm_head_top4_finalize",
+                "grid": ["seqs", 1, 1],
+                "block": [256, 1, 1],
+                "pdl": True,
+                "params": [
+                    "in buffer<f32>",
+                    "in buffer<i32>",
+                    "in buffer<f32>",
+                    "in buffer<f32>",
+                    "out buffer<i64>",
+                    "out buffer<f32>",
+                    "i32",
+                    "i32",
+                ],
+                "args": [
+                    {"scratch": "part_val"},
+                    {"scratch": "part_idx"},
+                    {"scratch": "part_max"},
+                    {"scratch": "part_sum"},
+                    {"param": 3},
+                    {"param": 4},
+                    {"param": 5},
+                    {"i32": 144},
+                ],
+            },
+        ],
+        scratch={
+            "part_val": {"dtype": "f32", "shape": [max_seqs, 144, 4]},
+            "part_idx": {"dtype": "i32", "shape": [max_seqs, 144, 4]},
+            "part_max": {"dtype": "f32", "shape": [max_seqs, 144]},
+            "part_sum": {"dtype": "f32", "shape": [max_seqs, 144]},
         },
     )
     if policy.lm_head_int6:
@@ -2072,6 +2186,27 @@ def build_manifest(
         ["in buffer<f32>", "inout state", "in buffer<i32>", "in buffer<i32>", "i32", "i32", "i32"],
         [{"module": "kda_ops", "entry": "kda_state_commit_replay", "grid": [32, "seqs", NUM_KDA_LAYERS], "block": [256, 1, 1], "pdl": True}],
     )
+    mb.op(
+        "kda_verify_step_tree4",
+        [
+            "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<bf16>",
+            "in buffer<f32>", "in buffer<f32>", "in buffer<bf16>",
+            "inout state", "in buffer<i32>", "in buffer<u32>",
+            "out buffer<bf16>", "out buffer<f32>", "out buffer<bf16>",
+            "i32", "i32", "i32", "f32",
+        ],
+        [{"module": "kda_ops", "entry": "kda_verify_fused_b_tree4", "grid": [32, "seqs", 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "kda_conv1d_commit_tree4",
+        ["in buffer<bf16>", "inout state", "in buffer<i32>", "in buffer<i32>", "in buffer<u32>", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_conv1d_commit_tree4_vec", "grid": [12, "seqs", NUM_KDA_LAYERS], "block": [128, 1, 1], "pdl": True}],
+    )
+    mb.op(
+        "kda_state_commit_tree4",
+        ["in buffer<f32>", "inout state", "in buffer<i32>", "in buffer<i32>", "in buffer<u32>", "i32", "i32"],
+        [{"module": "kda_ops", "entry": "kda_state_commit_replay_tree4", "grid": [32, "seqs", NUM_KDA_LAYERS], "block": [256, 1, 1], "pdl": True}],
+    )
 
     # MLA ops (parameterized by row_var) — bit-exact vectorized/tiled PDL v2
     for rv in ("tokens", "seqs"):
@@ -2330,7 +2465,34 @@ def build_manifest(
     mb.op("mla_attn_split_tokens", mla_split_params, _mla_split_r1_launches(mla_buckets_r1))
     mb.op("mla_attn_split_seqs", mla_split_params, _mla_split_r1_launches(mla_buckets_r1))
     mb.op("mla_attn_split_r2", mla_split_params, _mla_split_m64_launches(1, mla_buckets_r2))
-    mb.op("mla_attn_split_r4", mla_split_params, _mla_split_m64_launches(2, mla_buckets_r4))
+    mla_split_tree4_params = [
+        "in buffer<bf16>", "in state", "in buffer<i32>", "in buffer<i64>", "in buffer<u32>",
+        "out buffer<f32>", "out buffer<f32>", "out buffer<f32>",
+        "i32", "i32", "i32", "i32", "i32",
+    ]
+    mb.op(
+        "mla_attn_split_r4_tree4",
+        mla_split_tree4_params,
+        [
+            {
+                "module": "mla_ops",
+                "entry": "mla_attn_fp8_split_tc_m64_tree4",
+                "grid": [2, "seqs", s_val],
+                "block": [256, 1, 1],
+                "shared_mem": 94976,
+                "pdl": True,
+                "when": when_cond,
+                "params": mla_split_tree4_params,
+                "args": [{"param": i} for i in range(12)] + [{"i32": s_val}],
+            }
+            for when_cond, s_val in mla_buckets_r4
+        ],
+    )
+    mb.op(
+        "mla_kv_compact_tree4",
+        ["inout state", "in buffer<i64>", "in buffer<i32>", "in buffer<u32>", "i32"],
+        [{"module": "mla_ops", "entry": "mla_kv_compact_tree4", "grid": [7, "seqs", 1], "block": [64, 1, 1], "pdl": True}],
+    )
     mb.op("mla_attn_reduce_tokens", mla_red_params, _mla_red_launches("tokens", mla_buckets_r1))
     mb.op("mla_attn_reduce_seqs", mla_red_params, _mla_red_launches("seqs", mla_buckets_r1))
     mb.op("mla_attn_reduce_r2", mla_red_params, _mla_red_launches("tokens", mla_buckets_r2))
@@ -2606,18 +2768,8 @@ def build_manifest(
         [{"module": "spec_mtp", "entry": "mtp_round_draft_prep", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
     )
     mb.op(
-        "mtp_round_draft_next",
-        ["in buffer<i64>", "in buffer<bf16>", "in buffer<i64>", "in buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
-        [{"module": "spec_mtp", "entry": "mtp_round_draft_next", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
-    )
-    mb.op(
         "mtp_splice_verify_k1",
         ["in buffer<i64>", "in buffer<i64>", "out buffer<i64>", "out buffer<i64>", "i32", "i32"],
-        [{"module": "spec_mtp", "entry": "mtp_splice_verify", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
-    )
-    mb.op(
-        "mtp_splice_verify",
-        ["in buffer<i64>", "in buffer<i64>", "inout buffer<i64>", "out buffer<i64>", "i32", "i32"],
         [{"module": "spec_mtp", "entry": "mtp_splice_verify", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
     )
     mb.op(
@@ -2629,6 +2781,53 @@ def build_manifest(
         "mtp_spec_count_and_commit",
         ["in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<bf16>", "inout state", "in buffer<i32>", "out buffer<i32>", "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32", "i32", "i32"],
         [{"module": "spec_mtp", "entry": "mtp_spec_count_and_commit", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_tree4_stage0_next",
+        [
+            "in buffer<i64>", "in buffer<f32>", "in buffer<bf16>", "in buffer<i64>", "in buffer<i64>",
+            "out buffer<bf16>", "out buffer<i64>", "out buffer<f32>",
+            "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32",
+        ],
+        [{"module": "spec_mtp", "entry": "mtp_tree4_stage0_next", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_tree4_stage1_next",
+        [
+            "in buffer<i64>", "in buffer<f32>", "in buffer<bf16>", "in buffer<bf16>", "in buffer<i64>", "in buffer<i64>",
+            "inout buffer<i64>", "inout buffer<f32>", "out buffer<i32>",
+            "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32",
+        ],
+        [{"module": "spec_mtp", "entry": "mtp_tree4_stage1_next", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
+    )
+    mb.op(
+        "mtp_tree4_stage2_finalize",
+        [
+            "in buffer<i64>", "in buffer<i64>", "in buffer<i64>", "in buffer<f32>",
+            "in buffer<i64>", "in buffer<f32>", "in buffer<i32>",
+            "out buffer<i64>", "out buffer<i64>", "out buffer<u32>", "i32",
+        ],
+        [{"module": "spec_mtp", "entry": "mtp_tree4_stage2_finalize", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
+    )
+    mb.op(
+        "mtp_expand_sampling_tree4",
+        [
+            "in buffer<f32>", "in buffer<i32>", "in buffer<f32>", "in buffer<f32>", "in buffer<i64>", "in buffer<i32>",
+            "in buffer<u32>",
+            "out buffer<f32>", "out buffer<i32>", "out buffer<f32>", "out buffer<f32>", "out buffer<i64>", "out buffer<i32>",
+            "i32", "i32",
+        ],
+        [{"module": "spec_mtp", "entry": "mtp_expand_sampling_tree4", "grid": ["seqs", 1, 1], "block": [32, 1, 1]}],
+    )
+    mb.op(
+        "mtp_tree4_count_and_commit",
+        [
+            "in buffer<i64>", "in buffer<u32>", "in buffer<i64>", "in buffer<i64>", "in buffer<i64>",
+            "in buffer<bf16>", "inout state", "in buffer<i32>",
+            "out buffer<i64>", "out buffer<i32>", "out buffer<u32>",
+            "out buffer<i64>", "out buffer<i64>", "out buffer<i64>", "out buffer<bf16>", "i32",
+        ],
+        [{"module": "spec_mtp", "entry": "mtp_tree4_count_and_commit", "grid": ["seqs", 1, 1], "block": [256, 1, 1]}],
     )
 
     # ------------------------------------------------------------------------
@@ -2838,7 +3037,7 @@ def build_manifest(
                   _b(next_norm_w), _b(next_norm_out), _v(rv), _f32(eps)])
 
     def emit_target_backbone(calls: list[dict[str, Any]], mode: str, ids_buf: str, verify_rows: int = 2) -> None:
-        """Emit all 42 main layers + final norm for mode in ('prefill', 'decode', 'verify')."""
+        """Emit all 42 main layers + final norm for mode in ('prefill', 'decode', 'verify', 'verify_tree4')."""
         call(calls, "embed", "embed_tokens", [_b(ids_buf), _b("word_embeddings"), _b("hidden"), _v("tokens"), _i32(H)])
 
         for L in range(num_layers):
@@ -2865,6 +3064,11 @@ def build_manifest(
                          [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _b("h_norm"), _b(f"{lp}.kda.b_w"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
                           _b(f"{lp}.kda.o_norm_w"), _s("kda"), _b("kda_lines"), _b("kda_o_normed"),
                           _v("seqs"), _i32(lk), _i32(max_seqs), _f32(eps)])
+                elif mode == "verify_tree4":
+                    call(calls, f"{lp}.kda.core", "kda_verify_step_tree4",
+                         [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _b("h_norm"), _b(f"{lp}.kda.b_w"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
+                          _b(f"{lp}.kda.o_norm_w"), _s("kda"), _b("kda_lines"), _b("tree_topo"), _b("kda_conv_raw_step"), _b("kda_replay_kvdb"),
+                          _b("kda_o_normed"), _v("seqs"), _i32(lk), _i32(max_seqs), _f32(eps)])
                 else:  # verify (rows = verify_rows per seq)
                     call(calls, f"{lp}.kda.core", "kda_verify_step",
                          [_b("kda_qkvfg"), _b(f"{lp}.kda.conv_w"), _b("h_norm"), _b(f"{lp}.kda.b_w"), _b(f"{lp}.kda.A_log"), _b(f"{lp}.kda.dt_bias"),
@@ -2878,21 +3082,30 @@ def build_manifest(
                 )
             else:
                 lm = mla_idx_map[L]
+                rope_pos_buf = "tree_positions" if mode == "verify_tree4" else "positions"
                 emit_linear_proj(calls, f"{lp}.mla.q_proj", "tokens", "h_norm", f"{lp}.mla.q", "mla_q_proj", 6144, H, policy.mla_q_mode)
                 call(calls, f"{lp}.mla.kv_a", "gemm_bf16",
                      [_b("h_norm"), _b(f"{lp}.mla.kv_a_w"), _b("mla_kv_a"), _v("tokens"), _i32(576), _i32(H)])
                 call(calls, f"{lp}.mla.g_proj", "gemm_bf16_32x2560_tokens",
                      [_b("h_norm"), _b(f"{lp}.mla.g_w"), _b("mla_g_raw"), _v("tokens"), _i32(32), _i32(H)])
                 call(calls, f"{lp}.mla.q_abs_rope", "mla_q_absorb_rope_tokens",
-                     [_b("mla_q_proj"), _b(f"{lp}.mla.kv_b_w"), _b("positions"), _b("mla_q_abs"), _v("tokens")])
+                     [_b("mla_q_proj"), _b(f"{lp}.mla.kv_b_w"), _b(rope_pos_buf), _b("mla_q_abs"), _v("tokens")])
                 call(calls, f"{lp}.mla.kv_cache", "mla_kv_cache_tokens",
-                     [_b("mla_kv_a"), _b(f"{lp}.mla.kv_norm_w"), _b("positions"), _b("slot_mapping"), _s("kv"),
+                     [_b("mla_kv_a"), _b(f"{lp}.mla.kv_norm_w"), _b(rope_pos_buf), _b("slot_mapping"), _s("kv"),
                       _v("tokens"), _i32(lm), _f32(eps)])
 
                 if mode == "prefill":
                     call(calls, f"{lp}.mla.attn", "mla_attn_prefill",
                          [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"), _b("mla_o_lat"),
                           _v("tokens"), _i32(lm), _i32(max_blocks)])
+                elif mode == "verify_tree4":
+                    call(calls, f"{lp}.mla.attn_sp", "mla_attn_split_r4_tree4",
+                         [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"), _b("tree_topo"),
+                          _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
+                          _v("seqs"), _i32(4), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
+                    call(calls, f"{lp}.mla.attn_red", "mla_attn_reduce_r4",
+                         [_b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"), _b("mla_o_lat"),
+                          _v("tokens"), _i32(MLA_SPLITS)])
                 else:
                     rps = 1 if mode == "decode" else verify_rows
                     sp_op = (
@@ -2958,8 +3171,8 @@ def build_manifest(
              [_b("mla_kv_a"), _b("l42.mla.kv_norm_w"), _b("mtp_pos"), _b("mtp_slot"), _s("kv"),
               _v(rv), _i32(lm), _f32(eps)])
 
-    def emit_mtp_full_draft(calls: list[dict[str, Any]], pfx: str = "mtp.draft") -> None:
-        """Full MTP layer 42 forward over `seqs` rows -> mtp_final [seqs, H] and mtp_draft_tok [seqs]."""
+    def emit_mtp_full_draft(calls: list[dict[str, Any]], pfx: str = "mtp.draft", *, top4: bool = False) -> None:
+        """Full MTP layer 42 forward over `seqs` rows -> mtp_final [seqs, H] and draft argmax or top-4 probs."""
         L = num_layers
         lm = mla_idx_map[L]
         call(calls, f"{pfx}.emb", "embed_seqs", [_b("mtp_tok"), _b("word_embeddings"), _b("mtp_emb"), _v("seqs"), _i32(H)])
@@ -2996,9 +3209,14 @@ def build_manifest(
              [_b("mtp_hidden"), _b("attn_out"), _b("l42.post_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
         emit_moe_block(calls, f"{pfx}.moe", L, "seqs", "mtp_hidden", "mtp_h_norm", "l42.final_norm", "mtp_final", emit_fp8=False)
 
-        # Group-128 INT4 draft lm_head fused with greedy draft argmax
-        call(calls, f"{pfx}.lm_head", "lm_head_int4_argmax_seqs",
-             [_b("mtp_final"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _b("mtp_draft_tok"), _v("seqs"), _i32(V), _i32(H)])
+        # Group-128 INT4 draft lm_head fused with greedy argmax (round) or Top-4 + Online Softmax (round_k3 tree4)
+        if top4:
+            call(calls, f"{pfx}.lm_head", "lm_head_int4_top4_seqs",
+                 [_b("mtp_final"), _b("lm_head_int4"), _b("lm_head_int4_scale"),
+                  _b("mtp_top4_ids"), _b("mtp_top4_probs"), _v("seqs"), _i32(V), _i32(H)])
+        else:
+            call(calls, f"{pfx}.lm_head", "lm_head_int4_argmax_seqs",
+                 [_b("mtp_final"), _b("lm_head_int4"), _b("lm_head_int4_scale"), _b("mtp_draft_tok"), _v("seqs"), _i32(V), _i32(H)])
 
     # ------------------------------------------------------------------------
     # 8. Programs: derive, prefill, decode, round, round_k3
@@ -3174,10 +3392,66 @@ def build_manifest(
 
         mb.program(prog_name, rc, batch={"groups": max_seqs, "rows": spec_rows}, graph=True)
 
+    def emit_round_tree4_program(prog_name: str, tok_out_buf: str, count_out_buf: str) -> None:
+        """Emit M = 4 Same-Budget Dynamic Speculative Tree round (3-stage static single-graph)."""
+        rc: list[dict[str, Any]] = []
+        # Step A: 3-stage adaptive M = 4 tree draft (exact same 3 MTP steps as linear k = 3)
+        call(rc, "mtp.draft_prep", "mtp_round_draft_prep",
+             [_b("token_ids"), _b("positions"), _b("block_table"), _s("mtp_carry"), _b("mtp_lines"),
+              _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"),
+              _v("seqs"), _i32(4), _i32(max_blocks)])
+        emit_mtp_full_draft(rc, "mtp.draft0", top4=True)
+        call(rc, "mtp.tree4_s0_next", "mtp_tree4_stage0_next",
+             [_b("mtp_top4_ids"), _b("mtp_top4_probs"), _b("mtp_final"), _b("positions"), _b("slot_mapping"),
+              _b("mtp_h_stage0"), _b("tree_cand_ids"), _b("tree_cand_probs"),
+              _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs")])
+        emit_mtp_full_draft(rc, "mtp.draft1", top4=True)
+        call(rc, "mtp.tree4_s1_next", "mtp_tree4_stage1_next",
+             [_b("mtp_top4_ids"), _b("mtp_top4_probs"), _b("mtp_final"), _b("mtp_h_stage0"),
+              _b("positions"), _b("slot_mapping"), _b("tree_cand_ids"), _b("tree_cand_probs"),
+              _b("tree_branch"), _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs")])
+        emit_mtp_full_draft(rc, "mtp.draft2", top4=True)
+        call(rc, "mtp.tree4_finalize", "mtp_tree4_stage2_finalize",
+             [_b("token_ids"), _b("positions"), _b("mtp_top4_ids"), _b("mtp_top4_probs"),
+              _b("tree_cand_ids"), _b("tree_cand_probs"), _b("tree_branch"),
+              _b("verify_ids"), _b("tree_positions"), _b("tree_topo"), _v("seqs")])
+
+        # Step B: 42-layer target tree verification (tree-masked KDA + decoupled-RoPE/masked MLA)
+        emit_target_backbone(rc, "verify_tree4", "verify_ids", verify_rows=4)
+
+        # Step C: Exact target sampling on all 4 * seqs tree nodes -> verify_sampled_toks (zero aliasing)
+        call(rc, "verify.lm_head", f"{lm_head_op_prefix}_tokens",
+             [_b("h_final"), _b(lm_head_w_buf), _b(lm_head_s_buf), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
+        call(rc, "verify.expand_samp", "mtp_expand_sampling_tree4",
+             [_b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"), _b("tree_topo"),
+              _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"), _b("row_seed"), _b("row_seq_lens"),
+              _v("seqs"), _i32(4)])
+        call(rc, "verify.sample", "sample_tokens",
+             [_b("verify_scores"), _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"),
+              _b("row_seed"), _b("row_seq_lens"), _b("verify_sampled_toks"), _v("tokens"), _i32(V)])
+
+        # Step D: Exact-Match tree walk + MLA KV compaction + KDA conv/state replay + MTP KV catch-up
+        call(rc, "mtp.count_commit", "mtp_tree4_count_and_commit",
+             [_b("verify_ids"), _b("tree_topo"), _b("verify_sampled_toks"), _b("positions"), _b("slot_mapping"),
+              _b("h_final"), _s("mtp_carry"), _b("mtp_lines"),
+              _b(tok_out_buf), _b(count_out_buf), _b("tree_win_path"),
+              _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs")])
+        call(rc, "mla.kv_compact", "mla_kv_compact_tree4",
+             [_s("kv"), _b("slot_mapping"), _b(count_out_buf), _b("tree_win_path"), _v("seqs")])
+        call(rc, "kda.conv_commit", "kda_conv1d_commit_tree4",
+             [_b("kda_conv_raw_step"), _s("kda"), _b("kda_lines"), _b(count_out_buf), _b("tree_win_path"),
+              _v("seqs"), _i32(max_seqs)])
+        call(rc, "kda.state_commit", "kda_state_commit_tree4",
+             [_b("kda_replay_kvdb"), _s("kda"), _b("kda_lines"), _b(count_out_buf), _b("tree_win_path"),
+              _v("seqs"), _i32(max_seqs)])
+        emit_mtp_kv_only(rc, "mtp.catchup_kv", "tokens")
+
+        mb.program(prog_name, rc, batch={"groups": max_seqs, "rows": 4}, graph=True)
+
     # Program 3: round (MTP k=1 speculative round: groups = max_seqs, rows = 2, CUDA Graph)
     emit_round_program("round", 2, "round_tokens", "round_count")
-    # Program 4: round_k3 (MTP k=3 speculative round: groups = max_seqs, rows = 4, CUDA Graph)
-    emit_round_program("round_k3", 4, "round_tokens_k3", "round_count")
+    # Program 4: round_k3 (M = 4 dynamic speculative tree round: groups = max_seqs, rows = 4, CUDA Graph)
+    emit_round_tree4_program("round_k3", "round_tokens_k3", "round_count")
 
     return mb.to_dict()
 

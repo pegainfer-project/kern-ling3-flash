@@ -1864,6 +1864,455 @@ extern "C" __global__ __launch_bounds__(256, 4) void kda_state_commit_replay(
 }
 
 // ============================================================================
+// M = 4 Dynamic Speculative Tree KDA Kernels:
+//   - kda_verify_fused_b_tree4: tree-masked 4-tap short conv1d + register-only
+//     branching delta-rule recurrence (2 float4 state pairs -> 0 spills!)
+//   - kda_conv1d_commit_tree4_vec: winning-path indexed uint4 conv1d history commit
+//   - kda_state_commit_replay_tree4: winning-path indexed 2-row replay state commit
+// ============================================================================
+
+__device__ __forceinline__ int kda_tree4_prev_raw_idx(int idx, uint32_t topo) {
+  if (idx <= 3) return idx - 1;
+  const int node = idx - 3; // 1..3
+  const int parent = static_cast<int>((topo >> (2 * node)) & 3u);
+  return 3 + parent;
+}
+
+// Tree-aware fused kda.b + short conv1d + delta-rule verify + o_norm (M = 4 tree).
+// Commits root node 0 state S_0 to kda_state; stages raw x_{0..3} in conv_raw_step
+// and post-conv normalized (k, v, dec, beta) for nodes 1..3 in replay_kvdb[node - 1].
+// Grid: [32, seqs, 1], Block: [256, 1, 1]
+extern "C" __global__ __launch_bounds__(256, 4) void kda_verify_fused_b_tree4(
+    const bf16* __restrict__ qkvfg,         // [seqs * 4, 20480]
+    const bf16* __restrict__ conv_w,        // [12288, 4]
+    const bf16* __restrict__ h_norm,        // [seqs * 4, 2560]
+    const bf16* __restrict__ b_w,           // [32, 2560]
+    const float* __restrict__ A_log,        // [32]
+    const float* __restrict__ dt_bias,      // [4096]
+    const bf16* __restrict__ o_norm_w,      // [128]
+    void* __restrict__ kda_state,
+    const int* __restrict__ kda_lines,      // [35, max_seqs]
+    const uint32_t* __restrict__ tree_topo, // [seqs]
+    bf16* __restrict__ conv_raw_step,       // [35, max_seqs, 4, 12288]
+    float* __restrict__ replay_kvdb,        // [35, max_seqs, 3, 32, 388]
+    bf16* __restrict__ out_normed,          // [seqs * 4, 4096]
+    int seqs,
+    int layer_kda_idx,
+    int max_seqs,
+    float eps) {
+  constexpr int R = 4;
+  constexpr int N_STEPS = 3;
+
+  const int h = blockIdx.x;
+  const int seq = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  if (h >= KDA_H || seq >= seqs) return;
+
+  __shared__ float s_q[4][KDA_D];
+  __shared__ float s_k[4][KDA_D];
+  __shared__ float s_dec[4][KDA_D];
+  __shared__ float s_v[4][KDA_D];
+  __shared__ union {
+    bf16 raw[3][7][KDA_D]; // 5,376 B (alive only during prologue)
+    float out[4][KDA_D];   // 2,048 B (alive only during recurrence + epilogue)
+  } u_ro;
+  __shared__ uint2 s_cw[3][KDA_D];          // 3,072 B
+  __shared__ float s_bias[KDA_D];           //   512 B
+  __shared__ float s_ow[KDA_D];             //   512 B
+  __shared__ float s_beta[4];               //    16 B
+  __shared__ float s_b_red[4][4];           //    64 B
+  __shared__ float s_exp_a;                 //     4 B
+
+  const uint32_t topo = tree_topo[seq];
+  const int line = kda_lines[layer_kda_idx * max_seqs + seq];
+  char* line_ptr = reinterpret_cast<char*>(kda_state) + (long long)line * KDA_LINE_BYTES;
+  float* S0 = reinterpret_cast<float*>(line_ptr) + (long long)h * KDA_D * KDA_D;
+  const bf16* hist = reinterpret_cast<const bf16*>(line_ptr + KDA_STATE_BYTES);
+
+  const long long raw_base = ((long long)layer_kda_idx * max_seqs + seq) * (long long)R * KDA_QKV;
+  float* rep_base = replay_kvdb + (((long long)layer_kda_idx * max_seqs + seq) * N_STEPS) * (long long)KDA_H * KDA_REPLAY_STRIDE;
+
+  // Stage 1: warps 0..3 load conv_w, hist[0..2], raw qkvfg[0..3] (+ write conv_raw_step);
+  //          warps 4..7 compute h_norm[seq*4 + r] @ b_w[h]^T.
+  if (tid < KDA_D) {
+    const int c_q = h * KDA_D + tid;
+    const int c_k = KDA_PROJ + c_q;
+    const int c_v = 2 * KDA_PROJ + c_q;
+    s_cw[0][tid] = *reinterpret_cast<const uint2*>(conv_w + c_q * 4);
+    s_cw[1][tid] = *reinterpret_cast<const uint2*>(conv_w + c_k * 4);
+    s_cw[2][tid] = *reinterpret_cast<const uint2*>(conv_w + c_v * 4);
+#pragma unroll
+    for (int t = 0; t < 3; ++t) {
+      u_ro.raw[0][t][tid] = hist[t * KDA_QKV + c_q];
+      u_ro.raw[1][t][tid] = hist[t * KDA_QKV + c_k];
+      u_ro.raw[2][t][tid] = hist[t * KDA_QKV + c_v];
+    }
+    for (int r = 0; r < R; ++r) {
+      const long long row = (long long)seq * R + r;
+      const bf16* row_in = qkvfg + row * KDA_QKVFG;
+      const bf16 xq = row_in[c_q];
+      const bf16 xk = row_in[c_k];
+      const bf16 xv = row_in[c_v];
+      u_ro.raw[0][3 + r][tid] = xq;
+      u_ro.raw[1][3 + r][tid] = xk;
+      u_ro.raw[2][3 + r][tid] = xv;
+      bf16* raw_dst = conv_raw_step + raw_base + (long long)r * KDA_QKV;
+      raw_dst[c_q] = xq;
+      raw_dst[c_k] = xk;
+      raw_dst[c_v] = xv;
+    }
+    s_bias[tid] = dt_bias[c_q];
+    s_ow[tid] = __bfloat162float(o_norm_w[tid]);
+    if (tid == 0) s_exp_a = expf(A_log[h]);
+  } else {
+    const int btid = tid - 128; // 0..127
+    const int bwid = wid - 4;   // 0..3
+    const uint4* bw_u4 = reinterpret_cast<const uint4*>(b_w + (long long)h * KDA_HIDDEN);
+    const uint4 w0 = bw_u4[btid];
+    const uint4 w1 = bw_u4[128 + btid];
+    const uint4 w2 = (btid < 64) ? bw_u4[256 + btid] : make_uint4(0u, 0u, 0u, 0u);
+    const __nv_bfloat162* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
+    const __nv_bfloat162* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+    const __nv_bfloat162* wp2 = reinterpret_cast<const __nv_bfloat162*>(&w2);
+    for (int r = 0; r < R; ++r) {
+      const uint4* hn_u4 = reinterpret_cast<const uint4*>(h_norm + (long long)(seq * R + r) * KDA_HIDDEN);
+      const uint4 x0 = hn_u4[btid];
+      const uint4 x1 = hn_u4[128 + btid];
+      const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+      const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+      float acc = 0.0f;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const float2 wf0 = __bfloat1622float2(wp0[u]);
+        const float2 xf0 = __bfloat1622float2(xp0[u]);
+        const float2 wf1 = __bfloat1622float2(wp1[u]);
+        const float2 xf1 = __bfloat1622float2(xp1[u]);
+        acc = fmaf(wf0.x, xf0.x, acc);
+        acc = fmaf(wf0.y, xf0.y, acc);
+        acc = fmaf(wf1.x, xf1.x, acc);
+        acc = fmaf(wf1.y, xf1.y, acc);
+      }
+      if (btid < 64) {
+        const uint4 x2 = hn_u4[256 + btid];
+        const __nv_bfloat162* xp2 = reinterpret_cast<const __nv_bfloat162*>(&x2);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const float2 wf2 = __bfloat1622float2(wp2[u]);
+          const float2 xf2 = __bfloat1622float2(xp2[u]);
+          acc = fmaf(wf2.x, xf2.x, acc);
+          acc = fmaf(wf2.y, xf2.y, acc);
+        }
+      }
+      acc = warp_sum_xor(acc);
+      if (lane == 0) s_b_red[r][bwid] = acc;
+    }
+  }
+  __syncthreads();
+
+  // Warp-parallel prologue:
+  //   Warps 0..3: tree-parent 4-tap conv1d + exact L2-norm of q, k, v + replay[k, v]
+  //   Warps 4..7: gate f + expf(dec) + beta reduce + replay[dec, beta]
+  if (wid < R) {
+    const int r = wid;
+    const int t3 = 3 + r;
+    const int t2 = kda_tree4_prev_raw_idx(t3, topo);
+    const int t1 = kda_tree4_prev_raw_idx(t2, topo);
+    const int t0 = kda_tree4_prev_raw_idx(t1, topo);
+    float qv[4], kv[4], vv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = i * 32 + lane;
+      const uint2 wqu = s_cw[0][d];
+      const uint2 wku = s_cw[1][d];
+      const uint2 wvu = s_cw[2][d];
+      const bf16* wqp = reinterpret_cast<const bf16*>(&wqu);
+      const bf16* wkp = reinterpret_cast<const bf16*>(&wku);
+      const bf16* wvp = reinterpret_cast<const bf16*>(&wvu);
+      const float aq = fmaf(__bfloat162float(wqp[3]), __bfloat162float(u_ro.raw[0][t3][d]),
+                       fmaf(__bfloat162float(wqp[2]), __bfloat162float(u_ro.raw[0][t2][d]),
+                       fmaf(__bfloat162float(wqp[1]), __bfloat162float(u_ro.raw[0][t1][d]),
+                            __bfloat162float(wqp[0]) * __bfloat162float(u_ro.raw[0][t0][d]))));
+      const float ak = fmaf(__bfloat162float(wkp[3]), __bfloat162float(u_ro.raw[1][t3][d]),
+                       fmaf(__bfloat162float(wkp[2]), __bfloat162float(u_ro.raw[1][t2][d]),
+                       fmaf(__bfloat162float(wkp[1]), __bfloat162float(u_ro.raw[1][t1][d]),
+                            __bfloat162float(wkp[0]) * __bfloat162float(u_ro.raw[1][t0][d]))));
+      const float av = fmaf(__bfloat162float(wvp[3]), __bfloat162float(u_ro.raw[2][t3][d]),
+                       fmaf(__bfloat162float(wvp[2]), __bfloat162float(u_ro.raw[2][t2][d]),
+                       fmaf(__bfloat162float(wvp[1]), __bfloat162float(u_ro.raw[2][t1][d]),
+                            __bfloat162float(wvp[0]) * __bfloat162float(u_ro.raw[2][t0][d]))));
+      qv[i] = __bfloat162float(__float2bfloat16_rn(silu_f32(aq)));
+      kv[i] = __bfloat162float(__float2bfloat16_rn(silu_f32(ak)));
+      vv[i] = __bfloat162float(__float2bfloat16_rn(silu_f32(av)));
+    }
+    float qs0 = qv[0] * qv[0], qs1 = qv[1] * qv[1], qs2 = qv[2] * qv[2], qs3 = qv[3] * qv[3];
+    warp_sum_xor4(qs0, qs1, qs2, qs3);
+    const float q_inv = rsqrtf(((qs0 + qs2) + (qs1 + qs3)) + KDA_L2_EPS) * KDA_Q_SCALE;
+
+    float ks0 = kv[0] * kv[0], ks1 = kv[1] * kv[1], ks2 = kv[2] * kv[2], ks3 = kv[3] * kv[3];
+    warp_sum_xor4(ks0, ks1, ks2, ks3);
+    const float k_inv = rsqrtf(((ks0 + ks2) + (ks1 + ks3)) + KDA_L2_EPS);
+
+    float* rep = (r >= 1) ? (rep_base + ((long long)(r - 1) * KDA_H + h) * KDA_REPLAY_STRIDE) : nullptr;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = i * 32 + lane;
+      const float kn = kv[i] * k_inv;
+      s_q[r][d] = qv[i] * q_inv;
+      s_k[r][d] = kn;
+      s_v[r][d] = vv[i];
+      if (r >= 1) {
+        rep[d] = kn;
+        rep[KDA_D + d] = vv[i];
+      }
+    }
+  } else {
+    const int r = wid - 4;
+    const long long row = (long long)seq * R + r;
+    const bf16* row_f = qkvfg + row * KDA_QKVFG + 3 * KDA_PROJ + h * KDA_D;
+    const float exp_a_w = s_exp_a;
+    float* rep = (r >= 1) ? (rep_base + ((long long)(r - 1) * KDA_H + h) * KDA_REPLAY_STRIDE) : nullptr;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = i * 32 + lane;
+      const float fv = __bfloat162float(row_f[d]);
+      const float dec = expf(KDA_LOWER_BOUND * sigmoid_f32(exp_a_w * (fv + s_bias[d])));
+      s_dec[r][d] = dec;
+      if (r >= 1) rep[2 * KDA_D + d] = dec;
+    }
+    if (lane == 0) {
+      const float b_dot = (s_b_red[r][0] + s_b_red[r][2]) + (s_b_red[r][1] + s_b_red[r][3]);
+      const float beta = sigmoid_f32(__bfloat162float(__float2bfloat16_rn(b_dot)));
+      s_beta[r] = beta;
+      if (r >= 1) rep[3 * KDA_D] = beta;
+    }
+  }
+  __syncthreads();
+
+  // Branching delta-rule recurrence across all 6 canonical M = 4 topologies using only
+  // 2 float4 state pairs: active (s0, s1) and 1 backup (b0, b1).
+  const uint32_t p2 = (topo >> 4) & 3u;
+  const uint32_t p3 = (topo >> 6) & 3u;
+  const bool save_s0 = (p2 == 0u || p3 == 0u);
+  const bool swap_12 = (p2 == 0u && p3 == 1u);
+
+  const int k0 = lane * 4;
+  for (int v = wid * 2; v < KDA_D; v += 16) {
+    float4* sp0 = reinterpret_cast<float4*>(S0 + v * KDA_D + k0);
+    float4* sp1 = reinterpret_cast<float4*>(S0 + (v + 1) * KDA_D + k0);
+    float4 s0 = *sp0;
+    float4 s1 = *sp1;
+    float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 b1 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll 1
+    for (int r = 0; r < R; ++r) {
+      const float4 qr = *reinterpret_cast<const float4*>(s_q[r] + k0);
+      const float4 kr = *reinterpret_cast<const float4*>(s_k[r] + k0);
+      const float4 dr = *reinterpret_cast<const float4*>(s_dec[r] + k0);
+      const float br = s_beta[r];
+      s0.x *= dr.x; s0.y *= dr.y; s0.z *= dr.z; s0.w *= dr.w;
+      s1.x *= dr.x; s1.y *= dr.y; s1.z *= dr.z; s1.w *= dr.w;
+
+      const float p0 = warp_sum_xor(s0.x * kr.x + s0.y * kr.y + s0.z * kr.z + s0.w * kr.w);
+      const float p1 = warp_sum_xor(s1.x * kr.x + s1.y * kr.y + s1.z * kr.z + s1.w * kr.w);
+      const float dl0 = br * (s_v[r][v] - p0);
+      const float dl1 = br * (s_v[r][v + 1] - p1);
+
+      s0.x = fmaf(dl0, kr.x, s0.x); s0.y = fmaf(dl0, kr.y, s0.y);
+      s0.z = fmaf(dl0, kr.z, s0.z); s0.w = fmaf(dl0, kr.w, s0.w);
+      s1.x = fmaf(dl1, kr.x, s1.x); s1.y = fmaf(dl1, kr.y, s1.y);
+      s1.z = fmaf(dl1, kr.z, s1.z); s1.w = fmaf(dl1, kr.w, s1.w);
+
+      if (r == 0) {
+        *sp0 = s0;
+        *sp1 = s1;
+        if (save_s0) {
+          b0 = s0;
+          b1 = s1;
+        }
+      }
+      const float o0 = warp_sum_xor(s0.x * qr.x + s0.y * qr.y + s0.z * qr.z + s0.w * qr.w);
+      const float o1 = warp_sum_xor(s1.x * qr.x + s1.y * qr.y + s1.z * qr.z + s1.w * qr.w);
+      if (lane == 0) {
+        u_ro.out[r][v] = o0;
+        u_ro.out[r][v + 1] = o1;
+      }
+
+      if (r == 1) {
+        if (swap_12) {
+          const float4 t0 = s0; s0 = b0; b0 = t0;
+          const float4 t1 = s1; s1 = b1; b1 = t1;
+        } else if (p2 == 0u) {
+          s0 = b0;
+          s1 = b1;
+        } else if (p3 == 1u) {
+          b0 = s0;
+          b1 = s1;
+        }
+      } else if (r == 2) {
+        if (p3 != 2u) {
+          s0 = b0;
+          s1 = b1;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  // Warp-parallel epilogue (1 warp per node, ZERO internal barriers!)
+  if (wid < R) {
+    const int r = wid;
+    const long long row = (long long)seq * R + r;
+    float ov[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      ov[i] = __bfloat162float(__float2bfloat16_rn(u_ro.out[r][i * 32 + lane]));
+    }
+    float sq0 = ov[0] * ov[0], sq1 = ov[1] * ov[1], sq2 = ov[2] * ov[2], sq3 = ov[3] * ov[3];
+    warp_sum_xor4(sq0, sq1, sq2, sq3);
+    const float inv_rms = rsqrtf(((sq0 + sq2) + (sq1 + sq3)) * (1.0f / 128.0f) + eps);
+    const bf16* row_g = qkvfg + row * KDA_QKVFG + 4 * KDA_PROJ + h * KDA_D;
+    bf16* dst = out_normed + row * KDA_PROJ + h * KDA_D;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = i * 32 + lane;
+      const float gv = __bfloat162float(row_g[d]);
+      dst[d] = __float2bfloat16_rn(ov[i] * inv_rms * s_ow[d] * sigmoid_f32(gv));
+    }
+  }
+  kda_pdl_launch_dependents();
+}
+
+// Path-indexed vectorized uint4 conv1d history commit across all 35 KDA layers (M = 4 tree, PDL).
+// Grid: [12, seqs, 35], Block: [128, 1, 1]
+extern "C" __global__ void kda_conv1d_commit_tree4_vec(
+    const bf16* __restrict__ conv_raw_step, // [35, max_seqs, 4, 12288] bf16
+    void* __restrict__ kda_state,
+    const int* __restrict__ kda_lines,      // [35, max_seqs] i32
+    const int* __restrict__ nacc,           // [seqs] i32
+    const uint32_t* __restrict__ win_path,  // [seqs] u32 (2-bit node IDs path[0..3])
+    int seqs,
+    int max_seqs) {
+  const int c0 = (blockIdx.x * 128 + threadIdx.x) * 8;
+  const int seq = blockIdx.y;
+  const int lk = blockIdx.z;
+  if (c0 >= KDA_QKV || seq >= seqs) return;
+
+  kda_pdl_wait();
+
+  int n = nacc[seq];
+  if (n < 1) n = 1;
+  if (n > 4) n = 4;
+  const uint32_t wp = win_path[seq];
+
+  const int line = kda_lines[lk * max_seqs + seq];
+  bf16* hist = reinterpret_cast<bf16*>(
+      reinterpret_cast<char*>(kda_state) + (long long)line * KDA_LINE_BYTES + KDA_STATE_BYTES);
+  const long long raw_base = ((long long)lk * max_seqs + seq) * 4LL * KDA_QKV;
+
+  const uint4 h1 = *reinterpret_cast<const uint4*>(hist + 1 * KDA_QKV + c0);
+  const uint4 h2 = *reinterpret_cast<const uint4*>(hist + 2 * KDA_QKV + c0);
+
+  uint4 out_h[3];
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    const int idx = n + t;
+    if (idx == 1) {
+      out_h[t] = h1;
+    } else if (idx == 2) {
+      out_h[t] = h2;
+    } else {
+      const int node = static_cast<int>((wp >> (2 * (idx - 3))) & 3u);
+      out_h[t] = *reinterpret_cast<const uint4*>(conv_raw_step + raw_base + (long long)node * KDA_QKV + c0);
+    }
+  }
+  *reinterpret_cast<uint4*>(hist + 0 * KDA_QKV + c0) = out_h[0];
+  *reinterpret_cast<uint4*>(hist + 1 * KDA_QKV + c0) = out_h[1];
+  *reinterpret_cast<uint4*>(hist + 2 * KDA_QKV + c0) = out_h[2];
+  kda_pdl_launch_dependents();
+}
+
+// Path-indexed replay-on-commit KDA state update across all 35 layers when nacc[seq] >= 2 (M = 4 tree, PDL).
+// Grid: [32, seqs, 35], Block: [256, 1, 1]
+extern "C" __global__ __launch_bounds__(256, 4) void kda_state_commit_replay_tree4(
+    const float* __restrict__ replay_kvdb,  // [35, max_seqs, 3, 32, 388]
+    void* __restrict__ kda_state,
+    const int* __restrict__ kda_lines,      // [35, max_seqs]
+    const int* __restrict__ nacc,           // [seqs]
+    const uint32_t* __restrict__ win_path,  // [seqs] u32 (2-bit node IDs path[0..3])
+    int seqs,
+    int max_seqs) {
+  const int h = blockIdx.x;
+  const int seq = blockIdx.y;
+  const int lk = blockIdx.z;
+  if (h >= KDA_H || seq >= seqs) return;
+
+  kda_pdl_wait();
+
+  int n = nacc[seq];
+  if (n < 2) {
+    kda_pdl_launch_dependents();
+    return;
+  }
+  if (n > 4) n = 4;
+  const int n_replay = n - 1;
+  const uint32_t wp = win_path[seq];
+
+  const int tid = threadIdx.x;
+  __shared__ float s_k[3][KDA_D];
+  __shared__ float s_v[3][KDA_D];
+  __shared__ float s_dec[3][KDA_D];
+  __shared__ float s_beta[3];
+
+  const float* rep_base = replay_kvdb + (((long long)lk * max_seqs + seq) * 3LL) * (long long)KDA_H * KDA_REPLAY_STRIDE;
+  if (tid < KDA_D) {
+    for (int s = 0; s < n_replay; ++s) {
+      const int node = static_cast<int>((wp >> (2 * (s + 1))) & 3u); // always 1..3
+      const float* rep = rep_base + ((long long)(node - 1) * KDA_H + h) * KDA_REPLAY_STRIDE;
+      s_k[s][tid] = rep[tid];
+      s_v[s][tid] = rep[KDA_D + tid];
+      s_dec[s][tid] = rep[2 * KDA_D + tid];
+      if (tid == 0) s_beta[s] = rep[3 * KDA_D];
+    }
+  }
+  __syncthreads();
+
+  const int line = kda_lines[lk * max_seqs + seq];
+  float* S0 = reinterpret_cast<float*>(
+      reinterpret_cast<char*>(kda_state) + (long long)line * KDA_LINE_BYTES) + (long long)h * KDA_D * KDA_D;
+
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int k0 = lane * 4;
+
+  for (int v = wid * 2; v < KDA_D; v += 16) {
+    float4* sp0 = reinterpret_cast<float4*>(S0 + v * KDA_D + k0);
+    float4* sp1 = reinterpret_cast<float4*>(S0 + (v + 1) * KDA_D + k0);
+    float4 s0 = *sp0;
+    float4 s1 = *sp1;
+    for (int s = 0; s < n_replay; ++s) {
+      const float4 ks = *reinterpret_cast<const float4*>(s_k[s] + k0);
+      const float4 ds = *reinterpret_cast<const float4*>(s_dec[s] + k0);
+      const float bs = s_beta[s];
+      s0.x *= ds.x; s0.y *= ds.y; s0.z *= ds.z; s0.w *= ds.w;
+      s1.x *= ds.x; s1.y *= ds.y; s1.z *= ds.z; s1.w *= ds.w;
+      const float p0 = warp_sum_xor(s0.x * ks.x + s0.y * ks.y + s0.z * ks.z + s0.w * ks.w);
+      const float p1 = warp_sum_xor(s1.x * ks.x + s1.y * ks.y + s1.z * ks.z + s1.w * ks.w);
+      const float dl0 = bs * (s_v[s][v] - p0);
+      const float dl1 = bs * (s_v[s][v + 1] - p1);
+      s0.x = fmaf(dl0, ks.x, s0.x); s0.y = fmaf(dl0, ks.y, s0.y);
+      s0.z = fmaf(dl0, ks.z, s0.z); s0.w = fmaf(dl0, ks.w, s0.w);
+      s1.x = fmaf(dl1, ks.x, s1.x); s1.y = fmaf(dl1, ks.y, s1.y);
+      s1.z = fmaf(dl1, ks.z, s1.z); s1.w = fmaf(dl1, ks.w, s1.w);
+    }
+    *sp0 = s0;
+    *sp1 = s1;
+  }
+  kda_pdl_launch_dependents();
+}
+
+// ============================================================================
 // Single-Kernel Zero-Workspace Fused Chunkwise WY TF32 Tensor Core KDA Prefill (SM121):
 //   - 100% FP32 SMEM intermediates + TF32 m16n8k8 MMA (full 8-bit FP32 exponent,
 //     ZERO FP16 exponent underflow!) + exact IEEE FP32 expf/sigmoid_f32/silu_f32!

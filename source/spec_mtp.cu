@@ -620,3 +620,136 @@ extern "C" __global__ void mtp_tree4_stage2_finalize(
   tree_positions[rbase + 2] = P + static_cast<long long>(tree4_depth(topo, 2));
   tree_positions[rbase + 3] = P + static_cast<long long>(tree4_depth(topo, 3));
 }
+
+// Expand [seqs] sampling parameters -> [seqs * rows] with tree-depth aligned RNG seq_lens.
+// Grid: [seqs, 1, 1], Block: [32, 1, 1]
+extern "C" __global__ void mtp_expand_sampling_tree4(
+    const float* __restrict__ temperature,
+    const int* __restrict__ top_k,
+    const float* __restrict__ top_p,
+    const float* __restrict__ min_p,
+    const long long* __restrict__ seed,
+    const int* __restrict__ seq_lens,
+    const uint32_t* __restrict__ tree_topo,
+    float* __restrict__ row_temperature,
+    int* __restrict__ row_top_k,
+    float* __restrict__ row_top_p,
+    float* __restrict__ row_min_p,
+    long long* __restrict__ row_seed,
+    int* __restrict__ row_seq_lens,
+    int seqs,
+    int rows) {
+  const int seq = blockIdx.x;
+  const int j = threadIdx.x;
+  if (seq >= seqs || j >= rows) return;
+  const int row = seq * rows + j;
+  const int d = static_cast<int>(tree4_depth(tree_topo[seq], j));
+  row_temperature[row] = temperature[seq];
+  row_top_k[row] = top_k[seq];
+  row_top_p[row] = top_p[seq];
+  row_min_p[row] = min_p[seq];
+  row_seed[row] = seed[seq];
+  // kern stages seq_lens[seq] = pos + rows; tree node j sits at depth d -> length pos + 1 + d.
+  row_seq_lens[row] = seq_lens[seq] - (rows - 1) + d;
+}
+
+// Exact-Match M = 4 tree walk + winning-path output/carry/catchup commit.
+// Reads sampled_tokens from a dedicated scratch buffer (zero aliasing with out_tokens).
+// Grid: [seqs, 1, 1], Block: [256, 1, 1]
+extern "C" __global__ void mtp_tree4_count_and_commit(
+    const long long* __restrict__ verify_ids,     // [seqs * 4]
+    const uint32_t* __restrict__ tree_topo,       // [seqs]
+    const long long* __restrict__ sampled_tokens, // [seqs * 4]
+    const long long* __restrict__ positions,      // [seqs * 4] (original P + 0..3)
+    const long long* __restrict__ slots,          // [seqs * 4] (original slot(P + 0..3))
+    const bf16* __restrict__ h_verify,            // [seqs * 4, 2560]
+    void* __restrict__ mtp_carry,
+    const int* __restrict__ mtp_lines,            // [1, max_seqs]
+    long long* __restrict__ out_tokens,           // [seqs * 4] (round_tokens_k3)
+    int* __restrict__ nacc,                       // [seqs]     (round_count)
+    uint32_t* __restrict__ win_path,              // [seqs]     (packed 2-bit path[0..3])
+    long long* __restrict__ catchup_tok,          // [seqs * 4]
+    long long* __restrict__ catchup_pos,          // [seqs * 4]
+    long long* __restrict__ catchup_slot,         // [seqs * 4]
+    bf16* __restrict__ catchup_h,                 // [seqs * 4, 2560]
+    int seqs) {
+  const int seq = blockIdx.x;
+  if (seq >= seqs) return;
+
+  __shared__ int s_path[4];
+  __shared__ long long s_out_tok[4];
+  __shared__ int s_acc;
+
+  if (threadIdx.x == 0) {
+    const uint32_t topo = tree_topo[seq];
+    const long long rbase = (long long)seq * 4;
+    int path[4] = {0, 0, 0, 0};
+    long long out_tok[4] = {0, 0, 0, 0};
+    int cur = 0;
+    int acc = 0;
+    while (acc < 4) {
+      path[acc] = cur;
+      const long long t_u = sampled_tokens[rbase + cur];
+      out_tok[acc] = t_u;
+      ++acc;
+      int next_node = -1;
+      for (int v = cur + 1; v < 4; ++v) {
+        if (static_cast<int>(tree4_parent(topo, v)) == cur &&
+            verify_ids[rbase + v] == t_u) {
+          next_node = v;
+          break;
+        }
+      }
+      if (next_node < 0) break;
+      cur = next_node;
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      s_path[r] = path[r];
+      s_out_tok[r] = out_tok[r];
+      out_tokens[rbase + r] = (r < acc) ? out_tok[r] : 0LL;
+    }
+    s_acc = acc;
+    nacc[seq] = acc;
+    win_path[seq] =
+        static_cast<uint32_t>(path[0] & 3) |
+        (static_cast<uint32_t>(path[1] & 3) << 2) |
+        (static_cast<uint32_t>(path[2] & 3) << 4) |
+        (static_cast<uint32_t>(path[3] & 3) << 6);
+  }
+  __syncthreads();
+
+  const int acc = s_acc;
+  const int a = acc - 1;
+  const int line = mtp_lines[seq];
+  bf16* carry_dst = reinterpret_cast<bf16*>(
+      reinterpret_cast<char*>(mtp_carry) + (long long)line * (MTP_H * 2LL));
+  const bf16* carry_src = h_verify + ((long long)seq * 4 + s_path[a]) * MTP_H;
+  for (int i = threadIdx.x; i < MTP_H; i += blockDim.x) {
+    carry_dst[i] = carry_src[i];
+  }
+
+  for (int r = 0; r < 4; ++r) {
+    const long long out_row = (long long)seq * 4 + r;
+    const bool valid = (r < a);
+    if (threadIdx.x == 0) {
+      if (valid) {
+        catchup_tok[out_row] = s_out_tok[r];
+        catchup_pos[out_row] = positions[out_row];
+        catchup_slot[out_row] = slots[out_row];
+      } else {
+        catchup_tok[out_row] = 0LL;
+        catchup_pos[out_row] = 0LL;
+        catchup_slot[out_row] = -1LL;
+      }
+    }
+    bf16* ch_dst = catchup_h + out_row * MTP_H;
+    if (valid) {
+      const bf16* ch_src = h_verify + ((long long)seq * 4 + s_path[r]) * MTP_H;
+      for (int i = threadIdx.x; i < MTP_H; i += blockDim.x) ch_dst[i] = ch_src[i];
+    } else {
+      for (int i = threadIdx.x; i < MTP_H; i += blockDim.x) ch_dst[i] = __float2bfloat16_rn(0.0f);
+    }
+  }
+}
