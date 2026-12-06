@@ -134,6 +134,8 @@ def launch(mod_name: str, entry: str, grid: tuple[int, int, int], block: tuple[i
             ty, val = a
             if ty == "i32":
                 c_args.append(ctypes.c_int32(val))
+            elif ty == "u32":
+                c_args.append(ctypes.c_uint32(val))
             elif ty == "i64":
                 c_args.append(ctypes.c_int64(val))
             elif ty == "f32":
@@ -3100,3 +3102,410 @@ def test_kda_wy_prefill_bf16_tc_fp8():
         assert torch.equal(aq_ref, aq_fus), f"aq bit mismatch T={T} zero_ow={zero_ow}"
         assert torch.equal(sa_ref.view(torch.int32), sa_fus.view(torch.int32)), f"sa bit mismatch T={T} zero_ow={zero_ow}"
         assert torch.equal(st_ref, st_fus), f"state/hist bit mismatch T={T} zero_ow={zero_ow}"
+
+
+# ============================================================================
+# Low-Bit Weight Compression Kernels (lowbit_gemv.cu)
+# ============================================================================
+
+
+def _lowbit_ref_fp6_e2m3_table() -> torch.Tensor:
+    vals = []
+    for c in range(64):
+        s = (c >> 5) & 1
+        e = (c >> 3) & 3
+        m = c & 7
+        v = (m / 8.0) if e == 0 else ((2.0 ** (e - 1)) * (1.0 + m / 8.0))
+        vals.append(-v if s else v)
+    return torch.tensor(vals, dtype=torch.float32)
+
+
+def _lowbit_ref_fp6_e3m2_table() -> torch.Tensor:
+    vals = []
+    for c in range(64):
+        s = (c >> 5) & 1
+        e = (c >> 2) & 7
+        m = c & 3
+        v = (m / 16.0) if e == 0 else ((2.0 ** (e - 3)) * (1.0 + m / 4.0))
+        vals.append(-v if s else v)
+    return torch.tensor(vals, dtype=torch.float32)
+
+
+def _lowbit_make_fp8_block128_weights(N: int, K: int, seed: int = 0, device: str = "cuda"):
+    """Create realistic FP8 E4M3 + UE8M0 block-128 weights and their exact FP32 value."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    w_f32 = torch.randn((N, K), generator=gen, dtype=torch.float32) * 0.35
+    nb = (N + 127) // 128
+    kb = (K + 127) // 128
+    s_exp = torch.randint(115, 130, (nb, kb), generator=gen, dtype=torch.uint8)
+    s_f32 = torch.pow(2.0, s_exp.to(torch.float32) - 127.0)
+    w_fp8_f32 = torch.empty((N, K), dtype=torch.float32)
+    w_fp8_u8 = torch.empty((N, K), dtype=torch.uint8)
+    for bi in range(nb):
+        r0, r1 = bi * 128, min((bi + 1) * 128, N)
+        for bj in range(kb):
+            c0, c1 = bj * 128, min((bj + 1) * 128, K)
+            blk = (w_f32[r0:r1, c0:c1] / s_f32[bi, bj]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            w_fp8_u8[r0:r1, c0:c1] = blk.view(torch.uint8)
+            w_fp8_f32[r0:r1, c0:c1] = blk.to(torch.float32) * s_f32[bi, bj]
+    return w_fp8_u8.to(device), s_exp.to(device), w_fp8_f32.to(device)
+
+
+def _lowbit_unpack_w4_interleaved_cpu(w_u8: torch.Tensor, N: int, K: int) -> torch.Tensor:
+    """Unpack [N, K/2] uint8 interleaved nibbles -> [N, K] int32 in 0..15."""
+    words = w_u8.cpu().view(N, K // 8, 4).numpy().view("<u4").reshape(N, K // 8)
+    t = torch.from_numpy(words.astype("int64"))
+    out = torch.empty((N, K), dtype=torch.int64)
+    for p in range(4):
+        out[:, 2 * p :: 8] = (t >> (4 * p)) & 0xF
+        out[:, 2 * p + 1 :: 8] = (t >> (16 + 4 * p)) & 0xF
+    return out.to(torch.int32)
+
+
+def _lowbit_unpack_w6_planar_cpu(w_u8: torch.Tensor, N: int, K: int) -> torch.Tensor:
+    """Unpack Row-Level Split Bit-Planar [N, K*3/4] uint8 -> [N, K] int32 in 0..63."""
+    w_mat = w_u8.cpu().view(N, (K * 3) // 4)
+    lo4 = _lowbit_unpack_w4_interleaved_cpu(w_mat[:, : K // 2].contiguous(), N, K)
+    hi_bytes = w_mat[:, K // 2 :].contiguous()
+    words = hi_bytes.view(N, K // 16, 4).numpy().view("<u4").reshape(N, K // 16)
+    t = torch.from_numpy(words.astype("int64"))
+    hi2 = torch.empty((N, K), dtype=torch.int64)
+    for p in range(8):
+        hi2[:, 2 * p :: 16] = (t >> (2 * p)) & 0x3
+        hi2[:, 2 * p + 1 :: 16] = (t >> (16 + 2 * p)) & 0x3
+    return lo4 | (hi2.to(torch.int32) << 4)
+
+
+def _lowbit_dequant_derived_cpu(mode: str, W: torch.Tensor, S: torch.Tensor, N: int, K: int) -> torch.Tensor:
+    """Exact CPU dequantization of any derived lowbit tensor into FP64 [N, K]."""
+    if mode in ("w4_g128s", "w4_g64s"):
+        G = 128 if "128" in mode else 64
+        q = _lowbit_unpack_w4_interleaved_cpu(W, N, K).to(torch.float64)
+        s = S.cpu().to(torch.float64).repeat_interleave(G, dim=1)
+        return (2.0 * q - 15.0) * s
+    if mode in ("w4_g128a", "w4_g64a"):
+        G = 128 if "128" in mode else 64
+        q = _lowbit_unpack_w4_interleaved_cpu(W, N, K).to(torch.float64)
+        sz = S.cpu().view(torch.bfloat16).view(N, K // G, 2).to(torch.float64)
+        sc = sz[:, :, 0].repeat_interleave(G, dim=1)
+        zp = sz[:, :, 1].repeat_interleave(G, dim=1)
+        return q * sc + zp
+    if mode == "w6_int6_g128":
+        q = _lowbit_unpack_w6_planar_cpu(W, N, K).to(torch.float64)
+        s = S.cpu().to(torch.float64).repeat_interleave(128, dim=1)
+        return (2.0 * q - 63.0) * s
+    if mode == "w6_fp6_e2m3_g128":
+        q = _lowbit_unpack_w6_planar_cpu(W, N, K).long()
+        tbl = _lowbit_ref_fp6_e2m3_table().to(torch.float64)
+        s = S.cpu().to(torch.float64).repeat_interleave(128, dim=1)
+        return tbl[q] * s
+    if mode == "w6_fp6_e3m2_g128":
+        q = _lowbit_unpack_w6_planar_cpu(W, N, K).long()
+        tbl = _lowbit_ref_fp6_e3m2_table().to(torch.float64)
+        s = S.cpu().to(torch.float64).repeat_interleave(128, dim=1)
+        return tbl[q] * s
+    raise ValueError(mode)
+
+
+def _lowbit_ref_bailing_swiglu_bf16(gate_f64: torch.Tensor, up_f64: torch.Tensor, limit: float) -> torch.Tensor:
+    g = gate_f64.to(torch.bfloat16).to(torch.float32)
+    u = up_f64.to(torch.bfloat16).to(torch.float32)
+    g = g * torch.sigmoid(g)
+    if limit > 0.0:
+        g = torch.minimum(g, torch.tensor(limit))
+        u = torch.clamp(u, -limit, limit)
+    return (g * u).to(torch.bfloat16)
+
+
+def _lowbit_derive_tensor(mode: str, W_fp8: torch.Tensor, S_fp8: torch.Tensor, N: int, K: int, clip_mse: int = 0):
+    derive_map = {
+        "w4_g128s": ("fp8_to_int4_g128_sym", K // 2, (N, K // 128), torch.bfloat16),
+        "w4_g64s": ("fp8_to_int4_g64_sym", K // 2, (N, K // 64), torch.bfloat16),
+        "w4_g128a": ("fp8_to_int4_g128_asym", K // 2, (N, K // 128), torch.int32),
+        "w4_g64a": ("fp8_to_int4_g64_asym", K // 2, (N, K // 64), torch.int32),
+        "w6_int6_g128": ("fp8_to_int6_g128_sym", (K * 3) // 4, (N, K // 128), torch.bfloat16),
+        "w6_fp6_e2m3_g128": ("fp8_to_fp6_e2m3_g128", (K * 3) // 4, (N, K // 128), torch.bfloat16),
+        "w6_fp6_e3m2_g128": ("fp8_to_fp6_e3m2_g128", (K * 3) // 4, (N, K // 128), torch.bfloat16),
+    }
+    entry, row_b, s_shape, s_dtype = derive_map[mode]
+    out_W = torch.empty((N, row_b), dtype=torch.uint8, device="cuda")
+    out_S = torch.empty(s_shape, dtype=s_dtype, device="cuda")
+    gx = min(_cdiv(N, 8), 1024)
+    launch("lowbit_gemv", entry, (gx, 1, 1), (256, 1, 1),
+           [W_fp8, S_fp8, out_W, out_S, ("i32", N), ("i32", K), ("i32", clip_mse)])
+    return out_W, out_S
+
+
+def _lowbit_assert_close(got: torch.Tensor, ref: torch.Tensor, rel_tol: float = 1.5e-2, abs_tol: float = 5e-2, msg: str = ""):
+    g = got.cpu().to(torch.float64)
+    r = ref.cpu().to(torch.float64)
+    max_abs = (g - r).abs().max().item()
+    rel_l2 = ((g - r).norm() / (r.norm() + 1e-12)).item()
+    assert rel_l2 < rel_tol or max_abs < abs_tol, f"{msg} max_abs={max_abs:.5g} rel_l2={rel_l2:.5g}"
+
+
+def test_lowbit_fp6_lut_bit_exact():
+    for entry, ref_fn in [
+        ("debug_decode_fp6_e2m3_lut", _lowbit_ref_fp6_e2m3_table),
+        ("debug_decode_fp6_e3m2_lut", _lowbit_ref_fp6_e3m2_table),
+    ]:
+        out = torch.empty(64, dtype=torch.bfloat16, device="cuda")
+        launch("lowbit_gemv", entry, (1, 1, 1), (32, 1, 1), [out])
+        got = out.cpu().to(torch.float32)
+        ref = ref_fn()
+        assert torch.equal(got, ref), f"{entry} mismatch: max_diff={(got - ref).abs().max()}"
+
+
+@pytest.mark.parametrize("mode", [
+    "w4_g128s", "w4_g64s", "w4_g128a", "w4_g64a",
+    "w6_int6_g128", "w6_fp6_e2m3_g128", "w6_fp6_e3m2_g128",
+])
+@pytest.mark.parametrize("clip_mse", [0, 1])
+def test_lowbit_gemv_and_mma_all_modes(mode: str, clip_mse: int):
+    for N, K in [(256, 768), (512, 2560), (13, 256)]:
+        W_fp8, S_fp8, W_fp32 = _lowbit_make_fp8_block128_weights(N, K, seed=101 + clip_mse)
+        W_q, S_q = _lowbit_derive_tensor(mode, W_fp8, S_fp8, N, K, clip_mse=clip_mse)
+        W_deq = _lowbit_dequant_derived_cpu(mode, W_q, S_q, N, K)
+
+        snr = 10.0 * math.log10(
+            (W_fp32.cpu().double().pow(2).sum().item() + 1e-12)
+            / ((W_deq - W_fp32.cpu().double()).pow(2).sum().item() + 1e-12)
+        )
+        min_snr = 17.0 if mode.startswith("w4") else (24.0 if "e3m2" in mode else 29.0)
+        assert snr > min_snr, f"{mode} clip={clip_mse} ({N},{K}) low SNR={snr:.2f} dB"
+
+        for M in (1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 32):
+            A = torch.randn((M, K), dtype=torch.bfloat16, device="cuda") * 0.5
+            C = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+            if M in (1, 2, 4):
+                entry = f"{mode}_gemv_m{M}_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 8), 1, 1), (256, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            elif M == 8:
+                entry = f"{mode}_gemv_m8_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 16), 1, 1), (128, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            elif M < 8:
+                entry = f"{mode}_gemv_var8_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 8), 1, 1), (256, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            elif M <= 16:
+                entry = f"{mode}_mma_m16_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 16), 1, 1), (128, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            else:
+                entry = f"{mode}_mma_m32_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 16), 1, 1), (128, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            ref = (A.cpu().double() @ W_deq.T).to(torch.bfloat16)
+            _lowbit_assert_close(C, ref, rel_tol=1.5e-2, msg=f"{entry} clip={clip_mse} M={M} ({N},{K})")
+            if M in (16, 32):
+                entry_n8 = f"{mode}_mma_m{M}_n8_bf16"
+                C_n8 = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+                launch("lowbit_gemv", entry_n8, (_cdiv(N, 8), 1, 1), (128, 1, 1),
+                       [A, W_q, S_q, C_n8, ("i32", M), ("i32", N), ("i32", K)])
+                _lowbit_assert_close(C_n8, ref, rel_tol=1.5e-2, msg=f"{entry_n8} clip={clip_mse} M={M} ({N},{K})")
+
+
+@pytest.mark.parametrize("mode", ["w6_fp6_e2m3_g128", "w6_int6_g128"])
+def test_lowbit_w6_model_shapes(mode: str):
+    """Verify exact model K dimensions (768, 2560, 4096, 6144) across all small-M W6 buckets."""
+    for N, K in [(256, 768), (256, 2560), (256, 4096), (256, 6144)]:
+        W_fp8, S_fp8, _ = _lowbit_make_fp8_block128_weights(N, K, seed=701 + K)
+        W_q, S_q = _lowbit_derive_tensor(mode, W_fp8, S_fp8, N, K, clip_mse=0)
+        W_deq = _lowbit_dequant_derived_cpu(mode, W_q, S_q, N, K)
+        for M in (1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 32):
+            A = torch.randn((M, K), dtype=torch.bfloat16, device="cuda") * 0.5
+            C = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+            if M in (1, 2, 4):
+                entry = f"{mode}_gemv_m{M}_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 8), 1, 1), (256, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            elif M == 8:
+                entry = f"{mode}_gemv_m8_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 16), 1, 1), (128, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            elif M < 8:
+                entry = f"{mode}_gemv_var8_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 8), 1, 1), (256, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            elif M <= 16:
+                entry = f"{mode}_mma_m16_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 16), 1, 1), (128, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            else:
+                entry = f"{mode}_mma_m32_bf16"
+                launch("lowbit_gemv", entry, (_cdiv(N, 16), 1, 1), (128, 1, 1),
+                       [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            ref = (A.cpu().double() @ W_deq.T).to(torch.bfloat16)
+            _lowbit_assert_close(C, ref, rel_tol=1.5e-2, msg=f"{entry} M={M} ({N},{K})")
+
+
+def test_lowbit_v8_and_soa3_variants():
+    N, K = 512, 2560
+    W_fp8, S_fp8, _ = _lowbit_make_fp8_block128_weights(N, K, seed=77)
+    for mode in ("w4_g128s", "w6_int6_g128"):
+        W_q, S_q = _lowbit_derive_tensor(mode, W_fp8, S_fp8, N, K, clip_mse=0)
+        W_deq = _lowbit_dequant_derived_cpu(mode, W_q, S_q, N, K)
+        for M in (1, 4, 8):
+            A = torch.randn((M, K), dtype=torch.bfloat16, device="cuda") * 0.5
+            C = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+            launch("lowbit_gemv", f"{mode}_v8_gemv_m{M}_bf16", (_cdiv(N, 8), 1, 1), (64, 1, 1),
+                   [A, W_q, S_q, C, ("i32", M), ("i32", N), ("i32", K)])
+            ref = (A.cpu().double() @ W_deq.T).to(torch.bfloat16)
+            _lowbit_assert_close(C, ref, msg=f"{mode}_v8 M={M}")
+    W_p, S_p = _lowbit_derive_tensor("w6_int6_g128", W_fp8, S_fp8, N, K, clip_mse=0)
+    W_soa = torch.empty((N, (K * 3) // 4), dtype=torch.uint8, device="cuda")
+    S_soa = torch.empty((N, K // 128), dtype=torch.bfloat16, device="cuda")
+    launch("lowbit_gemv", "fp8_to_int6_g128_soa3", (_cdiv(N, 8), 1, 1), (256, 1, 1),
+           [W_fp8, S_fp8, W_soa, S_soa, ("i32", N), ("i32", K), ("i32", 0)])
+    W_deq = _lowbit_dequant_derived_cpu("w6_int6_g128", W_p, S_p, N, K)
+    for M in (1, 4, 8):
+        A = torch.randn((M, K), dtype=torch.bfloat16, device="cuda") * 0.5
+        C = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+        launch("lowbit_gemv", f"w6_int6_g128_soa3_gemv_m{M}_bf16", (_cdiv(N, 8), 1, 1), (256, 1, 1),
+               [A, W_soa, S_soa, C, ("i32", M), ("i32", N), ("i32", K)])
+        ref = (A.cpu().double() @ W_deq.T).to(torch.bfloat16)
+        _lowbit_assert_close(C, ref, msg=f"soa3 M={M}")
+
+
+@pytest.mark.parametrize("mode", [
+    "w4_g128s", "w4_g64s", "w4_g128a", "w4_g64a",
+    "w6_int6_g128", "w6_fp6_e2m3_g128", "w6_fp6_e3m2_g128",
+])
+@pytest.mark.parametrize("limit", [0.0, 4.0])
+def test_lowbit_sh_gu_swiglu(mode: str, limit: float):
+    inter, K = 768, 2560
+    W_fp8, S_fp8, _ = _lowbit_make_fp8_block128_weights(2 * inter, K, seed=303)
+    W_q, S_q = _lowbit_derive_tensor(mode, W_fp8, S_fp8, 2 * inter, K, clip_mse=0)
+    W_deq = _lowbit_dequant_derived_cpu(mode, W_q, S_q, 2 * inter, K)
+    Wg, Wu = W_deq[:inter], W_deq[inter:]
+
+    for M in (1, 2, 3, 4, 7, 8, 9, 16, 17, 32):
+        A = torch.randn((M, K), dtype=torch.bfloat16, device="cuda") * 0.5
+        C = torch.empty((M, inter), dtype=torch.bfloat16, device="cuda")
+        if M in (1, 2, 4):
+            entry = f"{mode}_sh_gu_swiglu_m{M}_bf16"
+            launch("lowbit_gemv", entry, (_cdiv(inter, 4), 1, 1), (128, 1, 1),
+                   [A, W_q, S_q, C, ("i32", M), ("i32", inter), ("i32", K), ("f32", float(limit))])
+        elif M == 8:
+            entry = f"{mode}_sh_gu_swiglu_m8_bf16"
+            launch("lowbit_gemv", entry, (_cdiv(inter, 8), 1, 1), (256, 1, 1),
+                   [A, W_q, S_q, C, ("i32", M), ("i32", inter), ("i32", K), ("f32", float(limit))])
+        elif M < 8:
+            entry = f"{mode}_sh_gu_swiglu_var8_bf16"
+            launch("lowbit_gemv", entry, (_cdiv(inter, 4), 1, 1), (128, 1, 1),
+                   [A, W_q, S_q, C, ("i32", M), ("i32", inter), ("i32", K), ("f32", float(limit))])
+        elif M <= 16:
+            entry = f"{mode}_sh_gu_swiglu_mma_m16_bf16"
+            launch("lowbit_gemv", entry, (_cdiv(inter, 8), 1, 1), (256, 1, 1),
+                   [A, W_q, S_q, C, ("i32", M), ("i32", inter), ("i32", K), ("f32", float(limit))])
+        else:
+            entry = f"{mode}_sh_gu_swiglu_mma_m32_bf16"
+            launch("lowbit_gemv", entry, (_cdiv(inter, 8), 1, 1), (256, 1, 1),
+                   [A, W_q, S_q, C, ("i32", M), ("i32", inter), ("i32", K), ("f32", float(limit))])
+        ref = _lowbit_ref_bailing_swiglu_bf16(A.cpu().double() @ Wg.T, A.cpu().double() @ Wu.T, limit)
+        _lowbit_assert_close(C, ref, rel_tol=2.0e-2, msg=f"{entry} limit={limit} M={M}")
+
+
+@pytest.mark.parametrize("suite,w4_mode,w6_fmt,w4_name,w6_name", [
+    ("mixed_qkvfg_i4s_i6",         0, 0, "w4_g128s", "w6_int6_g128"),
+    ("mixed_qkvfg_i4s_fp6e2m3",    0, 1, "w4_g128s", "w6_fp6_e2m3_g128"),
+    ("mixed_qkvfg_i4g64s_fp6e2m3", 1, 1, "w4_g64s",  "w6_fp6_e2m3_g128"),
+    ("mixed_qkvfg_i4g64a_i6",      3, 0, "w4_g64a",  "w6_int6_g128"),
+    ("mixed_qkvfg_i4g64a_fp6e2m3", 3, 1, "w4_g64a",  "w6_fp6_e2m3_g128"),
+    ("mixed_qkvfg_i4a_i6",         2, 0, "w4_g128a", "w6_int6_g128"),
+    ("mixed_qkvfg_i4a_fp6e2m3",    2, 1, "w4_g128a", "w6_fp6_e2m3_g128"),
+])
+@pytest.mark.parametrize("bitmask", [0x00, 0x1F, 0x14, 0x17])
+def test_lowbit_mixed_qkvfg(suite: str, w4_mode: int, w6_fmt: int, w4_name: str, w6_name: str, bitmask: int):
+    block_rows, K = 512, 2560
+    N_total = 5 * block_rows
+    W_fp8, S_fp8, _ = _lowbit_make_fp8_block128_weights(N_total, K, seed=505 + bitmask)
+
+    n4 = bin(bitmask).count("1")
+    n6 = 5 - n4
+    w4_g = 64 if w4_mode in (1, 3) else 128
+    w4_s_dtype = torch.int32 if w4_mode in (2, 3) else torch.bfloat16
+    W4 = torch.empty((max(1, n4 * block_rows), K // 2), dtype=torch.uint8, device="cuda")
+    S4 = torch.empty((max(1, n4 * block_rows), K // w4_g), dtype=w4_s_dtype, device="cuda")
+    W6 = torch.empty((max(1, n6 * block_rows), (K * 3) // 4), dtype=torch.uint8, device="cuda")
+    S6 = torch.empty((max(1, n6 * block_rows), K // 128), dtype=torch.bfloat16, device="cuda")
+
+    gx_d = min(_cdiv(N_total, 8), 1024)
+    launch(
+        "lowbit_gemv", "fp8_to_mixed_qkvfg", (gx_d, 1, 1), (256, 1, 1),
+        [W_fp8, S_fp8, W4, S4, W6, S6, ("i32", block_rows), ("i32", K),
+         ("u32", bitmask), ("i32", w4_mode), ("i32", w6_fmt), ("i32", 1)],
+    )
+
+    W4_deq = _lowbit_dequant_derived_cpu(w4_name, W4, S4, n4 * block_rows, K) if n4 > 0 else None
+    W6_deq = _lowbit_dequant_derived_cpu(w6_name, W6, S6, n6 * block_rows, K) if n6 > 0 else None
+    W_ref = torch.empty((N_total, K), dtype=torch.float64)
+    c4 = c6 = 0
+    for sub in range(5):
+        r0, r1 = sub * block_rows, (sub + 1) * block_rows
+        if (bitmask >> sub) & 1:
+            W_ref[r0:r1] = W4_deq[c4 * block_rows : (c4 + 1) * block_rows]
+            c4 += 1
+        else:
+            W_ref[r0:r1] = W6_deq[c6 * block_rows : (c6 + 1) * block_rows]
+            c6 += 1
+
+    for M in (1, 2, 3, 4, 8, 16, 32):
+        A = torch.randn((M, K), dtype=torch.bfloat16, device="cuda") * 0.5
+        C = torch.empty((M, N_total), dtype=torch.bfloat16, device="cuda")
+        if M in (1, 2, 4):
+            entry = f"{suite}_m{M}_bf16"
+            launch("lowbit_gemv", entry, (N_total // 8, 1, 1), (256, 1, 1),
+                   [A, W4, S4, W6, S6, C, ("i32", M), ("i32", block_rows), ("i32", K), ("u32", bitmask)])
+        elif M == 8:
+            entry = f"{suite}_m8_bf16"
+            launch("lowbit_gemv", entry, (N_total // 16, 1, 1), (128, 1, 1),
+                   [A, W4, S4, W6, S6, C, ("i32", M), ("i32", block_rows), ("i32", K), ("u32", bitmask)])
+        elif M < 8:
+            entry = f"{suite}_var8_bf16"
+            launch("lowbit_gemv", entry, (N_total // 8, 1, 1), (256, 1, 1),
+                   [A, W4, S4, W6, S6, C, ("i32", M), ("i32", block_rows), ("i32", K), ("u32", bitmask)])
+        elif M <= 16:
+            entry = f"{suite}_mma_m16_bf16"
+            launch("lowbit_gemv", entry, (N_total // 16, 1, 1), (128, 1, 1),
+                   [A, W4, S4, W6, S6, C, ("i32", M), ("i32", block_rows), ("i32", K), ("u32", bitmask)])
+        else:
+            entry = f"{suite}_mma_m32_bf16"
+            launch("lowbit_gemv", entry, (N_total // 16, 1, 1), (128, 1, 1),
+                   [A, W4, S4, W6, S6, C, ("i32", M), ("i32", block_rows), ("i32", K), ("u32", bitmask)])
+        ref = (A.cpu().double() @ W_ref.T).to(torch.bfloat16)
+        _lowbit_assert_close(C, ref, rel_tol=1.5e-2, msg=f"{entry} mask=0x{bitmask:02x} M={M}")
+
+
+def test_lowbit_lm_head_int6_g128():
+    N, K = 4096, 2560
+    W_bf16 = (torch.randn((N, K), dtype=torch.float32) * 0.25).to(torch.bfloat16).cuda()
+    W6 = torch.empty((N, (K * 3) // 4), dtype=torch.uint8, device="cuda")
+    S6 = torch.empty((N, K // 128), dtype=torch.bfloat16, device="cuda")
+    launch("lowbit_gemv", "bf16_to_int6_g128_sym", (min(N // 8, 1024), 1, 1), (256, 1, 1),
+           [W_bf16, W6, S6, ("i32", N), ("i32", K), ("i32", 0)])
+    W_deq = _lowbit_dequant_derived_cpu("w6_int6_g128", W6, S6, N, K)
+
+    cases = [
+        (1, "lm_head_int6_g128_m1_f32", 144),
+        (1, "lm_head_int6_g128_m8_f32", 96),
+        (2, "lm_head_int6_g128_m8_f32", 96),
+        (4, "lm_head_int6_g128_m8_f32", 96),
+        (8, "lm_head_int6_g128_m8_f32", 96),
+        (13, "lm_head_int6_g128_m16_f32", 96),
+        (16, "lm_head_int6_g128_m16_f32", 96),
+        (25, "lm_head_int6_g128_m32_f32", 96),
+        (32, "lm_head_int6_g128_m32_f32", 96),
+        (45, "lm_head_int6_g128_m64_f32", 96),
+        (64, "lm_head_int6_g128_m64_f32", 96),
+        (72, "lm_head_int6_g128_m64_f32", 96),
+    ]
+    for M, entry, gx in cases:
+        A = torch.randn((M, K), dtype=torch.bfloat16, device="cuda") * 0.5
+        C = torch.empty((M, N), dtype=torch.float32, device="cuda")
+        launch("lowbit_gemv", entry, (gx, 1, 1), (256, 1, 1),
+               [A, W6, S6, C, ("i32", M), ("i32", N), ("i32", K)])
+        ref = (A.cpu().double() @ W_deq.T).to(torch.float32)
+        _lowbit_assert_close(C, ref, rel_tol=1e-3, abs_tol=1e-2, msg=f"{entry} M={M}")
