@@ -2079,8 +2079,21 @@ def build_manifest(
     # ------------------------------------------------------------------------
     # 7. Helper call emitters for main backbone (42 layers) & MTP layer (42)
     # ------------------------------------------------------------------------
-    def call(calls: list[dict[str, Any]], label: str, op: str, args: list[dict[str, Any]]) -> None:
-        calls.append({"label": label, "op": op, "args": args})
+    def call(
+        calls: list[dict[str, Any]],
+        label: str,
+        op: str,
+        args: list[dict[str, Any]],
+        *,
+        lane: int = 0,
+        after: list[int] | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {"label": label, "op": op, "args": args}
+        if lane:
+            entry["lane"] = lane
+        if after:
+            entry["after"] = after
+        calls.append(entry)
 
     def emit_fp8_mm(
         calls: list[dict[str, Any]],
@@ -2093,6 +2106,9 @@ def build_manifest(
         N_out: int,
         K_in: int,
         op_suffix: str = "",
+        *,
+        lane: int = 0,
+        after: list[int] | None = None,
     ) -> None:
         if rv == "tokens":
             call(
@@ -2100,6 +2116,8 @@ def build_manifest(
                 label,
                 f"fp8_mm_{N_out}x{K_in}{op_suffix}_tokens",
                 [_b(a_buf), _b(w_buf), _b(s_buf), _b(c_buf), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(N_out), _i32(K_in)],
+                lane=lane,
+                after=after,
             )
         else:
             call(
@@ -2107,6 +2125,8 @@ def build_manifest(
                 label,
                 f"fp8_mm_{N_out}x{K_in}_seqs",
                 [_b(a_buf), _b(w_buf), _b(s_buf), _b(c_buf), _v("seqs"), _i32(N_out), _i32(K_in)],
+                lane=lane,
+                after=after,
             )
 
     def emit_moe_block(
@@ -2123,8 +2143,20 @@ def build_manifest(
         exp_lim = float(expert_swiglu_limits[L]) if L < len(expert_swiglu_limits) else 0.0
         sh_lim = float(share_swiglu_limits[L]) if L < len(share_swiglu_limits) else 0.0
 
-        # Shared FP8 expert FIRST so it consumes L2-hot h_norm / pre-quantized `(fp8_aq, fp8_sa)`
-        # immediately after post_norm BEFORE mxfp4_gu evicts L2, and leaves mxfp4_down -> combine adjacent!
+        # Run router_mm uncontested on lane 0 (full DRAM BW), then fork:
+        #   - lane 1 (emitted first so 4-CTA route is never SM-starved behind 192-CTA sh_gu_act):
+        #       route -> mxfp4_gu -> mxfp4_down
+        #   - lane 0:
+        #       sh_gu_act (hides route's zero-DRAM bubble) -> sh_down (fills mxfp4_gu prologue/tail bubbles)
+        #   - lane 0 join (after=[1]): combine_norm (loads shared_out & topk_weights strictly after PDL wait)
+        call(calls, f"{prefix}.router_mm", f"gemm_bf16_f32_{rv}",
+             [_b(norm_buf), _b(f"l{L}.moe.gate_w"), _b("router_scores"), _v(rv), _i32(num_experts), _i32(H)])
+        call(calls, f"{prefix}.route", f"moe_route_{rv}",
+             [_b("router_scores"), _b(f"l{L}.moe.gate_bias"), _b("topk_ids"), _b("topk_weights"),
+              _b("expert_offsets"), _b("expert_write_pos"), _b("active_experts"),
+              _b("sorted_tok_idx"), _b("sorted_orig_slot"), _b("moe_meta"), _v(rv)],
+             lane=1, after=[0])
+
         if rv == "tokens":
             call(
                 calls,
@@ -2148,31 +2180,27 @@ def build_manifest(
             )
         emit_fp8_mm(calls, f"{prefix}.sh_down", rv, "shared_act", f"l{L}.moe.sh_down_w", f"l{L}.moe.sh_down_s", "mlp_out", H, shared_inter)
 
-        # Router (FP32) + fused noaux_tc + bucket prep (PDL)
-        call(calls, f"{prefix}.router_mm", f"gemm_bf16_f32_{rv}",
-             [_b(norm_buf), _b(f"l{L}.moe.gate_w"), _b("router_scores"), _v(rv), _i32(num_experts), _i32(H)])
-        call(calls, f"{prefix}.route", f"moe_route_{rv}",
-             [_b("router_scores"), _b(f"l{L}.moe.gate_bias"), _b("topk_ids"), _b("topk_weights"),
-              _b("expert_offsets"), _b("expert_write_pos"), _b("active_experts"),
-              _b("sorted_tok_idx"), _b("sorted_orig_slot"), _b("moe_meta"), _v(rv)])
-
-        # Routed MXFP4 experts (GEMM1+SwiGLU -> GEMM2)
+        # Routed MXFP4 experts on lane 1 (GEMM1+SwiGLU -> GEMM2)
         call(calls, f"{prefix}.mxfp4_gu", f"moe_gate_up_swiglu_{rv}",
              [_b(norm_buf), _b(f"l{L}.moe.w13"), _b(f"l{L}.moe.s13"), _b("active_experts"),
-              _b("expert_offsets"), _b("sorted_tok_idx"), _b("moe_inter"), _f32(exp_lim), _b("moe_meta")])
+              _b("expert_offsets"), _b("sorted_tok_idx"), _b("moe_inter"), _f32(exp_lim), _b("moe_meta")],
+             lane=1)
         call(calls, f"{prefix}.mxfp4_down", f"moe_down_{rv}",
              [_b("moe_inter"), _b(f"l{L}.moe.w2"), _b(f"l{L}.moe.s2"), _b("active_experts"),
-              _b("expert_offsets"), _b("sorted_orig_slot"), _b("moe_expert_out"), _b("moe_meta")])
+              _b("expert_offsets"), _b("sorted_orig_slot"), _b("moe_expert_out"), _b("moe_meta")],
+             lane=1)
 
         # Deterministic combine + shared + residual add fused with next-layer / final RMSNorm (+ FP8 quant at T>=512)
         if emit_fp8:
             call(calls, f"{prefix}.combine_norm", "moe_combine_rms_norm_fp8_tokens",
                  [_b(res_buf), _b("moe_expert_out"), _b("topk_weights"), _b("mlp_out"),
-                  _b(next_norm_w), _b(next_norm_out), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _f32(eps)])
+                  _b(next_norm_w), _b(next_norm_out), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _f32(eps)],
+                 after=[1])
         else:
             call(calls, f"{prefix}.combine_norm", f"moe_combine_rms_norm_bf16_{rv}",
                  [_b(res_buf), _b("moe_expert_out"), _b("topk_weights"), _b("mlp_out"),
-                  _b(next_norm_w), _b(next_norm_out), _v(rv), _f32(eps)])
+                  _b(next_norm_w), _b(next_norm_out), _v(rv), _f32(eps)],
+                 after=[1])
 
     def emit_target_backbone(calls: list[dict[str, Any]], mode: str, ids_buf: str, verify_rows: int = 2) -> None:
         """Emit all 42 main layers + final norm for mode in ('prefill', 'decode', 'verify', 'verify_tree4')."""
@@ -2221,26 +2249,32 @@ def build_manifest(
             else:
                 lm = mla_idx_map[L]
                 rope_pos_buf = "tree_positions" if mode == "verify_tree4" else "positions"
-                emit_fp8_mm(calls, f"{lp}.mla.q_proj", "tokens", "h_norm", f"{lp}.mla.q_w", f"{lp}.mla.q_s", "mla_q_proj", 6144, H)
+                # Parallel MLA prologue: smaller KV+gate branch on lane 1 overlaps q_proj -> q_abs_rope on lane 0
                 call(calls, f"{lp}.mla.kv_a", "gemm_bf16",
-                     [_b("h_norm"), _b(f"{lp}.mla.kv_a_w"), _b("mla_kv_a"), _v("tokens"), _i32(576), _i32(H)])
-                call(calls, f"{lp}.mla.g_proj", "gemm_bf16_32x2560_tokens",
-                     [_b("h_norm"), _b(f"{lp}.mla.g_w"), _b("mla_g_raw"), _v("tokens"), _i32(32), _i32(H)])
-                call(calls, f"{lp}.mla.q_abs_rope", "mla_q_absorb_rope_tokens",
-                     [_b("mla_q_proj"), _b(f"{lp}.mla.kv_b_w"), _b(rope_pos_buf), _b("mla_q_abs"), _v("tokens")])
+                     [_b("h_norm"), _b(f"{lp}.mla.kv_a_w"), _b("mla_kv_a"), _v("tokens"), _i32(576), _i32(H)],
+                     lane=1, after=[0])
                 call(calls, f"{lp}.mla.kv_cache", "mla_kv_cache_tokens",
                      [_b("mla_kv_a"), _b(f"{lp}.mla.kv_norm_w"), _b(rope_pos_buf), _b("slot_mapping"), _s("kv"),
-                      _v("tokens"), _i32(lm), _f32(eps)])
+                      _v("tokens"), _i32(lm), _f32(eps)],
+                     lane=1)
+                call(calls, f"{lp}.mla.g_proj", "gemm_bf16_32x2560_tokens",
+                     [_b("h_norm"), _b(f"{lp}.mla.g_w"), _b("mla_g_raw"), _v("tokens"), _i32(32), _i32(H)],
+                     lane=1)
+                emit_fp8_mm(calls, f"{lp}.mla.q_proj", "tokens", "h_norm", f"{lp}.mla.q_w", f"{lp}.mla.q_s", "mla_q_proj", 6144, H)
+                call(calls, f"{lp}.mla.q_abs_rope", "mla_q_absorb_rope_tokens",
+                     [_b("mla_q_proj"), _b(f"{lp}.mla.kv_b_w"), _b(rope_pos_buf), _b("mla_q_abs"), _v("tokens")])
 
                 if mode == "prefill":
                     call(calls, f"{lp}.mla.attn", "mla_attn_prefill",
                          [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"), _b("mla_o_lat"),
-                          _v("tokens"), _i32(lm), _i32(max_blocks)])
+                          _v("tokens"), _i32(lm), _i32(max_blocks)],
+                         after=[1])
                 elif mode == "verify_tree4":
                     call(calls, f"{lp}.mla.attn_sp", "mla_attn_split_r4_tree4",
                          [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"), _b("tree_topo"),
                           _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
-                          _v("seqs"), _i32(4), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
+                          _v("seqs"), _i32(4), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)],
+                         after=[1])
                     call(calls, f"{lp}.mla.attn_red", "mla_attn_reduce_r4",
                          [_b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"), _b("mla_o_lat"),
                           _v("tokens"), _i32(MLA_SPLITS)])
@@ -2254,7 +2288,8 @@ def build_manifest(
                     call(calls, f"{lp}.mla.attn_sp", sp_op,
                          [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("positions"),
                           _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
-                          _v("seqs"), _i32(rps), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
+                          _v("seqs"), _i32(rps), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)],
+                         after=[1])
                     red_op = (
                         "mla_attn_reduce_tokens" if rps == 1
                         else "mla_attn_reduce_r2" if rps == 2
@@ -2294,7 +2329,13 @@ def build_manifest(
                 else:
                     emit_moe_block(calls, f"{lp}.moe", L, "tokens", "hidden", "h_norm", "model_norm", "h_final", emit_fp8=False)
 
-    def emit_mtp_kv_only(calls: list[dict[str, Any]], label_prefix: str, rv: str) -> None:
+    def emit_mtp_kv_only(
+        calls: list[dict[str, Any]],
+        label_prefix: str,
+        rv: str,
+        *,
+        kv_cache_after: list[int] | None = None,
+    ) -> None:
         """Populate MTP layer 42's FP8 MLA KV cache (mla_idx = 7) from (mtp_tok, mtp_h_in, mtp_pos, mtp_slot)."""
         lm = mla_idx_map[num_layers]
         call(calls, f"{label_prefix}.emb", f"embed_{rv}", [_b("mtp_tok"), _b("word_embeddings"), _b("mtp_emb"), _v(rv), _i32(H)])
@@ -2307,7 +2348,8 @@ def build_manifest(
              [_b("mtp_h_norm"), _b("l42.mla.kv_a_w"), _b("mla_kv_a"), _v(rv), _i32(576), _i32(H)])
         call(calls, f"{label_prefix}.kv_cache", f"mla_kv_cache_{rv}",
              [_b("mla_kv_a"), _b("l42.mla.kv_norm_w"), _b("mtp_pos"), _b("mtp_slot"), _s("kv"),
-              _v(rv), _i32(lm), _f32(eps)])
+              _v(rv), _i32(lm), _f32(eps)],
+             after=kv_cache_after)
 
     def emit_mtp_full_draft(calls: list[dict[str, Any]], pfx: str = "mtp.draft", *, top4: bool = False) -> None:
         """Full MTP layer 42 forward over `seqs` rows -> mtp_final [seqs, H] and draft argmax or top-4 probs."""
@@ -2320,21 +2362,25 @@ def build_manifest(
         call(calls, f"{pfx}.in_norm", "rms_norm_seqs",
              [_b("mtp_hidden"), _b("l42.in_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
 
-        # Gated MLA (mla_idx = 7, rows_per_seq = 1)
-        emit_fp8_mm(calls, f"{pfx}.q_proj", "seqs", "mtp_h_norm", "l42.mla.q_w", "l42.mla.q_s", "mla_q_proj", 6144, H)
+        # Gated MLA (mla_idx = 7, rows_per_seq = 1): KV+gate on lane 1 parallel to Q path on lane 0
         call(calls, f"{pfx}.kv_a", "gemm_bf16",
-             [_b("mtp_h_norm"), _b("l42.mla.kv_a_w"), _b("mla_kv_a"), _v("seqs"), _i32(576), _i32(H)])
-        call(calls, f"{pfx}.g_proj", "gemm_bf16_32x2560_seqs",
-             [_b("mtp_h_norm"), _b("l42.mla.g_w"), _b("mla_g_raw"), _v("seqs"), _i32(32), _i32(H)])
-        call(calls, f"{pfx}.q_abs_rope", "mla_q_absorb_rope_seqs",
-             [_b("mla_q_proj"), _b("l42.mla.kv_b_w"), _b("mtp_pos"), _b("mla_q_abs"), _v("seqs")])
+             [_b("mtp_h_norm"), _b("l42.mla.kv_a_w"), _b("mla_kv_a"), _v("seqs"), _i32(576), _i32(H)],
+             lane=1, after=[0])
         call(calls, f"{pfx}.kv_cache", "mla_kv_cache_seqs",
              [_b("mla_kv_a"), _b("l42.mla.kv_norm_w"), _b("mtp_pos"), _b("mtp_slot"), _s("kv"),
-              _v("seqs"), _i32(lm), _f32(eps)])
+              _v("seqs"), _i32(lm), _f32(eps)],
+             lane=1)
+        call(calls, f"{pfx}.g_proj", "gemm_bf16_32x2560_seqs",
+             [_b("mtp_h_norm"), _b("l42.mla.g_w"), _b("mla_g_raw"), _v("seqs"), _i32(32), _i32(H)],
+             lane=1)
+        emit_fp8_mm(calls, f"{pfx}.q_proj", "seqs", "mtp_h_norm", "l42.mla.q_w", "l42.mla.q_s", "mla_q_proj", 6144, H)
+        call(calls, f"{pfx}.q_abs_rope", "mla_q_absorb_rope_seqs",
+             [_b("mla_q_proj"), _b("l42.mla.kv_b_w"), _b("mtp_pos"), _b("mla_q_abs"), _v("seqs")])
         call(calls, f"{pfx}.attn_sp", "mla_attn_split_seqs",
              [_b("mla_q_abs"), _s("kv"), _b("block_table"), _b("mtp_pos"),
               _b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"),
-              _v("seqs"), _i32(1), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)])
+              _v("seqs"), _i32(1), _i32(lm), _i32(max_blocks), _i32(MLA_SPLITS)],
+             after=[1])
         call(calls, f"{pfx}.attn_red", "mla_attn_reduce_seqs",
              [_b("mla_partial_o"), _b("mla_partial_m"), _b("mla_partial_l"), _b("mla_o_lat"),
               _v("seqs"), _i32(MLA_SPLITS)])
@@ -2401,16 +2447,18 @@ def build_manifest(
     decode_calls: list[dict[str, Any]] = []
     emit_target_backbone(decode_calls, "decode", "token_ids")
     call(decode_calls, "lm_head", "lm_head_int8_seqs", [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
+    # Overlap zero-DRAM sample on lane 1 with MTP KV/carry maintenance on lane 0, joining at final kv_cache
     call(decode_calls, "sample", "sample_seqs",
          [_b("logits"), _b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
-          _b("next_token"), _v("seqs"), _i32(V)])
+          _b("next_token"), _v("seqs"), _i32(V)],
+         lane=1, after=[0])
     # Maintain MTP KV + carry even across plain decode steps
     call(decode_calls, "mtp.dec_prep", "mtp_decode_prep",
          [_b("token_ids"), _b("positions"), _b("block_table"), _s("mtp_carry"), _b("mtp_lines"),
           _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs"), _i32(max_blocks)])
     call(decode_calls, "mtp.dec_save", "mtp_decode_save_carry",
          [_b("h_final"), _s("mtp_carry"), _b("mtp_lines"), _v("seqs")])
-    emit_mtp_kv_only(decode_calls, "mtp.dec_kv", "seqs")
+    emit_mtp_kv_only(decode_calls, "mtp.dec_kv", "seqs", kv_cache_after=[1])
     mb.program("decode", decode_calls, batch={"groups": max_seqs, "rows": 1}, graph=True)
 
     def emit_round_program(prog_name: str, spec_rows: int, tok_out_buf: str, count_out_buf: str) -> None:
@@ -2437,17 +2485,21 @@ def build_manifest(
         emit_target_backbone(rc, "verify", "verify_ids", verify_rows=spec_rows)
 
         # Step C: Exact target sampling on all spec_rows * seqs verify rows -> tok_out_buf [seqs, spec_rows]
-        call(rc, "verify.lm_head", "lm_head_int8_tokens",
-             [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
+        # Overlap sampling param expansion on lane 1 with lm_head on lane 0
         call(rc, "verify.expand_samp", "mtp_expand_sampling",
              [_b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
               _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"), _b("row_seed"), _b("row_seq_lens"),
-              _v("seqs"), _i32(spec_rows)])
+              _v("seqs"), _i32(spec_rows)],
+             lane=1, after=[0])
+        call(rc, "verify.lm_head", "lm_head_int8_tokens",
+             [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
         call(rc, "verify.sample", "sample_tokens",
              [_b("verify_scores"), _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"),
-              _b("row_seed"), _b("row_seq_lens"), _b(tok_out_buf), _v("tokens"), _i32(V)])
+              _b("row_seed"), _b("row_seq_lens"), _b(tok_out_buf), _v("tokens"), _i32(V)],
+             after=[1])
 
         # Step D: Accept count + KDA/conv/MTP state commit + exact MTP KV catch-up for [P .. P+nacc-2]
+        # Overlap KDA state/conv commits on lane 1 with MTP KV catch-up on lane 0, joining at final kv_cache
         catchup_stride = 1 if spec_rows == 2 else spec_rows
         catchup_rv = "seqs" if catchup_stride == 1 else "tokens"
         call(rc, "mtp.count_commit", "mtp_spec_count_and_commit",
@@ -2457,11 +2509,13 @@ def build_manifest(
               _v("seqs"), _i32(spec_rows), _i32(catchup_stride)])
         call(rc, "kda.conv_commit", "kda_conv1d_commit",
              [_b("kda_conv_raw_step"), _s("kda"), _b("kda_lines"), _b(count_out_buf),
-              _v("seqs"), _i32(spec_rows), _i32(max_seqs)])
+              _v("seqs"), _i32(spec_rows), _i32(max_seqs)],
+             lane=1, after=[0])
         call(rc, "kda.state_commit", "kda_state_commit",
              [_b("kda_replay_kvdb"), _s("kda"), _b("kda_lines"), _b(count_out_buf),
-              _v("seqs"), _i32(spec_rows), _i32(max_seqs)])
-        emit_mtp_kv_only(rc, "mtp.catchup_kv", catchup_rv)
+              _v("seqs"), _i32(spec_rows), _i32(max_seqs)],
+             lane=1)
+        emit_mtp_kv_only(rc, "mtp.catchup_kv", catchup_rv, kv_cache_after=[1])
 
         mb.program(prog_name, rc, batch={"groups": max_seqs, "rows": spec_rows}, graph=True)
 
@@ -2493,31 +2547,37 @@ def build_manifest(
         emit_target_backbone(rc, "verify_tree4", "verify_ids", verify_rows=4)
 
         # Step C: Exact target sampling on all 4 * seqs tree nodes -> verify_sampled_toks (zero aliasing)
-        call(rc, "verify.lm_head", "lm_head_int8_tokens",
-             [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
+        # Overlap tree-depth sampling param expansion on lane 1 with lm_head on lane 0
         call(rc, "verify.expand_samp", "mtp_expand_sampling_tree4",
              [_b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"), _b("tree_topo"),
               _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"), _b("row_seed"), _b("row_seq_lens"),
-              _v("seqs"), _i32(4)])
+              _v("seqs"), _i32(4)],
+             lane=1, after=[0])
+        call(rc, "verify.lm_head", "lm_head_int8_tokens",
+             [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
         call(rc, "verify.sample", "sample_tokens",
              [_b("verify_scores"), _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"),
-              _b("row_seed"), _b("row_seq_lens"), _b("verify_sampled_toks"), _v("tokens"), _i32(V)])
+              _b("row_seed"), _b("row_seq_lens"), _b("verify_sampled_toks"), _v("tokens"), _i32(V)],
+             after=[1])
 
         # Step D: Exact-Match tree walk + MLA KV compaction + KDA conv/state replay + MTP KV catch-up
+        # Overlap KDA state/conv commits on lane 1 with MLA KV compaction + MTP KV catch-up on lane 0, joining at final kv_cache
         call(rc, "mtp.count_commit", "mtp_tree4_count_and_commit",
              [_b("verify_ids"), _b("tree_topo"), _b("verify_sampled_toks"), _b("positions"), _b("slot_mapping"),
               _b("h_final"), _s("mtp_carry"), _b("mtp_lines"),
               _b(tok_out_buf), _b(count_out_buf), _b("tree_win_path"),
               _b("mtp_tok"), _b("mtp_pos"), _b("mtp_slot"), _b("mtp_h_in"), _v("seqs")])
-        call(rc, "mla.kv_compact", "mla_kv_compact_tree4",
-             [_s("kv"), _b("slot_mapping"), _b(count_out_buf), _b("tree_win_path"), _v("seqs")])
         call(rc, "kda.conv_commit", "kda_conv1d_commit_tree4",
              [_b("kda_conv_raw_step"), _s("kda"), _b("kda_lines"), _b(count_out_buf), _b("tree_win_path"),
-              _v("seqs"), _i32(max_seqs)])
+              _v("seqs"), _i32(max_seqs)],
+             lane=1, after=[0])
         call(rc, "kda.state_commit", "kda_state_commit_tree4",
              [_b("kda_replay_kvdb"), _s("kda"), _b("kda_lines"), _b(count_out_buf), _b("tree_win_path"),
-              _v("seqs"), _i32(max_seqs)])
-        emit_mtp_kv_only(rc, "mtp.catchup_kv", "tokens")
+              _v("seqs"), _i32(max_seqs)],
+             lane=1)
+        call(rc, "mla.kv_compact", "mla_kv_compact_tree4",
+             [_s("kv"), _b("slot_mapping"), _b(count_out_buf), _b("tree_win_path"), _v("seqs")])
+        emit_mtp_kv_only(rc, "mtp.catchup_kv", "tokens", kv_cache_after=[1])
 
         mb.program(prog_name, rc, batch={"groups": max_seqs, "rows": 4}, graph=True)
 
