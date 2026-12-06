@@ -57,7 +57,7 @@ flags = "plain"
 includes = []
 
 [kernels.lm_head_int8]
-sha256 = { sm_121a = "44d93706d8b6897491f02ccb331a1fa16851e14a9888f6025767544ec1426f22" }
+sha256 = { sm_121a = "fe733af6bf2b3834268af39b1b2464b58398a0fd16f91a081267b86422c6f386" }
 source = "source/lm_head_int8.cu"
 flags = "plain"
 includes = []
@@ -93,7 +93,7 @@ flags = "plain"
 includes = []
 
 [kernels.spec_mtp]
-sha256 = { sm_121a = "2b6420e677b65593f0961fc8d2a19c8c37eaf26554820ca5d2eda412d2caa1aa" }
+sha256 = { sm_121a = "ce8c4d53c3bc99735433b1c37061e8ab30b374e18d9802f6ce5b340e339d4439" }
 source = "source/spec_mtp.cu"
 flags = "plain"
 includes = []
