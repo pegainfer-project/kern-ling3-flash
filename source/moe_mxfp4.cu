@@ -5533,21 +5533,23 @@ __device__ __forceinline__ void moe_combine_rms_norm_impl(
 
   const uint64_t policy_ev = moe_l2_evict_first();
 
-  // Preload topk_weights, norm_weight, residual, shared_out BEFORE PDL wait!
-  const float4* w4 = reinterpret_cast<const float4*>(topk_weights + (long long)row * MOE_TOPK);
-  const float4 wA = __ldg(w4 + 0);
-  const float4 wB = __ldg(w4 + 1);
-  const float ws[8] = {wA.x, wA.y, wA.z, wA.w, wB.x, wB.y, wB.z, wB.w};
-
+  // Preload read-only norm_weight and pre-fork residual BEFORE PDL wait!
   const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_weight) + tid);
   uint4* r4 = reinterpret_cast<uint4*>(residual + (long long)row * MOE_H);
   const uint4* sh4 = reinterpret_cast<const uint4*>(shared_out + (long long)row * MOE_H);
   const uint4 r_in = USE_FP8 ? moe_ld_rw_u4_evict(r4 + tid, policy_ev) : r4[tid];
-  const uint4 sh_in = USE_FP8 ? moe_ld_u4_evict(sh4 + tid, policy_ev) : __ldg(sh4 + tid);
 
 #if (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
+
+  // Load shared_out and topk_weights strictly AFTER PDL wait so parallel-lane
+  // sh_down (or mxfp4_down/route) cannot race under programmatic dependent launch.
+  const uint4 sh_in = USE_FP8 ? moe_ld_u4_evict(sh4 + tid, policy_ev) : __ldg(sh4 + tid);
+  const float4* w4 = reinterpret_cast<const float4*>(topk_weights + (long long)row * MOE_TOPK);
+  const float4 wA = __ldg(w4 + 0);
+  const float4 wB = __ldg(w4 + 1);
+  const float ws[8] = {wA.x, wA.y, wA.z, wA.w, wB.x, wB.y, wB.z, wB.w};
 
   // 100% parallel single-pass 8-expert combine across all 320 threads!
   const uint4* eo4 = reinterpret_cast<const uint4*>(expert_out) + (long long)row * MOE_TOPK * 320 + tid;

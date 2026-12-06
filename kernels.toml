@@ -75,7 +75,7 @@ flags = "plain"
 includes = []
 
 [kernels.moe_mxfp4]
-sha256 = { sm_121a = "c397c2b47a33a0c506ea70fc9da246224b357fdebf43d48fcef58b6dd937629a" }
+sha256 = { sm_121a = "e69faf96aaccff23b8b5950ec6b63296337139e7dec158b86fb250b2c2aaa1a9" }
 source = "source/moe_mxfp4.cu"
 flags = "plain"
 includes = []
