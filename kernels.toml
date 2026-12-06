@@ -37,6 +37,12 @@ source = "source/fp8_gemv.cu"
 flags = "plain"
 includes = []
 
+[kernels.lowbit_gemv]
+sha256 = { sm_121a = "c34bb5a9d9ae8475243308bb768c838d137b6ca57ac50c09397aa1e605bde402" }
+source = "source/lowbit_gemv.cu"
+flags = "plain"
+includes = []
+
 [kernels.fp8_gemm_sm120]
 sha256 = { sm_121a = "ee7a0b06eabc4983ceaa1251d754ae8b8fef0cd1a72d0b3c64cb49ba12c3c89c" }
 source = "source/fp8_gemm_sm120.cu"
