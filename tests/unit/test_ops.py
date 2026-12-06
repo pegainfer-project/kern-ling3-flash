@@ -1903,6 +1903,189 @@ def test_spec_mtp_glue():
     assert torch.equal(c4_h[4], h_ver4[4])
 
 
+def _decode_tree4_topo(topo_u32: int) -> tuple[list[int], list[int], list[int]]:
+    parents = [(topo_u32 >> (2 * i)) & 3 for i in range(4)]
+    masks = [(topo_u32 >> (8 + 4 * i)) & 0xF for i in range(4)]
+    depths = [(topo_u32 >> (24 + 2 * i)) & 3 for i in range(4)]
+    return parents, masks, depths
+
+
+def test_mtp_tree4_builder():
+    torch.manual_seed(202609)
+    H = 2560
+    # Mixed seqs = 8 batch covering all 6 tree topologies + Branch A/B tie-breaking:
+    #   seq 0: Branch A -> Deep chain       (0->1->2->3),        p=[0,0,1,2], m=[1,3,7,F], d=[0,1,2,3]
+    #   seq 1: Branch A -> Mid-fork         (0->1->{2,3}),       p=[0,0,1,1], m=[1,3,7,B], d=[0,1,2,2]
+    #   seq 2: Branch A -> Root-fork 2+1    (0->1->2, 0->3),     p=[0,0,1,0], m=[1,3,7,9], d=[0,1,2,1]
+    #   seq 3: Branch B -> Main-ext 2+1     (0->1->3, 0->2),     p=[0,0,0,1], m=[1,3,5,B], d=[0,1,1,2]
+    #   seq 4: Branch B -> Alt-ext 2+1      (0->1, 0->2->3),     p=[0,0,0,2], m=[1,3,5,D], d=[0,1,1,2]
+    #   seq 5: Branch B -> 3-way fan        (0->{1,2,3}),        p=[0,0,0,0], m=[1,3,5,9], d=[0,1,1,1]
+    #   seq 6: Tie-break A (p0_0*p1_0 == p0_1 -> Branch A; deep == mid == root -> deepest p3=2)
+    #   seq 7: Tie-break B (p0_1 > p0_0*p1_0 -> Branch B; main == alt == fan -> main p3=1)
+    seqs = 8
+    anchors = [1000 + s for s in range(seqs)]
+    base_pos = [10 + s * 17 for s in range(seqs)]
+    base_slot = [100 + s * 20 for s in range(seqs)]
+
+    token_ids = torch.zeros(seqs * 4, device="cuda", dtype=torch.int64)
+    positions = torch.zeros(seqs * 4, device="cuda", dtype=torch.int64)
+    slots = torch.zeros(seqs * 4, device="cuda", dtype=torch.int64)
+    for s in range(seqs):
+        token_ids[s * 4] = anchors[s]
+        for j in range(4):
+            positions[s * 4 + j] = base_pos[s] + j
+            slots[s * 4 + j] = base_slot[s] + j
+
+    # Stage 0 candidates (c0_0, c0_1, c0_2, c0_3) and probs
+    s0_ids = torch.tensor(
+        [[100 + s * 10 + k for k in range(4)] for s in range(seqs)],
+        device="cuda", dtype=torch.int64,
+    )
+    s0_probs = torch.tensor([
+        [0.80, 0.12, 0.05, 0.01],  # seq 0: Branch A, deep chain
+        [0.80, 0.12, 0.05, 0.01],  # seq 1: Branch A, mid-fork
+        [0.60, 0.30, 0.05, 0.01],  # seq 2: Branch A, root-fork (0.6*0.6=0.36 >= 0.30)
+        [0.45, 0.40, 0.10, 0.02],  # seq 3: Branch B, main-ext  (0.40 > 0.45*0.80=0.36)
+        [0.45, 0.40, 0.10, 0.02],  # seq 4: Branch B, alt-ext   (0.40 > 0.45*0.50=0.225)
+        [0.35, 0.33, 0.30, 0.01],  # seq 5: Branch B, 3-way fan (0.33 > 0.35*0.50=0.175)
+        [0.50, 0.25, 0.10, 0.05],  # seq 6: tie Stage 1 (0.5*0.5 == 0.25 -> Branch A)
+        [0.40, 0.30, 0.20, 0.05],  # seq 7: Branch B (0.30 > 0.40*0.50=0.20), Stage 2 tie all=0.20
+    ], device="cuda", dtype=torch.float32)
+
+    # Stage 1 candidates (c1_0, c1_1, c1_2, c1_3) and probs
+    s1_ids = torch.tensor(
+        [[200 + s * 10 + k for k in range(4)] for s in range(seqs)],
+        device="cuda", dtype=torch.int64,
+    )
+    s1_probs = torch.tensor([
+        [0.75, 0.15, 0.05, 0.01],  # seq 0: deep=0.60 >= 0.12 -> A; mid=0.12
+        [0.50, 0.45, 0.03, 0.01],  # seq 1: deep=0.40 >= 0.12 -> A; mid=0.36
+        [0.60, 0.20, 0.10, 0.05],  # seq 2: deep=0.36 >= 0.30 -> A; mid=0.12
+        [0.80, 0.10, 0.05, 0.01],  # seq 3: deep=0.36 <  0.40 -> B; main=0.36
+        [0.50, 0.20, 0.10, 0.05],  # seq 4: deep=0.225 < 0.40 -> B; main=0.225
+        [0.50, 0.20, 0.10, 0.05],  # seq 5: deep=0.175 < 0.33 -> B; main=0.175
+        [0.50, 0.50, 0.00, 0.00],  # seq 6: deep=0.25 == 0.25 -> A; mid=0.25 == root=0.25
+        [0.50, 0.20, 0.10, 0.05],  # seq 7: deep=0.20 <  0.30 -> B; main=0.20 == fan=0.20
+    ], device="cuda", dtype=torch.float32)
+
+    # Stage 2 candidates (c2_0, ...) and probs
+    s2_ids = torch.tensor(
+        [[300 + s * 10 + k for k in range(4)] for s in range(seqs)],
+        device="cuda", dtype=torch.int64,
+    )
+    s2_probs = torch.tensor([
+        [0.70, 0.10, 0.05, 0.01],  # seq 0: deep3=0.42 > mid=0.12, root=0.12 -> deep chain
+        [0.50, 0.20, 0.10, 0.05],  # seq 1: deep3=0.20 < mid=0.36 > root=0.12 -> mid-fork
+        [0.50, 0.20, 0.10, 0.05],  # seq 2: deep3=0.18, mid=0.12 < root=0.30 -> root-fork
+        [0.70, 0.10, 0.05, 0.01],  # seq 3: alt=0.28 < main=0.36 > fan=0.10 -> main-ext
+        [0.80, 0.10, 0.05, 0.01],  # seq 4: alt=0.32 > main=0.225, fan=0.10 -> alt-ext
+        [0.50, 0.20, 0.10, 0.05],  # seq 5: alt=0.165, main=0.175 < fan=0.30 -> 3-way fan
+        [1.00, 0.00, 0.00, 0.00],  # seq 6: deep3=0.25 == mid=0.25 == root=0.25 -> deepest (p3=2)
+        [2.0 / 3.0, 0.10, 0.05, 0.01],  # seq 7: alt=0.30*(2/3)=0.20 == main=0.20 == fan=0.20 -> main (p3=1)
+    ], device="cuda", dtype=torch.float32)
+    # Ensure exact float equality for seq 7's 3-way tie (0.30 * (0.20 / 0.30) may differ by 1 ULP):
+    s0_probs[7] = torch.tensor([0.50, 0.25, 0.125, 0.05], device="cuda", dtype=torch.float32)
+    s1_probs[7] = torch.tensor([0.25, 0.20, 0.10, 0.05], device="cuda", dtype=torch.float32)   # main = 0.125 < 0.25 -> B
+    s2_probs[7] = torch.tensor([0.50, 0.20, 0.10, 0.05], device="cuda", dtype=torch.float32)   # alt = 0.25 * 0.50 = 0.125 == main == fan!
+
+    h_s0 = torch.randn(seqs, H, device="cuda", dtype=torch.bfloat16)
+    h_s1 = torch.randn(seqs, H, device="cuda", dtype=torch.bfloat16)
+    mtp_h_stage0 = torch.empty(seqs, H, device="cuda", dtype=torch.bfloat16)
+    tree_cand_ids = torch.full((seqs, 5), -1, device="cuda", dtype=torch.int64)
+    tree_cand_probs = torch.full((seqs, 5), -1.0, device="cuda", dtype=torch.float32)
+    tree_branch = torch.full((seqs,), -1, device="cuda", dtype=torch.int32)
+    mtp_tok = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    mtp_pos = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    mtp_slot = torch.empty(seqs, device="cuda", dtype=torch.int64)
+    mtp_h = torch.empty(seqs, H, device="cuda", dtype=torch.bfloat16)
+    verify_ids = torch.full((seqs * 4,), -1, device="cuda", dtype=torch.int64)
+    tree_positions = torch.full((seqs * 4,), -1, device="cuda", dtype=torch.int64)
+    tree_topo = torch.zeros(seqs, device="cuda", dtype=torch.int32)
+
+    # --- Stage 0 -> Stage 1 ---
+    launch("spec_mtp", "mtp_tree4_stage0_next", (seqs, 1, 1), (256, 1, 1),
+           [s0_ids, s0_probs, h_s0, positions, slots,
+            mtp_h_stage0, tree_cand_ids, tree_cand_probs,
+            mtp_tok, mtp_pos, mtp_slot, mtp_h, ("i32", seqs)])
+    assert torch.equal(mtp_h_stage0, h_s0)
+    assert torch.equal(mtp_h, h_s0)
+    assert mtp_tok.tolist() == [100 + s * 10 for s in range(seqs)]
+    assert mtp_pos.tolist() == base_pos
+    assert mtp_slot.tolist() == base_slot
+
+    # --- Stage 1 -> Stage 2 ---
+    launch("spec_mtp", "mtp_tree4_stage1_next", (seqs, 1, 1), (256, 1, 1),
+           [s1_ids, s1_probs, h_s1, mtp_h_stage0, positions, slots,
+            tree_cand_ids, tree_cand_probs, tree_branch,
+            mtp_tok, mtp_pos, mtp_slot, mtp_h, ("i32", seqs)])
+    expected_branch = [0, 0, 0, 1, 1, 1, 0, 1]
+    assert tree_branch.tolist() == expected_branch
+    for s, br in enumerate(expected_branch):
+        if br == 0:
+            # Branch A: expand [2] = c1_0 with h_s1 at pos P+1, slot(P+1)
+            assert mtp_tok[s].item() == 200 + s * 10
+            assert mtp_pos[s].item() == base_pos[s] + 1
+            assert mtp_slot[s].item() == base_slot[s] + 1
+            assert torch.equal(mtp_h[s], h_s1[s])
+        else:
+            # Branch B: expand [2] = c0_1 with h_s0 backup at pos P, slot(P) (NEVER -1!)
+            assert mtp_tok[s].item() == 100 + s * 10 + 1
+            assert mtp_pos[s].item() == base_pos[s]
+            assert mtp_slot[s].item() == base_slot[s]
+            assert torch.equal(mtp_h[s], h_s0[s])
+
+    # --- Stage 2 -> Verify Finalize ---
+    launch("spec_mtp", "mtp_tree4_stage2_finalize", (seqs, 1, 1), (32, 1, 1),
+           [token_ids, positions, s2_ids, s2_probs,
+            tree_cand_ids, tree_cand_probs, tree_branch,
+            verify_ids, tree_positions, tree_topo, ("i32", seqs)])
+
+    expected = [
+        # (verify_ids_4, parents, masks, depths)
+        ([anchors[0], 100, 200, 300], [0, 0, 1, 2], [0x1, 0x3, 0x7, 0xF], [0, 1, 2, 3]),  # 0: deep chain
+        ([anchors[1], 110, 210, 211], [0, 0, 1, 1], [0x1, 0x3, 0x7, 0xB], [0, 1, 2, 2]),  # 1: mid-fork
+        ([anchors[2], 120, 220, 121], [0, 0, 1, 0], [0x1, 0x3, 0x7, 0x9], [0, 1, 2, 1]),  # 2: Branch-A root-fork
+        ([anchors[3], 130, 131, 230], [0, 0, 0, 1], [0x1, 0x3, 0x5, 0xB], [0, 1, 1, 2]),  # 3: Branch-B main-ext
+        ([anchors[4], 140, 141, 340], [0, 0, 0, 2], [0x1, 0x3, 0x5, 0xD], [0, 1, 1, 2]),  # 4: Branch-B alt-ext
+        ([anchors[5], 150, 151, 152], [0, 0, 0, 0], [0x1, 0x3, 0x5, 0x9], [0, 1, 1, 1]),  # 5: 3-way fan
+        ([anchors[6], 160, 260, 360], [0, 0, 1, 2], [0x1, 0x3, 0x7, 0xF], [0, 1, 2, 3]),  # 6: Branch-A 3-way tie -> deep
+        ([anchors[7], 170, 171, 270], [0, 0, 0, 1], [0x1, 0x3, 0x5, 0xB], [0, 1, 1, 2]),  # 7: Branch-B 3-way tie -> main
+    ]
+    v_cpu = verify_ids.view(seqs, 4).tolist()
+    tp_cpu = tree_positions.view(seqs, 4).tolist()
+    topo_cpu = [int(x) & 0xFFFFFFFF for x in tree_topo.tolist()]
+    for s, (exp_vid, exp_p, exp_m, exp_d) in enumerate(expected):
+        assert v_cpu[s] == exp_vid, f"seq {s} verify_ids mismatch: {v_cpu[s]} vs {exp_vid}"
+        got_p, got_m, got_d = _decode_tree4_topo(topo_cpu[s])
+        assert got_p == exp_p, f"seq {s} parents mismatch: {got_p} vs {exp_p}"
+        assert got_m == exp_m, f"seq {s} masks mismatch: {got_m} vs {exp_m}"
+        assert got_d == exp_d, f"seq {s} depths mismatch: {got_d} vs {exp_d}"
+        assert tp_cpu[s] == [base_pos[s] + d for d in exp_d], f"seq {s} tree_positions mismatch"
+
+    # Secondary tie-break check: mid == root (> deep3) -> mid (p3=1); alt == fan (> main) -> alt (p3=2)
+    s0_t = torch.tensor([[0.50, 0.25, 0.05, 0.01], [0.40, 0.30, 0.15, 0.05]], device="cuda", dtype=torch.float32)
+    s1_t = torch.tensor([[0.50, 0.50, 0.00, 0.00], [0.25, 0.10, 0.05, 0.01]], device="cuda", dtype=torch.float32)
+    s2_t = torch.tensor([[0.50, 0.10, 0.05, 0.01], [0.50, 0.10, 0.05, 0.01]], device="cuda", dtype=torch.float32)
+    # seq 0: Branch A (0.25 >= 0.25); deep3=0.125, mid=0.25, root=0.25 -> tie mid==root -> mid (p3=1)
+    # seq 1: Branch B (0.30 > 0.10);  main=0.10,   alt=0.15, fan=0.15  -> tie alt==fan  -> alt (p3=2)
+    launch("spec_mtp", "mtp_tree4_stage0_next", (2, 1, 1), (256, 1, 1),
+           [s0_ids[:2], s0_t, h_s0[:2], positions[:8], slots[:8],
+            mtp_h_stage0[:2], tree_cand_ids[:2], tree_cand_probs[:2],
+            mtp_tok[:2], mtp_pos[:2], mtp_slot[:2], mtp_h[:2], ("i32", 2)])
+    launch("spec_mtp", "mtp_tree4_stage1_next", (2, 1, 1), (256, 1, 1),
+           [s1_ids[:2], s1_t, h_s1[:2], mtp_h_stage0[:2], positions[:8], slots[:8],
+            tree_cand_ids[:2], tree_cand_probs[:2], tree_branch[:2],
+            mtp_tok[:2], mtp_pos[:2], mtp_slot[:2], mtp_h[:2], ("i32", 2)])
+    launch("spec_mtp", "mtp_tree4_stage2_finalize", (2, 1, 1), (32, 1, 1),
+           [token_ids[:8], positions[:8], s2_ids[:2], s2_t,
+            tree_cand_ids[:2], tree_cand_probs[:2], tree_branch[:2],
+            verify_ids[:8], tree_positions[:8], tree_topo[:2], ("i32", 2)])
+    p0, _, d0 = _decode_tree4_topo(int(tree_topo[0].item()) & 0xFFFFFFFF)
+    p1, _, d1 = _decode_tree4_topo(int(tree_topo[1].item()) & 0xFFFFFFFF)
+    assert p0 == [0, 0, 1, 1] and d0 == [0, 1, 2, 2]
+    assert p1 == [0, 0, 0, 2] and d1 == [0, 1, 1, 2]
+
+
 # ============================================================================
 # 8. lm_head_int8.cu: Per-row INT8 derive + SM121 W8A16 GEMV/MMA -> FP32
 # ============================================================================
@@ -2425,6 +2608,176 @@ def test_lm_head_int4_g128_argmax_all():
     launch("lm_head_int8", "lm_head_argmax_finalize", (3, 1, 1), (256, 1, 1),
            [pv_fb, pi_fb, out_fb, ("i32", 3), ("i32", 16)])
     assert torch.equal(out_fb.cpu(), (A_fb.float().cpu() @ W_deq.T).argmax(dim=1))
+
+
+def _unpack_g128_int4_ref(W_i4: torch.Tensor, S_bf16: torch.Tensor, V: int, H: int) -> torch.Tensor:
+    w_u32 = W_i4.cpu().view(torch.int32).view(V, H // 8)
+    qs = []
+    for p in range(4):
+        qs.append((w_u32 >> (p * 4)) & 0xF)
+        qs.append((w_u32 >> (16 + p * 4)) & 0xF)
+    q_unpacked = torch.stack(qs, dim=-1).view(V, H // 128, 128).float()
+    return ((2.0 * q_unpacked - 15.0) * S_bf16.float().cpu()[:, :, None]).view(V, H)
+
+
+def _run_top4(entry: str, A: torch.Tensor, W_i4: torch.Tensor, S_bf16: torch.Tensor, gx: int):
+    M, H = A.shape
+    V = W_i4.shape[0]
+    pv = torch.full((M, gx, 4), -1e30, device="cuda", dtype=torch.float32)
+    pi = torch.full((M, gx, 4), -1, device="cuda", dtype=torch.int32)
+    pm = torch.full((M, gx), -1e30, device="cuda", dtype=torch.float32)
+    ps = torch.full((M, gx), -1.0, device="cuda", dtype=torch.float32)
+    out_ids = torch.full((M, 4), -1, device="cuda", dtype=torch.int64)
+    out_probs = torch.full((M, 4), -1.0, device="cuda", dtype=torch.float32)
+    launch("lm_head_int8", entry, (gx, 1, 1), (256, 1, 1),
+           [A, W_i4, S_bf16, pv, pi, pm, ps, ("i32", M), ("i32", V), ("i32", H)])
+    launch("lm_head_int8", "lm_head_top4_finalize", (M, 1, 1), (256, 1, 1),
+           [pv, pi, pm, ps, out_ids, out_probs, ("i32", M), ("i32", gx)])
+    return out_ids.cpu(), out_probs.cpu()
+
+
+def _ref_top4_softmax(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Deterministic Top-4 (ties broken by smallest index) + exact FP64 softmax probs."""
+    M, V = logits.shape
+    k = min(4, V)
+    probs = torch.softmax(logits.double(), dim=-1).float()
+    ids_list, probs_list = [], []
+    for m in range(M):
+        row = logits[m].tolist()
+        order = sorted(range(V), key=lambda idx: (-row[idx], idx))[:k]
+        r_ids = order + [0] * (4 - k)
+        r_probs = [probs[m, idx].item() for idx in order] + [0.0] * (4 - k)
+        ids_list.append(r_ids)
+        probs_list.append(r_probs)
+    return torch.tensor(ids_list, dtype=torch.int64), torch.tensor(probs_list, dtype=torch.float32)
+
+
+def test_lm_head_int4_g128_top4_all():
+    torch.manual_seed(202610)
+    V, H = 1027, 2560
+    W_bf16 = torch.randn(V, H, device="cuda", dtype=torch.bfloat16) * 0.03
+    W_i4 = torch.empty(V, H // 2, device="cuda", dtype=torch.uint8)
+    S_bf16 = torch.empty(V, H // 128, device="cuda", dtype=torch.bfloat16)
+    launch("lm_head_int8", "lm_head_quant_int4_g128", (min(_cdiv(V, 8), 1024), 1, 1), (256, 1, 1),
+           [W_bf16, W_i4, S_bf16, ("i32", V), ("i32", H)])
+    W_deq = _unpack_g128_int4_ref(W_i4, S_bf16, V, H)
+
+    # 1. Standard shapes across m1, m8, m16
+    for M, entry, gx in [
+        (1, "lm_head_int4_g128_m1_top4_part", 144),
+        (2, "lm_head_int4_g128_m8_top4_part", 144),
+        (4, "lm_head_int4_g128_m8_top4_part", 144),
+        (8, "lm_head_int4_g128_m8_top4_part", 144),
+        (9, "lm_head_int4_g128_m16_top4_part", 144),
+        (16, "lm_head_int4_g128_m16_top4_part", 144),
+    ]:
+        A = torch.randn(M, H, device="cuda", dtype=torch.bfloat16) * 1.5
+        got_ids, got_probs = _run_top4(entry, A, W_i4, S_bf16, gx)
+        ref_logits = A.float().cpu() @ W_deq.T
+        ref_ids, ref_probs = _ref_top4_softmax(ref_logits)
+        assert torch.equal(got_ids, ref_ids), f"{entry} M={M} ids mismatch"
+        assert torch.isfinite(got_probs).all()
+        torch.testing.assert_close(got_probs, ref_probs, atol=2e-4, rtol=2e-3)
+
+    # 2. Extreme logit scales (±60 and ±96) across m1 and m8:
+    # (a) All-negative logits (~ -64) with 4 distinct leaders (~ -53..-60), plus flipped A for +60/+96
+    W_neg_bf16 = torch.full((V, H), -0.025, device="cuda", dtype=torch.bfloat16)
+    W_neg_bf16[17] = -0.021
+    W_neg_bf16[513] = -0.022
+    W_neg_bf16[901] = -0.023
+    W_neg_bf16[42] = -0.0235
+    W_neg_i4 = torch.empty(V, H // 2, device="cuda", dtype=torch.uint8)
+    S_neg = torch.empty(V, H // 128, device="cuda", dtype=torch.bfloat16)
+    launch("lm_head_int8", "lm_head_quant_int4_g128", (min(_cdiv(V, 8), 1024), 1, 1), (256, 1, 1),
+           [W_neg_bf16, W_neg_i4, S_neg, ("i32", V), ("i32", H)])
+    W_neg_deq = _unpack_g128_int4_ref(W_neg_i4, S_neg, V, H)
+
+    # (b) Non-tied large positive logits (~ +60..+66) with 4 distinct leaders
+    W_pos_bf16 = torch.full((V, H), 0.023, device="cuda", dtype=torch.bfloat16)
+    W_pos_bf16[77] = 0.026
+    W_pos_bf16[888] = 0.0255
+    W_pos_bf16[333] = 0.025
+    W_pos_bf16[12] = 0.0245
+    W_pos_i4 = torch.empty(V, H // 2, device="cuda", dtype=torch.uint8)
+    S_pos = torch.empty(V, H // 128, device="cuda", dtype=torch.bfloat16)
+    launch("lm_head_int8", "lm_head_quant_int4_g128", (min(_cdiv(V, 8), 1024), 1, 1), (256, 1, 1),
+           [W_pos_bf16, W_pos_i4, S_pos, ("i32", V), ("i32", H)])
+    W_pos_deq = _unpack_g128_int4_ref(W_pos_i4, S_pos, V, H)
+
+    for M, entry in [(1, "lm_head_int4_g128_m1_top4_part"), (4, "lm_head_int4_g128_m8_top4_part")]:
+        A_neg = torch.ones(M, H, device="cuda", dtype=torch.bfloat16)
+        if M > 1:
+            A_neg[1] = -1.0  # all logits around +60!
+            A_neg[2] = 1.5   # all logits around -96 (would underflow naive expf to 0/0=NaN!)
+            A_neg[3] = -1.5  # all logits around +96 (would overflow naive expf to inf/inf=NaN!)
+        got_ids, got_probs = _run_top4(entry, A_neg, W_neg_i4, S_neg, 144)
+        ref_logits = A_neg.float().cpu() @ W_neg_deq.T
+        assert ref_logits[0].max().item() < -50.0
+        if M > 1:
+            assert ref_logits[1].min().item() > 50.0
+            assert ref_logits[2].max().item() < -75.0
+            assert ref_logits[3].min().item() > 75.0
+        ref_ids, ref_probs = _ref_top4_softmax(ref_logits)
+        assert torch.isfinite(got_probs).all()
+        assert torch.equal(got_ids, ref_ids)
+        torch.testing.assert_close(got_probs, ref_probs, atol=2e-4, rtol=2e-3)
+
+        A_pos = torch.ones(M, H, device="cuda", dtype=torch.bfloat16)
+        got_ids_p, got_probs_p = _run_top4(entry, A_pos, W_pos_i4, S_pos, 144)
+        ref_logits_p = A_pos.float().cpu() @ W_pos_deq.T
+        assert ref_logits_p.min().item() > 55.0 and ref_logits_p.max().item() > 64.0
+        ref_ids_p, ref_probs_p = _ref_top4_softmax(ref_logits_p)
+        assert torch.isfinite(got_probs_p).all()
+        assert torch.equal(got_ids_p, ref_ids_p)
+        torch.testing.assert_close(got_probs_p, ref_probs_p, atol=2e-4, rtol=2e-3)
+
+    # 3. Exact ties:
+    # (a) A = 0 -> all V rows tie at 0.0 -> must return [0, 1, 2, 3] with prob 1/V
+    for M, entry in [
+        (1, "lm_head_int4_g128_m1_top4_part"),
+        (4, "lm_head_int4_g128_m8_top4_part"),
+        (9, "lm_head_int4_g128_m16_top4_part"),
+    ]:
+        A_zero = torch.zeros(M, H, device="cuda", dtype=torch.bfloat16)
+        got_ids, got_probs = _run_top4(entry, A_zero, W_i4, S_bf16, 144)
+        assert torch.equal(got_ids, torch.tensor([[0, 1, 2, 3]] * M, dtype=torch.int64))
+        torch.testing.assert_close(got_probs, torch.full((M, 4), 1.0 / V), atol=1e-6, rtol=1e-5)
+
+    # (b) 6-way exact tie at scattered rows across multiple CTAs/lanes -> smallest 4 indices win!
+    W_tie_bf16 = torch.zeros(V, H, device="cuda", dtype=torch.bfloat16)
+    tie_rows = [900, 100, 700, 200, 500, 300]
+    for r in tie_rows:
+        W_tie_bf16[r] = 0.01
+    W_tie_i4 = torch.empty(V, H // 2, device="cuda", dtype=torch.uint8)
+    S_tie = torch.empty(V, H // 128, device="cuda", dtype=torch.bfloat16)
+    launch("lm_head_int8", "lm_head_quant_int4_g128", (min(_cdiv(V, 8), 1024), 1, 1), (256, 1, 1),
+           [W_tie_bf16, W_tie_i4, S_tie, ("i32", V), ("i32", H)])
+    W_tie_deq = _unpack_g128_int4_ref(W_tie_i4, S_tie, V, H)
+    for M, entry in [(1, "lm_head_int4_g128_m1_top4_part"), (2, "lm_head_int4_g128_m8_top4_part")]:
+        A_one = torch.ones(M, H, device="cuda", dtype=torch.bfloat16)
+        got_ids, got_probs = _run_top4(entry, A_one, W_tie_i4, S_tie, 144)
+        ref_ids, ref_probs = _ref_top4_softmax(A_one.float().cpu() @ W_tie_deq.T)
+        assert torch.equal(got_ids, torch.tensor([[100, 200, 300, 500]] * M, dtype=torch.int64))
+        assert torch.equal(got_ids, ref_ids)
+        torch.testing.assert_close(got_probs, ref_probs, atol=2e-4, rtol=2e-3)
+
+    # 4. Small V < 4 (sentinel handling: missing slots become id=0, prob=0.0f)
+    for V_small in (1, 2, 3):
+        for M_sm, entry_sm in [(1, "lm_head_int4_g128_m1_top4_part"), (2, "lm_head_int4_g128_m8_top4_part")]:
+            A_sm = torch.randn(M_sm, H, device="cuda", dtype=torch.bfloat16)
+            got_ids, got_probs = _run_top4(entry_sm, A_sm, W_i4[:V_small].contiguous(), S_bf16[:V_small].contiguous(), 16)
+            ref_ids, ref_probs = _ref_top4_softmax(A_sm.float().cpu() @ W_deq[:V_small].T)
+            assert torch.equal(got_ids, ref_ids)
+            torch.testing.assert_close(got_probs, ref_probs, atol=2e-4, rtol=2e-3)
+            for m_i in range(M_sm):
+                assert got_probs[m_i, V_small:].tolist() == [0.0] * (4 - V_small)
+
+    # 5. Fallback path (M=3 passed to m1 entry -> triggers fallback_w4a16_g128_top4_part)
+    A_fb = torch.randn(3, H, device="cuda", dtype=torch.bfloat16) * 1.5
+    got_ids_fb, got_probs_fb = _run_top4("lm_head_int4_g128_m1_top4_part", A_fb, W_i4, S_bf16, 16)
+    ref_ids_fb, ref_probs_fb = _ref_top4_softmax(A_fb.float().cpu() @ W_deq.T)
+    assert torch.equal(got_ids_fb, ref_ids_fb)
+    torch.testing.assert_close(got_probs_fb, ref_probs_fb, atol=2e-4, rtol=2e-3)
 
 
 def test_bf16_router_f32():
