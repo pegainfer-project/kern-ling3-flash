@@ -5,8 +5,8 @@
 ## Performance Highlights (NVIDIA GB10, `sm_121a`)
 
 Detailed roofline calibration, workload sizing, CUPTI/`nsys` kernel breakdowns, and system comparisons are documented in:
-- **[GB10 Hardware Roofline, Workstation Workload Design & Operator SOL Analysis](performance/gb10_roofline.md)**
-- **[Performance Comparison: `kern-ling3-flash` vs. SGLang on NVIDIA GB10](performance/sglang_comparison.md)**
+- **[GB10 Hardware Roofline, Workstation Workload Design & Operator SOL Analysis](docs/gb10_roofline.md)**
+- **[Performance Comparison: `kern-ling3-flash` vs. SGLang on NVIDIA GB10](docs/sglang_comparison.md)**
 
 | Workload / Metric (BS=1) | `kern-ling3-flash` | Full SGLang *(Humming + FP8 LM Head + MTP-3)* | Margin |
 |---|---:|---:|---:|
@@ -75,7 +75,7 @@ kern-serve \
 - `model.toml`, `precision.toml`, `kernels.toml` — declarative model profile, precision policy, and pinned AOT kernel build specs.
 - `source/` — 11 CUDA kernel modules (`ops_basic.cu`, `bf16_gemm.cu`, `fp8_gemv.cu`, `fp8_gemm_sm120.cu`, `lm_head_int8.cu`, `kda_ops.cu`, `mla_ops.cu`, `moe_mxfp4.cu`, `moe_mxfp4_tc.cu`, `sampling.cu`, `spec_mtp.cu`) and 1 Triton AOT module (`fp8_gemm.py`).
 - `scripts/build.py`, `scripts/gen.py`, `scripts/check.py`, `scripts/emit_op_specs.py` — reproducible cubin builder, self-contained schema v7 manifest generator, static verifier, and `gpu-roofline` analytical op-specs emitter.
-- `performance/` — GB10 roofline & SOL analysis ([gb10_roofline.md](performance/gb10_roofline.md)) and SGLang comparison ([sglang_comparison.md](performance/sglang_comparison.md)).
+- `docs/` — GB10 roofline & SOL analysis ([gb10_roofline.md](docs/gb10_roofline.md)) and SGLang comparison ([sglang_comparison.md](docs/sglang_comparison.md)).
 - `third_party/cutlass`, `third_party/humming` — pinned upstream CUDA kernel submodules.
 - `tests/unit/test_ops.py`, `tests/invariants/test_invariants.py`, `tests/e2e/run_eval.py` — Level 0, Level 1, and Level 2 verification suites.
 - `workloads/serve.toml`, `workloads/guard.toml`, `results/` — benchmark workloads and bringup verification summaries.
