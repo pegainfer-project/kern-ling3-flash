@@ -17,6 +17,7 @@ Self-contained: stdlib only, no import of `$KERN/tools`.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,305 @@ MTP_CARRY_BYTES = 2560 * 2       # 5120
 MLA_SPLITS = 8
 MLA_KV_CHUNK = 24576
 MLA_UNABS_MIN_TOKENS = 256
+
+# Low-bit weight compression mode metadata matching `source/lowbit_gemv.cu` C ABIs.
+LOWBIT_MODE_SPEC: dict[str, dict[str, Any]] = {
+    "w4_g128s": {
+        "derive_entry": "fp8_to_int4_g128_sym",
+        "w_num": 1,
+        "w_den": 2,
+        "group_sz": 128,
+        "s_dtype": "bf16",
+        "w4_code": 0,
+        "mixed_w4_tag": "i4s",
+    },
+    "w4_g128a": {
+        "derive_entry": "fp8_to_int4_g128_asym",
+        "w_num": 1,
+        "w_den": 2,
+        "group_sz": 128,
+        "s_dtype": "u32",
+        "w4_code": 2,
+        "mixed_w4_tag": "i4a",
+    },
+    "w4_g64a": {
+        "derive_entry": "fp8_to_int4_g64_asym",
+        "w_num": 1,
+        "w_den": 2,
+        "group_sz": 64,
+        "s_dtype": "u32",
+        "w4_code": 3,
+        "mixed_w4_tag": "i4g64a",
+    },
+    "w6_int6_g128": {
+        "derive_entry": "fp8_to_int6_g128_sym",
+        "w_num": 3,
+        "w_den": 4,
+        "group_sz": 128,
+        "s_dtype": "bf16",
+        "w6_code": 0,
+        "mixed_w6_tag": "i6",
+    },
+    "w6_fp6_e2m3_g128": {
+        "derive_entry": "fp8_to_fp6_e2m3_g128",
+        "w_num": 3,
+        "w_den": 4,
+        "group_sz": 128,
+        "s_dtype": "bf16",
+        "w6_code": 1,
+        "mixed_w6_tag": "fp6e2m3",
+    },
+}
+
+W6_FMT_TO_MODE: dict[str, str] = {
+    "fp6_e2m3": "w6_fp6_e2m3_g128",
+    "int6": "w6_int6_g128",
+}
+
+COMPRESSION_RECIPES: dict[str, dict[str, Any]] = {
+    "hybrid_pareto": {
+        "kda_w4_mask": 0x1F,          # All 5 of kda.qkvfg at W4 (75.1% FP8 bytes; kda.f is least sensitive)
+        "kda_w4_mode": "w4_g64a",     # INT4_MSE_ASYM_G64 (clip_mse=1)
+        "mla_q_mode": "w4_g64a",
+        "dense_mlp_mode": "w4_g64a",
+        "kda_o_mode": "w6",           # Direct residual-stream writer -> W6 (clip_mse=0)
+        "mla_dense_mode": "w6",       # Direct residual-stream writer -> W6 (clip_mse=0)
+        "shared_mode": "w6",          # Direct residual-stream writer -> W6 (clip_mse=0)
+        "shared_w6_layers": (),
+        "w6_fmt": "fp6_e2m3",
+        "clip_mse": 1,                # Applied only to W4 derive ops; W6 & lm_head_int6 always use 0
+        "lm_head_int6": True,         # INT6_SYM64_G128 (clip_mse=0): -90.5 MiB, -450us/round
+    },
+    "hybrid_pareto_int6": {
+        "kda_w4_mask": 0x1F,          # Exact Phase-1 T2d: residual writers in INT6_G128
+        "kda_w4_mode": "w4_g64a",
+        "mla_q_mode": "w4_g64a",
+        "dense_mlp_mode": "w4_g64a",
+        "kda_o_mode": "w6",
+        "mla_dense_mode": "w6",
+        "shared_mode": "w6",
+        "shared_w6_layers": (),
+        "w6_fmt": "int6",
+        "clip_mse": 1,
+        "lm_head_int6": True,
+    },
+    "w6_uniform": {
+        "kda_w4_mask": 0x00,          # Phase-1 Tier 1B conservative: all FP8 projections at FP6_E2M3 (clip_mse=0)
+        "kda_w4_mode": "w4_g64a",
+        "mla_q_mode": "w6",
+        "dense_mlp_mode": "w6",
+        "kda_o_mode": "w6",
+        "mla_dense_mode": "w6",
+        "shared_mode": "w6",
+        "shared_w6_layers": (),
+        "w6_fmt": "fp6_e2m3",
+        "clip_mse": 0,
+        "lm_head_int6": True,
+    },
+    "w4_max": {
+        "kda_w4_mask": 0x1F,          # Phase-1 Tier 3 max-speed: all FP8 projections (excl. mtp.eh) at w4_g64a
+        "kda_w4_mode": "w4_g64a",
+        "mla_q_mode": "w4_g64a",
+        "dense_mlp_mode": "w4_g64a",
+        "kda_o_mode": "w4_g64a",
+        "mla_dense_mode": "w4_g64a",
+        "shared_mode": "w4_g64a",
+        "shared_w6_layers": (),
+        "w6_fmt": "fp6_e2m3",
+        "clip_mse": 1,
+        "lm_head_int6": True,
+    },
+    "none": {
+        "lm_head_int6": False,
+    },
+}
+
+
+@dataclass(frozen=True)
+class CompressionPolicy:
+    recipe: str
+    enabled: bool
+    kda_w4_mask: int
+    kda_w4_mode: str
+    kda_o_mode: str
+    mla_q_mode: str
+    mla_dense_mode: str
+    dense_mlp_mode: str
+    shared_mode: str
+    shared_w6_layers: frozenset[int]
+    w6_fmt: str
+    w6_mode: str
+    clip_mse: int
+    lowbit_max_m: int
+    lm_head_int6: bool = False
+
+    def kda_qkvfg_kind(self) -> str:
+        if not self.enabled:
+            return "fp8"
+        if self.kda_w4_mask == 0x00:
+            return "uniform_w6"
+        if self.kda_w4_mask == 0x1F:
+            return "uniform_w4"
+        return "mixed"
+
+    def kda_qkvfg_uniform_mode(self) -> str:
+        kind = self.kda_qkvfg_kind()
+        if kind == "uniform_w6":
+            return self.w6_mode
+        if kind == "uniform_w4":
+            return self.kda_w4_mode
+        return "fp8"
+
+    def mixed_qkvfg_suite(self) -> str:
+        w4_tag = LOWBIT_MODE_SPEC[self.kda_w4_mode]["mixed_w4_tag"]
+        w6_tag = LOWBIT_MODE_SPEC[self.w6_mode]["mixed_w6_tag"]
+        return f"mixed_qkvfg_{w4_tag}_{w6_tag}"
+
+    def shared_mode_for_layer(self, layer_idx: int) -> str:
+        if not self.enabled:
+            return "fp8"
+        if layer_idx in self.shared_w6_layers:
+            return self.w6_mode
+        return self.shared_mode
+
+    def summary(self) -> str:
+        lm_tag = "int6_g128" if self.lm_head_int6 else "int8"
+        if not self.enabled:
+            return f"recipe=none (pure FP8 baseline, lm_head={lm_tag})"
+        n4 = self.kda_w4_mask.bit_count()
+        n6 = 5 - n4
+        sh_w6 = ",".join(str(x) for x in sorted(self.shared_w6_layers)) or "none"
+        return (
+            f"recipe={self.recipe} kda_mask=0x{self.kda_w4_mask:02x}({n4}xW4+{n6}xW6) "
+            f"kda_w4={self.kda_w4_mode} w6={self.w6_fmt} kda_o={self.kda_o_mode} "
+            f"mla_q={self.mla_q_mode} mla_o={self.mla_dense_mode} dense={self.dense_mlp_mode} "
+            f"shared={self.shared_mode}(w6_layers={sh_w6}) mtp_eh=fp8 lm_head={lm_tag} "
+            f"clip_mse={self.clip_mse} lowbit_max_m={self.lowbit_max_m}"
+        )
+
+
+def _parse_layer_list(spec: str) -> frozenset[int]:
+    s = spec.strip()
+    if not s or s.lower() == "none":
+        return frozenset()
+    layers: set[int] = set()
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        val = int(tok, 0)
+        if not (2 <= val <= 42):
+            raise ValueError(f"--w6-shared-layers layer index out of MoE range [2..42]: {val}")
+        layers.add(val)
+    return frozenset(layers)
+
+
+def resolve_compression_policy(
+    *,
+    recipe: str = "hybrid_pareto",
+    kda_w4_mask: int | None = None,
+    w4_mode: str | None = None,
+    w6_fmt: str | None = None,
+    clip_mse: int | None = None,
+    lowbit_max_m: int = 32,
+    mla_q_mode: str | None = None,
+    kda_o_mode: str | None = None,
+    mla_dense_mode: str | None = None,
+    shared_mode: str | None = None,
+    w6_shared_layers: str | None = None,
+    lm_head_int6: bool | None = None,
+) -> CompressionPolicy:
+    if recipe not in COMPRESSION_RECIPES:
+        raise ValueError(f"unknown compression recipe {recipe!r}; expected one of {sorted(COMPRESSION_RECIPES)}")
+    if lowbit_max_m not in (8, 32):
+        raise ValueError(f"--lowbit-max-m must be 8 or 32, got {lowbit_max_m}")
+    base = COMPRESSION_RECIPES[recipe]
+    eff_lm_head_int6 = bool(base.get("lm_head_int6", False)) if lm_head_int6 is None else bool(lm_head_int6)
+    if recipe == "none":
+        return CompressionPolicy(
+            recipe="none",
+            enabled=False,
+            kda_w4_mask=0,
+            kda_w4_mode="fp8",
+            kda_o_mode="fp8",
+            mla_q_mode="fp8",
+            mla_dense_mode="fp8",
+            dense_mlp_mode="fp8",
+            shared_mode="fp8",
+            shared_w6_layers=frozenset(),
+            w6_fmt="fp6_e2m3",
+            w6_mode="fp8",
+            clip_mse=0 if clip_mse is None else int(clip_mse),
+            lowbit_max_m=lowbit_max_m,
+            lm_head_int6=eff_lm_head_int6,
+        )
+
+    eff_w6_fmt = w6_fmt if w6_fmt is not None else str(base["w6_fmt"])
+    if eff_w6_fmt not in W6_FMT_TO_MODE:
+        raise ValueError(f"invalid --w6-fmt {eff_w6_fmt!r}")
+    eff_w6_mode = W6_FMT_TO_MODE[eff_w6_fmt]
+
+    eff_mask = int(base["kda_w4_mask"]) if kda_w4_mask is None else int(kda_w4_mask)
+    if not (0 <= eff_mask <= 0x1F):
+        raise ValueError(f"--kda-w4-mask must be in 0x00..0x1F, got 0x{eff_mask:x}")
+
+    if w4_mode is not None and w4_mode not in ("w4_g128s", "w4_g64a", "w4_g128a"):
+        raise ValueError(f"invalid --w4-mode {w4_mode!r}")
+
+    eff_kda_w4 = w4_mode if w4_mode is not None else str(base["kda_w4_mode"])
+
+    def _default_proj(key: str) -> str:
+        raw = str(base[key])
+        if w4_mode is not None and (raw == "w4" or raw.startswith("w4_")):
+            return w4_mode
+        return raw
+
+    def _resolve_proj_mode(override: str | None, default_val: str, w4_fallback: str) -> str:
+        val = default_val if override is None else override
+        if val == "w6":
+            return eff_w6_mode
+        if val == "w4":
+            return w4_fallback
+        if val == "fp8":
+            return "fp8"
+        if val in LOWBIT_MODE_SPEC:
+            return val
+        raise ValueError(f"invalid projection mode {val!r}")
+
+    eff_mla_q = _resolve_proj_mode(mla_q_mode, _default_proj("mla_q_mode"), eff_kda_w4)
+    eff_kda_o = _resolve_proj_mode(kda_o_mode, _default_proj("kda_o_mode"), eff_kda_w4)
+    eff_mla_dense = _resolve_proj_mode(mla_dense_mode, _default_proj("mla_dense_mode"), eff_kda_w4)
+    eff_dense_mlp = _resolve_proj_mode(None, _default_proj("dense_mlp_mode"), eff_kda_w4)
+    eff_shared = _resolve_proj_mode(shared_mode, _default_proj("shared_mode"), eff_kda_w4)
+
+    if w6_shared_layers is not None:
+        eff_sh_w6 = _parse_layer_list(w6_shared_layers)
+    elif eff_shared == "fp8":
+        eff_sh_w6 = frozenset()
+    else:
+        eff_sh_w6 = frozenset(int(x) for x in base["shared_w6_layers"])
+
+    eff_clip_mse = int(base["clip_mse"]) if clip_mse is None else int(clip_mse)
+    if eff_clip_mse not in (0, 1):
+        raise ValueError(f"--clip-mse must be 0 or 1, got {eff_clip_mse}")
+
+    return CompressionPolicy(
+        recipe=recipe,
+        enabled=True,
+        kda_w4_mask=eff_mask,
+        kda_w4_mode=eff_kda_w4,
+        kda_o_mode=eff_kda_o,
+        mla_q_mode=eff_mla_q,
+        mla_dense_mode=eff_mla_dense,
+        dense_mlp_mode=eff_dense_mlp,
+        shared_mode=eff_shared,
+        shared_w6_layers=eff_sh_w6,
+        w6_fmt=eff_w6_fmt,
+        w6_mode=eff_w6_mode,
+        clip_mse=eff_clip_mse,
+        lowbit_max_m=lowbit_max_m,
+        lm_head_int6=eff_lm_head_int6,
+    )
 
 
 def _ceil_div(expr: Any, divisor: int) -> dict[str, Any]:
@@ -142,7 +442,11 @@ def build_manifest(
     build_index: dict[str, Any],
     profile: str,
     checkpoint_cfg: dict[str, Any] | None,
+    *,
+    policy: CompressionPolicy | None = None,
 ) -> dict[str, Any]:
+    if policy is None:
+        policy = resolve_compression_policy()
     prof = model_cfg["profiles"][profile]
     cfg = checkpoint_cfg or {}
 
@@ -298,8 +602,12 @@ def build_manifest(
     mb.buffer("word_embeddings", "bf16", [V, H], "weight", bind=[{"tensor": "model.word_embeddings.weight"}])
     mb.buffer("model_norm", "bf16", [H], "weight", bind=[{"tensor": "model.norm.weight"}])
     mb.buffer("lm_head", "bf16", [V, H], "source", bind=[{"tensor": "lm_head.weight"}])
-    mb.buffer("lm_head_int8", "i8", [V, H], "carry")
-    mb.buffer("lm_head_scale", "f32", [V], "carry")
+    if policy.lm_head_int6:
+        mb.buffer("lm_head_int6", "u8", [V, (H * 3) // 4], "carry")
+        mb.buffer("lm_head_int6_scale", "bf16", [V, H // 128], "carry")
+    else:
+        mb.buffer("lm_head_int8", "i8", [V, H], "carry")
+        mb.buffer("lm_head_scale", "f32", [V], "carry")
     mb.buffer("lm_head_int4", "u8", [V, H // 2], "carry")
     mb.buffer("lm_head_int4_scale", "bf16", [V, H // 128], "carry")
 
@@ -307,6 +615,14 @@ def build_manifest(
     mla_idx_map: dict[int, int] = {}
     kda_counter = 0
     mla_counter = 0
+    l42_can_free_fp8 = max_seqs <= policy.lowbit_max_m
+
+    def _add_uniform_lowbit_buffers(prefix_name: str, N_rows: int, K_cols: int, mode_name: str) -> None:
+        spec = LOWBIT_MODE_SPEC[mode_name]
+        w_cols = (K_cols * int(spec["w_num"])) // int(spec["w_den"])
+        s_cols = K_cols // int(spec["group_sz"])
+        mb.buffer(f"{prefix_name}_q_w", "u8", [N_rows, w_cols], "carry")
+        mb.buffer(f"{prefix_name}_q_s", str(spec["s_dtype"]), [N_rows, s_cols], "carry")
 
     for L in range(num_layers + num_mtp):
         p = f"model.layers.{L}"
@@ -337,6 +653,23 @@ def build_manifest(
                     {"tensor": f"{p}.attention.g_proj.weight_scale_inv"},
                 ],
             )
+            qkv_kind = policy.kda_qkvfg_kind()
+            if qkv_kind == "mixed":
+                n4 = policy.kda_w4_mask.bit_count()
+                n6 = 5 - n4
+                w4_spec = LOWBIT_MODE_SPEC[policy.kda_w4_mode]
+                mb.buffer(f"l{L}.kda.qkvfg_w4", "u8", [n4 * 4096, H // 2], "carry")
+                mb.buffer(
+                    f"l{L}.kda.qkvfg_s4",
+                    str(w4_spec["s_dtype"]),
+                    [n4 * 4096, H // int(w4_spec["group_sz"])],
+                    "carry",
+                )
+                mb.buffer(f"l{L}.kda.qkvfg_w6", "u8", [n6 * 4096, (H * 3) // 4], "carry")
+                mb.buffer(f"l{L}.kda.qkvfg_s6", "bf16", [n6 * 4096, H // 128], "carry")
+            elif qkv_kind in ("uniform_w4", "uniform_w6"):
+                _add_uniform_lowbit_buffers(f"l{L}.kda.qkvfg", 20480, H, policy.kda_qkvfg_uniform_mode())
+
             mb.buffer(f"l{L}.kda.b_w", "bf16", [32, H], "weight", bind=[{"tensor": f"{p}.attention.b_proj.weight"}])
             mb.buffer(
                 f"l{L}.kda.conv_w", "bf16", [12288, 1, 4], "weight",
@@ -351,17 +684,27 @@ def build_manifest(
             mb.buffer(f"l{L}.kda.o_norm_w", "bf16", [128], "weight", bind=[{"tensor": f"{p}.attention.o_norm.weight"}])
             mb.buffer(f"l{L}.kda.o_w", "fp8e4m3", [H, 4096], "weight", bind=[{"tensor": f"{p}.attention.o_proj.weight"}])
             mb.buffer(f"l{L}.kda.o_s", "fp8e8m0", [H // 128, 32], "weight", bind=[{"tensor": f"{p}.attention.o_proj.weight_scale_inv"}])
+            if policy.enabled and policy.kda_o_mode != "fp8":
+                _add_uniform_lowbit_buffers(f"l{L}.kda.o", H, 4096, policy.kda_o_mode)
         else:
             mla_idx_map[L] = mla_counter
             mla_counter += 1
-            mb.buffer(f"l{L}.mla.q_w", "fp8e4m3", [6144, H], "weight", bind=[{"tensor": f"{p}.attention.q_proj.weight"}])
-            mb.buffer(f"l{L}.mla.q_s", "fp8e8m0", [48, H // 128], "weight", bind=[{"tensor": f"{p}.attention.q_proj.weight_scale_inv"}])
+            mla_q_comp = policy.enabled and policy.mla_q_mode != "fp8"
+            mla_o_comp = policy.enabled and policy.mla_dense_mode != "fp8"
+            mla_q_fp8_kind = "source" if (L == num_layers and mla_q_comp and l42_can_free_fp8) else "weight"
+            mla_o_fp8_kind = "source" if (L == num_layers and mla_o_comp and l42_can_free_fp8) else "weight"
+            mb.buffer(f"l{L}.mla.q_w", "fp8e4m3", [6144, H], mla_q_fp8_kind, bind=[{"tensor": f"{p}.attention.q_proj.weight"}])
+            mb.buffer(f"l{L}.mla.q_s", "fp8e8m0", [48, H // 128], mla_q_fp8_kind, bind=[{"tensor": f"{p}.attention.q_proj.weight_scale_inv"}])
+            if mla_q_comp:
+                _add_uniform_lowbit_buffers(f"l{L}.mla.q", 6144, H, policy.mla_q_mode)
             mb.buffer(f"l{L}.mla.kv_a_w", "bf16", [576, H], "weight", bind=[{"tensor": f"{p}.attention.kv_a_proj_with_mqa.weight"}])
             mb.buffer(f"l{L}.mla.kv_norm_w", "bf16", [512], "weight", bind=[{"tensor": f"{p}.attention.kv_a_layernorm.weight"}])
             mb.buffer(f"l{L}.mla.kv_b_w", "bf16", [8192, 512], "weight", bind=[{"tensor": f"{p}.attention.kv_b_proj.weight"}])
             mb.buffer(f"l{L}.mla.g_w", "bf16", [32, H], "weight", bind=[{"tensor": f"{p}.attention.g_proj.weight"}])
-            mb.buffer(f"l{L}.mla.o_w", "fp8e4m3", [H, 4096], "weight", bind=[{"tensor": f"{p}.attention.dense.weight"}])
-            mb.buffer(f"l{L}.mla.o_s", "fp8e8m0", [H // 128, 32], "weight", bind=[{"tensor": f"{p}.attention.dense.weight_scale_inv"}])
+            mb.buffer(f"l{L}.mla.o_w", "fp8e4m3", [H, 4096], mla_o_fp8_kind, bind=[{"tensor": f"{p}.attention.dense.weight"}])
+            mb.buffer(f"l{L}.mla.o_s", "fp8e8m0", [H // 128, 32], mla_o_fp8_kind, bind=[{"tensor": f"{p}.attention.dense.weight_scale_inv"}])
+            if mla_o_comp:
+                _add_uniform_lowbit_buffers(f"l{L}.mla.o", H, 4096, policy.mla_dense_mode)
 
         if L < first_k_dense:
             mb.buffer(
@@ -380,25 +723,33 @@ def build_manifest(
             )
             mb.buffer(f"l{L}.mlp.down_w", "fp8e4m3", [H, dense_inter], "weight", bind=[{"tensor": f"{p}.mlp.down_proj.weight"}])
             mb.buffer(f"l{L}.mlp.down_s", "fp8e8m0", [H // 128, dense_inter // 128], "weight", bind=[{"tensor": f"{p}.mlp.down_proj.weight_scale_inv"}])
+            if policy.enabled and policy.dense_mlp_mode != "fp8":
+                _add_uniform_lowbit_buffers(f"l{L}.mlp.gu", 2 * dense_inter, H, policy.dense_mlp_mode)
+                _add_uniform_lowbit_buffers(f"l{L}.mlp.down", H, dense_inter, policy.dense_mlp_mode)
         else:
             mb.buffer(f"l{L}.moe.gate_w", "bf16", [num_experts, H], "weight", bind=[{"tensor": f"{p}.mlp.gate.weight"}])
             mb.buffer(f"l{L}.moe.gate_bias", "f32", [num_experts], "weight", bind=[{"tensor": f"{p}.mlp.gate.expert_bias"}])
+            sh_mode = policy.shared_mode_for_layer(L)
+            sh_fp8_kind = "source" if (L == num_layers and sh_mode != "fp8" and l42_can_free_fp8) else "weight"
             mb.buffer(
-                f"l{L}.moe.sh_gu_w", "fp8e4m3", [2 * shared_inter, H], "weight",
+                f"l{L}.moe.sh_gu_w", "fp8e4m3", [2 * shared_inter, H], sh_fp8_kind,
                 bind=[
                     {"tensor": f"{p}.mlp.shared_experts.gate_proj.weight"},
                     {"tensor": f"{p}.mlp.shared_experts.up_proj.weight"},
                 ],
             )
             mb.buffer(
-                f"l{L}.moe.sh_gu_s", "fp8e8m0", [2 * shared_inter // 128, H // 128], "weight",
+                f"l{L}.moe.sh_gu_s", "fp8e8m0", [2 * shared_inter // 128, H // 128], sh_fp8_kind,
                 bind=[
                     {"tensor": f"{p}.mlp.shared_experts.gate_proj.weight_scale_inv"},
                     {"tensor": f"{p}.mlp.shared_experts.up_proj.weight_scale_inv"},
                 ],
             )
-            mb.buffer(f"l{L}.moe.sh_down_w", "fp8e4m3", [H, shared_inter], "weight", bind=[{"tensor": f"{p}.mlp.shared_experts.down_proj.weight"}])
-            mb.buffer(f"l{L}.moe.sh_down_s", "fp8e8m0", [H // 128, shared_inter // 128], "weight", bind=[{"tensor": f"{p}.mlp.shared_experts.down_proj.weight_scale_inv"}])
+            mb.buffer(f"l{L}.moe.sh_down_w", "fp8e4m3", [H, shared_inter], sh_fp8_kind, bind=[{"tensor": f"{p}.mlp.shared_experts.down_proj.weight"}])
+            mb.buffer(f"l{L}.moe.sh_down_s", "fp8e8m0", [H // 128, shared_inter // 128], sh_fp8_kind, bind=[{"tensor": f"{p}.mlp.shared_experts.down_proj.weight_scale_inv"}])
+            if sh_mode != "fp8":
+                _add_uniform_lowbit_buffers(f"l{L}.moe.sh_gu", 2 * shared_inter, H, sh_mode)
+                _add_uniform_lowbit_buffers(f"l{L}.moe.sh_down", H, shared_inter, sh_mode)
 
             w13_bind, s13_bind, w2_bind, s2_bind = [], [], [], []
             for e in range(num_experts):
@@ -421,6 +772,7 @@ def build_manifest(
         if L == num_layers:
             mb.buffer("l42.enorm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.enorm.weight"}])
             mb.buffer("l42.hnorm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.hnorm.weight"}])
+            # mtp.eh_proj ALWAYS stays FP8 (diagonal residual kurtosis = 1422).
             mb.buffer("l42.eh_w", "fp8e4m3", [H, 2 * H], "weight", bind=[{"tensor": f"{p}.eh_proj.weight"}])
             mb.buffer("l42.eh_s", "fp8e8m0", [H // 128, (2 * H) // 128], "weight", bind=[{"tensor": f"{p}.eh_proj.weight_scale_inv"}])
             mb.buffer("l42.final_norm", "bf16", [H], "weight", bind=[{"tensor": f"{p}.final_layernorm.weight"}])
@@ -430,7 +782,7 @@ def build_manifest(
     # ------------------------------------------------------------------------
     # 5. Modules (pinned by SHA-256 from build_index.json)
     # ------------------------------------------------------------------------
-    for mod in (
+    module_list = [
         "ops_basic",
         "fp8_gemv",
         "fp8_gemm_sm120",
@@ -444,7 +796,10 @@ def build_manifest(
         "moe_mxfp4_tc",
         "sampling",
         "spec_mtp",
-    ):
+    ]
+    if policy.enabled or policy.lm_head_int6:
+        module_list.append("lowbit_gemv")
+    for mod in module_list:
         mb.module_from_index(mod, build_index)
 
     fp8_sm120_rec = build_index["modules"]["fp8_gemm_sm120"]
@@ -586,12 +941,19 @@ def build_manifest(
                 {"entry": "extern:cublas_bf16_tn_f32", "when": {"var": rv, "min": 9}},
             ],
         )
-    # Load-time per-row INT8 (target) + group-128 16-level INT4 (MTP draft) lm_head derivation
-    mb.op(
-        "lm_head_quant_int8",
-        ["in buffer<bf16>", "out buffer<i8>", "out buffer<f32>", "i32", "i32"],
-        [{"module": "lm_head_int8", "entry": "lm_head_quant_int8_per_row", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
-    )
+    # Load-time target lm_head (INT8 per-row or optional INT6 G128) + INT4 G128 MTP draft derivation
+    if policy.lm_head_int6:
+        mb.op(
+            "lm_head_quant_int6_g128",
+            ["in buffer<bf16>", "out buffer<u8>", "out buffer<bf16>", "i32", "i32", "i32"],
+            [{"module": "lowbit_gemv", "entry": "bf16_to_int6_g128_sym", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
+        )
+    else:
+        mb.op(
+            "lm_head_quant_int8",
+            ["in buffer<bf16>", "out buffer<i8>", "out buffer<f32>", "i32", "i32"],
+            [{"module": "lm_head_int8", "entry": "lm_head_quant_int8_per_row", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
+        )
     mb.op(
         "lm_head_quant_int4_g128",
         ["in buffer<bf16>", "out buffer<u8>", "out buffer<bf16>", "i32", "i32"],
@@ -674,35 +1036,66 @@ def build_manifest(
             "part_idx": {"dtype": "i32", "shape": [max_seqs, 144]},
         },
     )
-    lm_head_int8_params = [
-        "in buffer<bf16>",
-        "in buffer<i8>",
-        "in buffer<f32>",
-        "out buffer<f32>",
-        "i32",
-        "i32",
-        "i32",
-    ]
-    mb.op(
-        "lm_head_int8_seqs",
-        lm_head_int8_params,
-        [
-            {"module": "lm_head_int8", "entry": "lm_head_int8_m1_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
-            {"module": "lm_head_int8", "entry": "lm_head_int8_m8_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2, "max": 8}},
-            {"module": "lm_head_int8", "entry": "lm_head_int8_m16_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 9, "max": 16}},
-        ],
-    )
-    mb.op(
-        "lm_head_int8_tokens",
-        lm_head_int8_params,
-        [
-            {"module": "lm_head_int8", "entry": "lm_head_int8_m1_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 1}},
-            {"module": "lm_head_int8", "entry": "lm_head_int8_m8_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 2, "max": 8}},
-            {"module": "lm_head_int8", "entry": "lm_head_int8_m16_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9, "max": 16}},
-            {"module": "lm_head_int8", "entry": "lm_head_int8_m32_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 17, "max": 32}},
-            {"module": "lm_head_int8", "entry": "lm_head_int8_m64_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 33}},
-        ],
-    )
+    if policy.lm_head_int6:
+        lm_head_int6_params = [
+            "in buffer<bf16>",
+            "in buffer<u8>",
+            "in buffer<bf16>",
+            "out buffer<f32>",
+            "i32",
+            "i32",
+            "i32",
+        ]
+        mb.op(
+            "lm_head_int6_seqs",
+            lm_head_int6_params,
+            [
+                {"module": "lowbit_gemv", "entry": "lm_head_int6_g128_m1_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
+                {"module": "lowbit_gemv", "entry": "lm_head_int6_g128_m8_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2, "max": 8}},
+                {"module": "lowbit_gemv", "entry": "lm_head_int6_g128_m16_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 9, "max": 16}},
+            ],
+        )
+        mb.op(
+            "lm_head_int6_tokens",
+            lm_head_int6_params,
+            [
+                {"module": "lowbit_gemv", "entry": "lm_head_int6_g128_m1_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 1}},
+                {"module": "lowbit_gemv", "entry": "lm_head_int6_g128_m8_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 2, "max": 8}},
+                {"module": "lowbit_gemv", "entry": "lm_head_int6_g128_m16_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9, "max": 16}},
+                {"module": "lowbit_gemv", "entry": "lm_head_int6_g128_m32_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 17, "max": 32}},
+                {"module": "lowbit_gemv", "entry": "lm_head_int6_g128_m64_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 33}},
+            ],
+        )
+    else:
+        lm_head_int8_params = [
+            "in buffer<bf16>",
+            "in buffer<i8>",
+            "in buffer<f32>",
+            "out buffer<f32>",
+            "i32",
+            "i32",
+            "i32",
+        ]
+        mb.op(
+            "lm_head_int8_seqs",
+            lm_head_int8_params,
+            [
+                {"module": "lm_head_int8", "entry": "lm_head_int8_m1_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "max": 1}},
+                {"module": "lm_head_int8", "entry": "lm_head_int8_m8_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 2, "max": 8}},
+                {"module": "lm_head_int8", "entry": "lm_head_int8_m16_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "seqs", "min": 9, "max": 16}},
+            ],
+        )
+        mb.op(
+            "lm_head_int8_tokens",
+            lm_head_int8_params,
+            [
+                {"module": "lm_head_int8", "entry": "lm_head_int8_m1_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "max": 1}},
+                {"module": "lm_head_int8", "entry": "lm_head_int8_m8_f32", "grid": [192, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 2, "max": 8}},
+                {"module": "lm_head_int8", "entry": "lm_head_int8_m16_f32", "grid": [144, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 9, "max": 16}},
+                {"module": "lm_head_int8", "entry": "lm_head_int8_m32_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 17, "max": 32}},
+                {"module": "lm_head_int8", "entry": "lm_head_int8_m64_f32", "grid": [96, 1, 1], "block": [256, 1, 1], "pdl": True, "when": {"var": "tokens", "min": 33}},
+            ],
+        )
 
     # Basic BF16 ops parameterized by row_var ("tokens" or "seqs") — bit-exact vectorized PDL v2
     for rv in ("tokens", "seqs"):
@@ -916,32 +1309,37 @@ def build_manifest(
         K_in: int,
         with_params: bool,
         max_m: int,
+        *,
+        min_m: int = 1,
+        args: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         g8 = (N_out + 7) // 8
         g16 = (N_out + 15) // 16
         use_m16_mma_n8 = (N_out, K_in) in ((2560, 4096), (1536, 2560), (2560, 768), (2560, 5120))
         use_m16_mma_n16 = (N_out, K_in) == (2560, 6144)
         use_m32_mma_n16 = (N_out, K_in) in ((2560, 4096), (2560, 6144), (2560, 5120))
-        specs: list[tuple[str, int, int, dict[str, Any]]] = [
-            ("fp8_block128_gemv_m1_bf16", g8, 256, {"var": rv, "max": 1}),
-            ("fp8_block128_gemv_m2_bf16", g8, 256, {"var": rv, "min": 2, "max": 2}),
-            ("fp8_block128_gemv_var8_bf16", g8, 256, {"var": rv, "min": 3, "max": 3}),
-            ("fp8_block128_gemv_m4_bf16", g8, 256, {"var": rv, "min": 4, "max": 4}),
-            ("fp8_block128_gemv_var8_bf16", g8, 256, {"var": rv, "min": 5, "max": 7}),
-        ]
-        if use_m16_mma_n8 or use_m16_mma_n16:
-            specs.append(("fp8_block128_gemv_m8_bf16", g8, 128, {"var": rv, "min": 8, "max": 8}))
-            m16_when = {"var": rv, "min": 9} if max_m <= 16 else {"var": rv, "min": 9, "max": 16}
-            if use_m16_mma_n16:
-                specs.append(("fp8_block128_mma_m16_n16_bf16", g16, 128, m16_when))
-            else:
-                specs.append(("fp8_block128_mma_m16_n8_bf16", g8, 128, m16_when))
-        else:
+        specs: list[tuple[str, int, int, dict[str, Any]]] = []
+        if min_m <= 1:
             specs.extend([
+                ("fp8_block128_gemv_m1_bf16", g8, 256, {"var": rv, "max": 1}),
+                ("fp8_block128_gemv_m2_bf16", g8, 256, {"var": rv, "min": 2, "max": 2}),
+                ("fp8_block128_gemv_var8_bf16", g8, 256, {"var": rv, "min": 3, "max": 3}),
+                ("fp8_block128_gemv_m4_bf16", g8, 256, {"var": rv, "min": 4, "max": 4}),
+                ("fp8_block128_gemv_var8_bf16", g8, 256, {"var": rv, "min": 5, "max": 7}),
                 ("fp8_block128_gemv_m8_bf16", g8, 128, {"var": rv, "min": 8, "max": 8}),
-                ("fp8_block128_gemv_var16_bf16", g8, 256, {"var": rv, "min": 9, "max": 15}),
-                ("fp8_block128_gemv_m16_bf16", g8, 128, {"var": rv, "min": 16} if max_m <= 16 else {"var": rv, "min": 16, "max": 16}),
             ])
+        if max_m > 8:
+            if use_m16_mma_n8 or use_m16_mma_n16:
+                m16_when = {"var": rv, "min": 9} if max_m <= 16 else {"var": rv, "min": 9, "max": 16}
+                if use_m16_mma_n16:
+                    specs.append(("fp8_block128_mma_m16_n16_bf16", g16, 128, m16_when))
+                else:
+                    specs.append(("fp8_block128_mma_m16_n8_bf16", g8, 128, m16_when))
+            else:
+                specs.extend([
+                    ("fp8_block128_gemv_var16_bf16", g8, 256, {"var": rv, "min": 9, "max": 15}),
+                    ("fp8_block128_gemv_m16_bf16", g8, 128, {"var": rv, "min": 16} if max_m <= 16 else {"var": rv, "min": 16, "max": 16}),
+                ])
         if max_m > 16:
             mma_entry, mma_g = (
                 ("fp8_block128_mma_m32_bf16", g16)
@@ -949,6 +1347,7 @@ def build_manifest(
                 else ("fp8_block128_mma_m32_n8_bf16", g8)
             )
             specs.append((mma_entry, mma_g, 128, {"var": rv, "min": 17, "max": 32}))
+        launch_args = fp8_gemv_args if args is None else args
         out: list[dict[str, Any]] = []
         for entry, gx, blk, when in specs:
             rec: dict[str, Any] = {
@@ -961,7 +1360,7 @@ def build_manifest(
             }
             if with_params:
                 rec["params"] = fp8_gemv_params
-                rec["args"] = fp8_gemv_args
+                rec["args"] = launch_args
             out.append(rec)
         return out
 
@@ -994,25 +1393,12 @@ def build_manifest(
         (2560, 768),
     }
 
-    fp8_shapes_tokens = [
-        (20480, 2560, ""),
-        (2560, 4096, ""),
-        (2560, 4096, "_kda"),
-        (6144, 2560, ""),
-        (12288, 2560, ""),
-        (2560, 6144, ""),
-        (2560, 768, ""),
-        (2560, 5120, ""),
-    ]
-    for N_out, K_in, op_suffix in fp8_shapes_tokens:
-        fp8_scratch = _make_fp8_scratch(N_out, K_in)
-        launches: list[dict[str, Any]] = _fp8_gemv_launches(
-            "tokens", N_out, K_in, with_params=True, max_m=32
-        )
+    def _fp8_large_m_launches(N_out: int, K_in: int, is_prequant: bool) -> list[dict[str, Any]]:
+        """Untouched Triton W8A8 (33..511) + CUTLASS SM120 FP8 (>=512) prefill launches."""
         triton_min = 33
         cutlass_min = 512
         triton_max = cutlass_min - 1
-        launches.extend([
+        launches: list[dict[str, Any]] = [
             {
                 "module": "fp8_act_quant_128_bm32",
                 "entry": triton_quant_entry,
@@ -1033,8 +1419,7 @@ def build_manifest(
                 "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
                 "args": [{"param": 4}, {"param": 5}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}, {"i64": 0}, {"i64": 0}],
             },
-        ])
-        is_prequant = ((N_out, K_in) in fp8_prequant_shapes) or (op_suffix == "_kda")
+        ]
         if is_prequant:
             launches.append({
                 "module": "fp8_gemm_sm120",
@@ -1077,46 +1462,142 @@ def build_manifest(
             launches.append(
                 _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ns4, {"var": "tokens", "min": cutlass_min}, raster="N")
             )
+        return launches
 
-        aq_dir = "inout" if is_prequant else "out"
-        mb.op(
-            f"fp8_mm_{N_out}x{K_in}{op_suffix}_tokens",
-            [
-                "in buffer<bf16>",          # 0: A
-                "in buffer<fp8e4m3>",       # 1: W
-                "in buffer<fp8e8m0>",       # 2: S
-                "out buffer<bf16>",         # 3: C
-                f"{aq_dir} buffer<fp8e4m3>",  # 4: AQ scratch
-                f"{aq_dir} buffer<f32>",    # 5: SA scratch
-                "i32",                      # 6: M
-                "i32",                      # 7: N
-                "i32",                      # 8: K
-            ],
-            launches,
-            scratch=fp8_scratch,
-        )
+    def _lowbit_gemv_launches(
+        mode_name: str,
+        rv: str,
+        N_out: int,
+        *,
+        max_m: int,
+        var_max: int,
+        with_params: bool,
+        param_args: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        s_dtype = str(LOWBIT_MODE_SPEC[mode_name]["s_dtype"])
+        g8 = (N_out + 7) // 8
+        g16 = (N_out + 15) // 16
+        m8_when = {"var": rv, "min": 8} if var_max <= 8 else {"var": rv, "min": 8, "max": 8}
+        specs: list[tuple[str, int, int, dict[str, Any]]] = [
+            (f"{mode_name}_gemv_m1_bf16", g8, 256, {"var": rv, "max": 1}),
+            (f"{mode_name}_gemv_m2_bf16", g8, 256, {"var": rv, "min": 2, "max": 2}),
+            (f"{mode_name}_gemv_var8_bf16", g8, 256, {"var": rv, "min": 3, "max": 3}),
+            (f"{mode_name}_gemv_m4_bf16", g8, 256, {"var": rv, "min": 4, "max": 4}),
+            (f"{mode_name}_gemv_var8_bf16", g8, 256, {"var": rv, "min": 5, "max": 7}),
+            (f"{mode_name}_gemv_m8_bf16", g16, 128, m8_when),
+        ]
+        if max_m > 8 and var_max > 8:
+            m16_when = {"var": rv, "min": 9} if var_max <= 16 else {"var": rv, "min": 9, "max": 16}
+            specs.append((f"{mode_name}_mma_m16_bf16", g16, 128, m16_when))
+            if max_m > 16 and var_max > 16:
+                specs.append((f"{mode_name}_mma_m32_bf16", g16, 128, {"var": rv, "min": 17, "max": 32}))
+        lb_params = ["in buffer<bf16>", "in buffer<u8>", f"in buffer<{s_dtype}>", "out buffer<bf16>", "i32", "i32", "i32"]
+        out: list[dict[str, Any]] = []
+        for entry, gx, blk, when in specs:
+            rec: dict[str, Any] = {
+                "module": "lowbit_gemv",
+                "entry": entry,
+                "grid": [gx, 1, 1],
+                "block": [blk, 1, 1],
+                "pdl": True,
+                "when": when,
+            }
+            if with_params:
+                assert param_args is not None
+                rec["params"] = lb_params
+                rec["args"] = param_args
+            out.append(rec)
+        return out
 
-    # Fused Shared-Expert FP8 Gate+Up + Optional Bailing V3 SwiGLU (1536x2560 -> 768):
-    # - M <= 32: single fused kernel writing directly to `shared_act` (0 `silu_mul_shared` launches)
-    # - M = 33..511: Triton W8A8 -> `shared_gu` -> `silu_mul_bf16_v2` -> `shared_act`
-    # - M >= 512: pre-quantized `(fp8_aq, fp8_sa)` from `add_rms_norm_fp8_tokens` -> `fp8_prep_only_sm120`
-    #             -> CUTLASS SM120 AlongN sw4 -> `shared_gu` -> `silu_mul_fp8_sm120_v2` -> `(fp8_aq, fp8_sa)` for `sh_down`
+    def _mixed_qkvfg_launches(suite: str, s4_dtype: str, bitmask: int, *, max_m: int) -> list[dict[str, Any]]:
+        g8 = 20480 // 8
+        g16 = 20480 // 16
+        m_params = [
+            "in buffer<bf16>",
+            "in buffer<u8>",
+            f"in buffer<{s4_dtype}>",
+            "in buffer<u8>",
+            "in buffer<bf16>",
+            "out buffer<bf16>",
+            "i32",
+            "i32",
+            "i32",
+            "i32",
+        ]
+        m_args = [
+            {"param": 0},
+            {"param": 9},
+            {"param": 10},
+            {"param": 11},
+            {"param": 12},
+            {"param": 3},
+            {"param": 6},
+            {"i32": 4096},
+            {"param": 8},
+            {"i32": bitmask},
+        ]
+        specs: list[tuple[str, int, int, dict[str, Any]]] = [
+            (f"{suite}_m1_bf16", g8, 256, {"var": "tokens", "max": 1}),
+            (f"{suite}_m2_bf16", g8, 256, {"var": "tokens", "min": 2, "max": 2}),
+            (f"{suite}_var8_bf16", g8, 256, {"var": "tokens", "min": 3, "max": 3}),
+            (f"{suite}_m4_bf16", g8, 256, {"var": "tokens", "min": 4, "max": 4}),
+            (f"{suite}_var8_bf16", g8, 256, {"var": "tokens", "min": 5, "max": 7}),
+            (f"{suite}_m8_bf16", g16, 128, {"var": "tokens", "min": 8, "max": 8}),
+        ]
+        if max_m > 8:
+            specs.append((f"{suite}_mma_m16_bf16", g16, 128, {"var": "tokens", "min": 9, "max": 16}))
+            if max_m > 16:
+                specs.append((f"{suite}_mma_m32_bf16", g16, 128, {"var": "tokens", "min": 17, "max": 32}))
+        return [
+            {
+                "module": "lowbit_gemv",
+                "entry": entry,
+                "grid": [gx, 1, 1],
+                "block": [blk, 1, 1],
+                "pdl": True,
+                "when": when,
+                "params": m_params,
+                "args": m_args,
+            }
+            for entry, gx, blk, when in specs
+        ]
+
+    # Fused Shared-Expert Gate+Up + Optional Bailing V3 SwiGLU (1536x2560 -> 768):
+    # - M <= lowbit_max_m: lowbit (or FP8) single fused kernel writing directly to `shared_act`
+    # - M = (lowbit_max_m+1)..32: FP8 fused MMA fallback (when lowbit_max_m == 8)
+    # - M = 33..511: untouched Triton W8A8 -> `shared_gu` -> `silu_mul_bf16_v2` -> `shared_act`
+    # - M >= 512: untouched pre-quantized CUTLASS SM120 -> `shared_gu` -> `silu_mul_fp8_sm120_v2`
     sh_fus_params = ["in buffer<bf16>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "f32"]
 
-    def _sh_gu_swiglu_smallm_launches(rv: str, with_params: bool, max_m: int) -> list[dict[str, Any]]:
+    def _sh_gu_swiglu_smallm_launches(
+        rv: str,
+        with_params: bool,
+        max_m: int,
+        *,
+        min_m: int = 1,
+        args: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         g4 = (shared_inter + 3) // 4
         g8 = (shared_inter + 7) // 8
-        specs: list[tuple[str, int, int, dict[str, Any]]] = [
-            ("fp8_sh_gu_swiglu_m1_bf16", g4, 128, {"var": rv, "max": 1}),
-            ("fp8_sh_gu_swiglu_m2_bf16", g4, 128, {"var": rv, "min": 2, "max": 2}),
-            ("fp8_sh_gu_swiglu_var8_bf16", g4, 128, {"var": rv, "min": 3, "max": 3}),
-            ("fp8_sh_gu_swiglu_m4_bf16", g4, 128, {"var": rv, "min": 4, "max": 4}),
-            ("fp8_sh_gu_swiglu_var8_bf16", g4, 128, {"var": rv, "min": 5, "max": 7}),
-            ("fp8_sh_gu_swiglu_m8_bf16", g4, 128, {"var": rv, "min": 8, "max": 8}),
-            ("fp8_sh_gu_swiglu_mma_m16_bf16", g8, 128, {"var": rv, "min": 9} if max_m <= 16 else {"var": rv, "min": 9, "max": 16}),
-        ]
+        specs: list[tuple[str, int, int, dict[str, Any]]] = []
+        if min_m <= 1:
+            specs.extend([
+                ("fp8_sh_gu_swiglu_m1_bf16", g4, 128, {"var": rv, "max": 1}),
+                ("fp8_sh_gu_swiglu_m2_bf16", g4, 128, {"var": rv, "min": 2, "max": 2}),
+                ("fp8_sh_gu_swiglu_var8_bf16", g4, 128, {"var": rv, "min": 3, "max": 3}),
+                ("fp8_sh_gu_swiglu_m4_bf16", g4, 128, {"var": rv, "min": 4, "max": 4}),
+                ("fp8_sh_gu_swiglu_var8_bf16", g4, 128, {"var": rv, "min": 5, "max": 7}),
+                ("fp8_sh_gu_swiglu_m8_bf16", g4, 128, {"var": rv, "min": 8, "max": 8}),
+            ])
+        if max_m > 8:
+            specs.append(("fp8_sh_gu_swiglu_mma_m16_bf16", g8, 128, {"var": rv, "min": 9} if max_m <= 16 else {"var": rv, "min": 9, "max": 16}))
         if max_m > 16:
             specs.append(("fp8_sh_gu_swiglu_mma_m32_bf16", g8, 128, {"var": rv, "min": 17, "max": 32}))
+        launch_args = (
+            [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 4}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}]
+            if args is None
+            else args
+        )
         out: list[dict[str, Any]] = []
         for entry, gx, blk, when in specs:
             rec: dict[str, Any] = {
@@ -1129,108 +1610,381 @@ def build_manifest(
             }
             if with_params:
                 rec["params"] = sh_fus_params
-                rec["args"] = [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 4}, {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10}]
+                rec["args"] = launch_args
             out.append(rec)
         return out
 
-    sh_gu_tokens_launches: list[dict[str, Any]] = _sh_gu_swiglu_smallm_launches("tokens", with_params=True, max_m=32)
-    sh_gu_tokens_launches.extend([
-        {
-            "module": "fp8_act_quant_128_bm32",
-            "entry": triton_quant_entry,
-            "grid": [_ceil_div("tokens", 32), H // 128, 1],
-            "block": [128, 1, 1],
-            "shared_mem": triton_quant_smem,
-            "when": {"var": "tokens", "min": 33, "max": 511},
-            "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
-            "args": [{"param": 0}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 9}, {"i64": 0}, {"i64": 0}],
-        },
-        {
-            "module": "fp8_w8a8_block128_gemm_64x128_ev",
-            "entry": triton_gemm_ev_entry,
-            "grid": [_mul(_ceil_div("tokens", 64), (2 * shared_inter + 127) // 128), 1, 1],
-            "block": [128, 1, 1],
-            "shared_mem": triton_gemm_ev_smem,
-            "when": {"var": "tokens", "min": 33, "max": 511},
-            "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
-            "args": [{"param": 5}, {"param": 6}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 7}, {"i32": 2 * shared_inter}, {"param": 9}, {"i64": 0}, {"i64": 0}],
-        },
-        {
-            "module": "ops_basic",
-            "entry": "silu_mul_bf16_v2",
-            "grid": ["tokens", (shared_inter // 8 + 127) // 128, 1],
-            "block": [128, 1, 1],
-            "pdl": True,
-            "when": {"var": "tokens", "min": 33, "max": 511},
-            "params": ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
-            "args": [{"param": 3}, {"param": 4}, {"param": 7}, {"param": 8}, {"param": 10}],
-        },
-        {
-            "module": "fp8_gemm_sm120",
-            "entry": "fp8_prep_only_sm120",
-            "grid": [1, 1, 1],
-            "block": [128, 1, 1],
-            "pdl": True,
-            "when": {"var": "tokens", "min": 512},
-            "params": fp8_prep_only_params,
-            "args": [
-                {"param": 1}, {"param": 2}, {"param": 3}, {"param": 5}, {"param": 6},
-                {"scratch": "sw_f32"},
-                {"scratch": "problem_sizes"},
-                {"scratch": "A_ptr"}, {"scratch": "B_ptr"}, {"scratch": "SFA_ptr"}, {"scratch": "SFB_ptr"}, {"scratch": "D_ptr"},
-                {"scratch": "stride_A"}, {"scratch": "stride_B"}, {"scratch": "stride_D"},
-                {"scratch": "layout_SFA"}, {"scratch": "layout_SFB"},
-                {"param": 7}, {"i32": 2 * shared_inter}, {"param": 9},
-            ],
-        },
-        _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ns4, {"var": "tokens", "min": 512}, raster="N"),
-        {
-            "module": "ops_basic",
-            "entry": "silu_mul_fp8_sm120_v2",
-            "grid": ["tokens", 1, 1],
-            "block": [96, 1, 1],
-            "pdl": True,
-            "when": {"var": "tokens", "min": 512},
-            "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "f32"],
-            "args": [{"param": 3}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 10}],
-        },
-    ])
-    mb.op(
-        "fp8_sh_gu_swiglu_tokens",
-        [
-            "in buffer<bf16>",         # 0: h_norm
-            "in buffer<fp8e4m3>",      # 1: sh_gu_w
-            "in buffer<fp8e8m0>",      # 2: sh_gu_s
-            "out buffer<bf16>",        # 3: shared_gu
-            "out buffer<bf16>",        # 4: shared_act
-            "inout buffer<fp8e4m3>",   # 5: fp8_aq
-            "inout buffer<f32>",       # 6: fp8_sa
-            "i32",                     # 7: M (tokens)
-            "i32",                     # 8: inter (768)
-            "i32",                     # 9: K (2560)
-            "f32",                     # 10: limit
-        ],
-        sh_gu_tokens_launches,
-        scratch=_make_fp8_scratch(2 * shared_inter, H),
-    )
-    mb.op(
-        "fp8_sh_gu_swiglu_seqs",
-        sh_fus_params,
-        _sh_gu_swiglu_smallm_launches("seqs", with_params=False, max_m=16),
-    )
+    def _lowbit_sh_gu_launches(
+        mode_name: str,
+        rv: str,
+        *,
+        max_m: int,
+        var_max: int,
+        with_params: bool,
+        param_args: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        s_dtype = str(LOWBIT_MODE_SPEC[mode_name]["s_dtype"])
+        g4 = (shared_inter + 3) // 4
+        g8 = (shared_inter + 7) // 8
+        m8_when = {"var": rv, "min": 8} if var_max <= 8 else {"var": rv, "min": 8, "max": 8}
+        specs: list[tuple[str, int, int, dict[str, Any]]] = [
+            (f"{mode_name}_sh_gu_swiglu_m1_bf16", g4, 128, {"var": rv, "max": 1}),
+            (f"{mode_name}_sh_gu_swiglu_m2_bf16", g4, 128, {"var": rv, "min": 2, "max": 2}),
+            (f"{mode_name}_sh_gu_swiglu_var8_bf16", g4, 128, {"var": rv, "min": 3, "max": 3}),
+            (f"{mode_name}_sh_gu_swiglu_m4_bf16", g4, 128, {"var": rv, "min": 4, "max": 4}),
+            (f"{mode_name}_sh_gu_swiglu_var8_bf16", g4, 128, {"var": rv, "min": 5, "max": 7}),
+            (f"{mode_name}_sh_gu_swiglu_m8_bf16", g8, 256, m8_when),
+        ]
+        if max_m > 8 and var_max > 8:
+            m16_when = {"var": rv, "min": 9} if var_max <= 16 else {"var": rv, "min": 9, "max": 16}
+            specs.append((f"{mode_name}_sh_gu_swiglu_mma_m16_bf16", g8, 256, m16_when))
+            if max_m > 16 and var_max > 16:
+                specs.append((f"{mode_name}_sh_gu_swiglu_mma_m32_bf16", g8, 256, {"var": rv, "min": 17, "max": 32}))
+        lb_params = ["in buffer<bf16>", "in buffer<u8>", f"in buffer<{s_dtype}>", "out buffer<bf16>", "i32", "i32", "i32", "f32"]
+        out: list[dict[str, Any]] = []
+        for entry, gx, blk, when in specs:
+            rec: dict[str, Any] = {
+                "module": "lowbit_gemv",
+                "entry": entry,
+                "grid": [gx, 1, 1],
+                "block": [blk, 1, 1],
+                "pdl": True,
+                "when": when,
+            }
+            if with_params:
+                assert param_args is not None
+                rec["params"] = lb_params
+                rec["args"] = param_args
+            out.append(rec)
+        return out
 
-    fp8_shapes_seqs = [
-        (2560, 5120),
-        (6144, 2560),
-        (2560, 4096),
-        (2560, 768),
-    ]
-    for N_out, K_in in fp8_shapes_seqs:
-        mb.op(
-            f"fp8_mm_{N_out}x{K_in}_seqs",
-            fp8_gemv_params,
-            _fp8_gemv_launches("seqs", N_out, K_in, with_params=False, max_m=16),
-        )
+    def _sh_gu_large_m_launches() -> list[dict[str, Any]]:
+        return [
+            {
+                "module": "fp8_act_quant_128_bm32",
+                "entry": triton_quant_entry,
+                "grid": [_ceil_div("tokens", 32), H // 128, 1],
+                "block": [128, 1, 1],
+                "shared_mem": triton_quant_smem,
+                "when": {"var": "tokens", "min": 33, "max": 511},
+                "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "i64", "i64"],
+                "args": [{"param": 0}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 9}, {"i64": 0}, {"i64": 0}],
+            },
+            {
+                "module": "fp8_w8a8_block128_gemm_64x128_ev",
+                "entry": triton_gemm_ev_entry,
+                "grid": [_mul(_ceil_div("tokens", 64), (2 * shared_inter + 127) // 128), 1, 1],
+                "block": [128, 1, 1],
+                "shared_mem": triton_gemm_ev_smem,
+                "when": {"var": "tokens", "min": 33, "max": 511},
+                "params": ["in buffer<fp8e4m3>", "in buffer<f32>", "in buffer<fp8e4m3>", "in buffer<fp8e8m0>", "out buffer<bf16>", "i32", "i32", "i32", "i64", "i64"],
+                "args": [{"param": 5}, {"param": 6}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 7}, {"i32": 2 * shared_inter}, {"param": 9}, {"i64": 0}, {"i64": 0}],
+            },
+            {
+                "module": "ops_basic",
+                "entry": "silu_mul_bf16_v2",
+                "grid": ["tokens", (shared_inter // 8 + 127) // 128, 1],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "min": 33, "max": 511},
+                "params": ["in buffer<bf16>", "out buffer<bf16>", "i32", "i32", "f32"],
+                "args": [{"param": 3}, {"param": 4}, {"param": 7}, {"param": 8}, {"param": 10}],
+            },
+            {
+                "module": "fp8_gemm_sm120",
+                "entry": "fp8_prep_only_sm120",
+                "grid": [1, 1, 1],
+                "block": [128, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "min": 512},
+                "params": fp8_prep_only_params,
+                "args": [
+                    {"param": 1}, {"param": 2}, {"param": 3}, {"param": 5}, {"param": 6},
+                    {"scratch": "sw_f32"},
+                    {"scratch": "problem_sizes"},
+                    {"scratch": "A_ptr"}, {"scratch": "B_ptr"}, {"scratch": "SFA_ptr"}, {"scratch": "SFB_ptr"}, {"scratch": "D_ptr"},
+                    {"scratch": "stride_A"}, {"scratch": "stride_B"}, {"scratch": "stride_D"},
+                    {"scratch": "layout_SFA"}, {"scratch": "layout_SFB"},
+                    {"param": 7}, {"i32": 2 * shared_inter}, {"param": 9},
+                ],
+            },
+            _fp8_cutlass_launch(fp8_coop_entry, coop_v, coop_pack_ns4, {"var": "tokens", "min": 512}, raster="N"),
+            {
+                "module": "ops_basic",
+                "entry": "silu_mul_fp8_sm120_v2",
+                "grid": ["tokens", 1, 1],
+                "block": [96, 1, 1],
+                "pdl": True,
+                "when": {"var": "tokens", "min": 512},
+                "params": ["in buffer<bf16>", "out buffer<fp8e4m3>", "out buffer<f32>", "i32", "i32", "f32"],
+                "args": [{"param": 3}, {"param": 5}, {"param": 6}, {"param": 7}, {"param": 8}, {"param": 10}],
+            },
+        ]
+
+    # On-demand op registrars (emits only ops actually referenced by the active recipe)
+    def ensure_derive_uniform_op(mode_name: str) -> str:
+        op_name = f"derive_fp8_to_{mode_name}"
+        if op_name not in mb.doc["ops"]:
+            spec = LOWBIT_MODE_SPEC[mode_name]
+            mb.op(
+                op_name,
+                [
+                    "in buffer<fp8e4m3>",
+                    "in buffer<fp8e8m0>",
+                    "out buffer<u8>",
+                    f"out buffer<{spec['s_dtype']}>",
+                    "i32",
+                    "i32",
+                    "i32",
+                ],
+                [{"module": "lowbit_gemv", "entry": str(spec["derive_entry"]), "grid": [1024, 1, 1], "block": [256, 1, 1]}],
+            )
+        return op_name
+
+    def ensure_derive_mixed_qkvfg_op(s4_dtype: str) -> str:
+        op_name = f"derive_fp8_to_mixed_qkvfg_{s4_dtype}"
+        if op_name not in mb.doc["ops"]:
+            mb.op(
+                op_name,
+                [
+                    "in buffer<fp8e4m3>",
+                    "in buffer<fp8e8m0>",
+                    "out buffer<u8>",
+                    f"out buffer<{s4_dtype}>",
+                    "out buffer<u8>",
+                    "out buffer<bf16>",
+                    "i32",
+                    "i32",
+                    "i32",
+                    "i32",
+                    "i32",
+                    "i32",
+                ],
+                [{"module": "lowbit_gemv", "entry": "fp8_to_mixed_qkvfg", "grid": [1024, 1, 1], "block": [256, 1, 1]}],
+            )
+        return op_name
+
+    def ensure_fp8_mm_op(rv: str, N_out: int, K_in: int, op_suffix: str = "") -> str:
+        if rv == "tokens":
+            op_name = f"fp8_mm_{N_out}x{K_in}{op_suffix}_tokens"
+            if op_name not in mb.doc["ops"]:
+                is_prequant = ((N_out, K_in) in fp8_prequant_shapes) or (op_suffix == "_kda")
+                aq_dir = "inout" if is_prequant else "out"
+                launches = _fp8_gemv_launches("tokens", N_out, K_in, with_params=True, max_m=32)
+                launches.extend(_fp8_large_m_launches(N_out, K_in, is_prequant))
+                mb.op(
+                    op_name,
+                    [
+                        "in buffer<bf16>",
+                        "in buffer<fp8e4m3>",
+                        "in buffer<fp8e8m0>",
+                        "out buffer<bf16>",
+                        f"{aq_dir} buffer<fp8e4m3>",
+                        f"{aq_dir} buffer<f32>",
+                        "i32",
+                        "i32",
+                        "i32",
+                    ],
+                    launches,
+                    scratch=_make_fp8_scratch(N_out, K_in),
+                )
+            return op_name
+        op_name = f"fp8_mm_{N_out}x{K_in}_seqs"
+        if op_name not in mb.doc["ops"]:
+            mb.op(
+                op_name,
+                fp8_gemv_params,
+                _fp8_gemv_launches("seqs", N_out, K_in, with_params=False, max_m=16),
+            )
+        return op_name
+
+    def ensure_lowbit_mm_op(mode_name: str, rv: str, N_out: int, K_in: int, op_suffix: str = "") -> str:
+        s_dtype = str(LOWBIT_MODE_SPEC[mode_name]["s_dtype"])
+        if rv == "tokens":
+            op_name = f"lb_{mode_name}_mm_{N_out}x{K_in}{op_suffix}_tokens"
+            if op_name not in mb.doc["ops"]:
+                is_prequant = ((N_out, K_in) in fp8_prequant_shapes) or (op_suffix == "_kda")
+                aq_dir = "inout" if is_prequant else "out"
+                lb_args = [{"param": 0}, {"param": 9}, {"param": 10}, {"param": 3}, {"param": 6}, {"param": 7}, {"param": 8}]
+                launches = _lowbit_gemv_launches(
+                    mode_name, "tokens", N_out,
+                    max_m=policy.lowbit_max_m, var_max=max_chunk,
+                    with_params=True, param_args=lb_args,
+                )
+                if policy.lowbit_max_m < 32:
+                    launches.extend(_fp8_gemv_launches("tokens", N_out, K_in, with_params=True, max_m=32, min_m=9))
+                launches.extend(_fp8_large_m_launches(N_out, K_in, is_prequant))
+                mb.op(
+                    op_name,
+                    [
+                        "in buffer<bf16>",            # 0: A
+                        "in buffer<fp8e4m3>",         # 1: W_fp8 (stays at param 1 for CUTLASS TMA!)
+                        "in buffer<fp8e8m0>",         # 2: S_fp8
+                        "out buffer<bf16>",           # 3: C
+                        f"{aq_dir} buffer<fp8e4m3>",  # 4: AQ scratch
+                        f"{aq_dir} buffer<f32>",      # 5: SA scratch
+                        "i32",                        # 6: M
+                        "i32",                        # 7: N
+                        "i32",                        # 8: K
+                        "in buffer<u8>",              # 9: W_q
+                        f"in buffer<{s_dtype}>",      # 10: S_q
+                    ],
+                    launches,
+                    scratch=_make_fp8_scratch(N_out, K_in),
+                )
+            return op_name
+
+        op_name = f"lb_{mode_name}_mm_{N_out}x{K_in}_seqs"
+        if op_name not in mb.doc["ops"]:
+            if max_seqs <= policy.lowbit_max_m:
+                mb.op(
+                    op_name,
+                    ["in buffer<bf16>", "in buffer<u8>", f"in buffer<{s_dtype}>", "out buffer<bf16>", "i32", "i32", "i32"],
+                    _lowbit_gemv_launches(
+                        mode_name, "seqs", N_out,
+                        max_m=policy.lowbit_max_m, var_max=max_seqs,
+                        with_params=False,
+                    ),
+                )
+            else:
+                lb_args = [{"param": 0}, {"param": 7}, {"param": 8}, {"param": 3}, {"param": 4}, {"param": 5}, {"param": 6}]
+                fp8_seq_args = [{"param": i} for i in range(7)]
+                launches = _lowbit_gemv_launches(
+                    mode_name, "seqs", N_out,
+                    max_m=policy.lowbit_max_m, var_max=max_seqs,
+                    with_params=True, param_args=lb_args,
+                )
+                launches.extend(_fp8_gemv_launches("seqs", N_out, K_in, with_params=True, max_m=max_seqs, min_m=9, args=fp8_seq_args))
+                mb.op(
+                    op_name,
+                    fp8_gemv_params + ["in buffer<u8>", f"in buffer<{s_dtype}>"],
+                    launches,
+                )
+        return op_name
+
+    def ensure_mixed_qkvfg_op() -> str:
+        suite = policy.mixed_qkvfg_suite()
+        s4_dtype = str(LOWBIT_MODE_SPEC[policy.kda_w4_mode]["s_dtype"])
+        op_name = f"lb_{suite}_qkvfg_tokens"
+        if op_name not in mb.doc["ops"]:
+            launches = _mixed_qkvfg_launches(suite, s4_dtype, policy.kda_w4_mask, max_m=policy.lowbit_max_m)
+            if policy.lowbit_max_m < 32:
+                launches.extend(_fp8_gemv_launches("tokens", 20480, H, with_params=True, max_m=32, min_m=9))
+            launches.extend(_fp8_large_m_launches(20480, H, is_prequant=True))
+            mb.op(
+                op_name,
+                [
+                    "in buffer<bf16>",         # 0: A
+                    "in buffer<fp8e4m3>",      # 1: W_fp8 (stays at param 1 for CUTLASS TMA!)
+                    "in buffer<fp8e8m0>",      # 2: S_fp8
+                    "out buffer<bf16>",        # 3: C
+                    "inout buffer<fp8e4m3>",   # 4: AQ scratch
+                    "inout buffer<f32>",       # 5: SA scratch
+                    "i32",                     # 6: M
+                    "i32",                     # 7: N (20480)
+                    "i32",                     # 8: K (2560)
+                    "in buffer<u8>",           # 9: W4
+                    f"in buffer<{s4_dtype}>",  # 10: S4
+                    "in buffer<u8>",           # 11: W6
+                    "in buffer<bf16>",         # 12: S6
+                ],
+                launches,
+                scratch=_make_fp8_scratch(20480, H),
+            )
+        return op_name
+
+    def ensure_fp8_sh_gu_op(rv: str) -> str:
+        if rv == "tokens":
+            op_name = "fp8_sh_gu_swiglu_tokens"
+            if op_name not in mb.doc["ops"]:
+                launches = _sh_gu_swiglu_smallm_launches("tokens", with_params=True, max_m=32)
+                launches.extend(_sh_gu_large_m_launches())
+                mb.op(
+                    op_name,
+                    [
+                        "in buffer<bf16>",
+                        "in buffer<fp8e4m3>",
+                        "in buffer<fp8e8m0>",
+                        "out buffer<bf16>",
+                        "out buffer<bf16>",
+                        "inout buffer<fp8e4m3>",
+                        "inout buffer<f32>",
+                        "i32",
+                        "i32",
+                        "i32",
+                        "f32",
+                    ],
+                    launches,
+                    scratch=_make_fp8_scratch(2 * shared_inter, H),
+                )
+            return op_name
+        op_name = "fp8_sh_gu_swiglu_seqs"
+        if op_name not in mb.doc["ops"]:
+            mb.op(op_name, sh_fus_params, _sh_gu_swiglu_smallm_launches("seqs", with_params=False, max_m=16))
+        return op_name
+
+    def ensure_lowbit_sh_gu_op(mode_name: str, rv: str) -> str:
+        s_dtype = str(LOWBIT_MODE_SPEC[mode_name]["s_dtype"])
+        if rv == "tokens":
+            op_name = f"lb_{mode_name}_sh_gu_swiglu_tokens"
+            if op_name not in mb.doc["ops"]:
+                lb_args = [
+                    {"param": 0}, {"param": 11}, {"param": 12}, {"param": 4},
+                    {"param": 7}, {"param": 8}, {"param": 9}, {"param": 10},
+                ]
+                launches = _lowbit_sh_gu_launches(
+                    mode_name, "tokens",
+                    max_m=policy.lowbit_max_m, var_max=max_chunk,
+                    with_params=True, param_args=lb_args,
+                )
+                if policy.lowbit_max_m < 32:
+                    launches.extend(_sh_gu_swiglu_smallm_launches("tokens", with_params=True, max_m=32, min_m=9))
+                launches.extend(_sh_gu_large_m_launches())
+                mb.op(
+                    op_name,
+                    [
+                        "in buffer<bf16>",         # 0: h_norm
+                        "in buffer<fp8e4m3>",      # 1: sh_gu_w (stays at param 1 for CUTLASS TMA!)
+                        "in buffer<fp8e8m0>",      # 2: sh_gu_s
+                        "out buffer<bf16>",        # 3: shared_gu
+                        "out buffer<bf16>",        # 4: shared_act
+                        "inout buffer<fp8e4m3>",   # 5: fp8_aq
+                        "inout buffer<f32>",       # 6: fp8_sa
+                        "i32",                     # 7: M (tokens)
+                        "i32",                     # 8: inter (768)
+                        "i32",                     # 9: K (2560)
+                        "f32",                     # 10: limit
+                        "in buffer<u8>",           # 11: sh_gu_q_w
+                        f"in buffer<{s_dtype}>",   # 12: sh_gu_q_s
+                    ],
+                    launches,
+                    scratch=_make_fp8_scratch(2 * shared_inter, H),
+                )
+            return op_name
+
+        op_name = f"lb_{mode_name}_sh_gu_swiglu_seqs"
+        if op_name not in mb.doc["ops"]:
+            if max_seqs <= policy.lowbit_max_m:
+                mb.op(
+                    op_name,
+                    ["in buffer<bf16>", "in buffer<u8>", f"in buffer<{s_dtype}>", "out buffer<bf16>", "i32", "i32", "i32", "f32"],
+                    _lowbit_sh_gu_launches(
+                        mode_name, "seqs",
+                        max_m=policy.lowbit_max_m, var_max=max_seqs,
+                        with_params=False,
+                    ),
+                )
+            else:
+                lb_args = [{"param": 0}, {"param": 8}, {"param": 9}, {"param": 3}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 7}]
+                fp8_seq_args = [{"param": i} for i in range(8)]
+                launches = _lowbit_sh_gu_launches(
+                    mode_name, "seqs",
+                    max_m=policy.lowbit_max_m, var_max=max_seqs,
+                    with_params=True, param_args=lb_args,
+                )
+                launches.extend(_sh_gu_swiglu_smallm_launches("seqs", with_params=True, max_m=max_seqs, min_m=9, args=fp8_seq_args))
+                mb.op(op_name, sh_fus_params + ["in buffer<u8>", f"in buffer<{s_dtype}>"], launches)
+        return op_name
 
     # KDA ops (single-kernel zero-workspace fused WY TC prefill for T>=9, bit-exact qw8 for T<=8, zero-spill decode/verify/commit)
     mb.op(
@@ -1895,19 +2649,89 @@ def build_manifest(
         K_in: int,
         op_suffix: str = "",
     ) -> None:
+        op_name = ensure_fp8_mm_op(rv, N_out, K_in, op_suffix)
         if rv == "tokens":
             call(
                 calls,
                 label,
-                f"fp8_mm_{N_out}x{K_in}{op_suffix}_tokens",
+                op_name,
                 [_b(a_buf), _b(w_buf), _b(s_buf), _b(c_buf), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(N_out), _i32(K_in)],
             )
         else:
             call(
                 calls,
                 label,
-                f"fp8_mm_{N_out}x{K_in}_seqs",
+                op_name,
                 [_b(a_buf), _b(w_buf), _b(s_buf), _b(c_buf), _v("seqs"), _i32(N_out), _i32(K_in)],
+            )
+
+    def emit_linear_proj(
+        calls: list[dict[str, Any]],
+        label: str,
+        rv: str,
+        a_buf: str,
+        w_prefix: str,
+        c_buf: str,
+        N_out: int,
+        K_in: int,
+        proj_mode: str,
+        op_suffix: str = "",
+    ) -> None:
+        if (not policy.enabled) or proj_mode == "fp8":
+            emit_fp8_mm(calls, label, rv, a_buf, f"{w_prefix}_w", f"{w_prefix}_s", c_buf, N_out, K_in, op_suffix)
+            return
+        op_name = ensure_lowbit_mm_op(proj_mode, rv, N_out, K_in, op_suffix)
+        if rv == "tokens":
+            call(
+                calls,
+                label,
+                op_name,
+                [
+                    _b(a_buf), _b(f"{w_prefix}_w"), _b(f"{w_prefix}_s"), _b(c_buf),
+                    _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(N_out), _i32(K_in),
+                    _b(f"{w_prefix}_q_w"), _b(f"{w_prefix}_q_s"),
+                ],
+            )
+        elif max_seqs <= policy.lowbit_max_m:
+            call(
+                calls,
+                label,
+                op_name,
+                [_b(a_buf), _b(f"{w_prefix}_q_w"), _b(f"{w_prefix}_q_s"), _b(c_buf), _v("seqs"), _i32(N_out), _i32(K_in)],
+            )
+        else:
+            call(
+                calls,
+                label,
+                op_name,
+                [
+                    _b(a_buf), _b(f"{w_prefix}_w"), _b(f"{w_prefix}_s"), _b(c_buf),
+                    _v("seqs"), _i32(N_out), _i32(K_in),
+                    _b(f"{w_prefix}_q_w"), _b(f"{w_prefix}_q_s"),
+                ],
+            )
+
+    def emit_kda_qkvfg(calls: list[dict[str, Any]], lp: str) -> None:
+        kind = policy.kda_qkvfg_kind()
+        if kind == "fp8":
+            emit_fp8_mm(calls, f"{lp}.kda.qkvfg", "tokens", "h_norm", f"{lp}.kda.qkvfg_w", f"{lp}.kda.qkvfg_s", "kda_qkvfg", 20480, H)
+        elif kind == "mixed":
+            op_name = ensure_mixed_qkvfg_op()
+            call(
+                calls,
+                f"{lp}.kda.qkvfg",
+                op_name,
+                [
+                    _b("h_norm"), _b(f"{lp}.kda.qkvfg_w"), _b(f"{lp}.kda.qkvfg_s"), _b("kda_qkvfg"),
+                    _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(20480), _i32(H),
+                    _b(f"{lp}.kda.qkvfg_w4"), _b(f"{lp}.kda.qkvfg_s4"),
+                    _b(f"{lp}.kda.qkvfg_w6"), _b(f"{lp}.kda.qkvfg_s6"),
+                ],
+            )
+        else:
+            emit_linear_proj(
+                calls, f"{lp}.kda.qkvfg", "tokens", "h_norm",
+                f"{lp}.kda.qkvfg", "kda_qkvfg", 20480, H, policy.kda_qkvfg_uniform_mode(),
             )
 
     def emit_moe_block(
@@ -1923,31 +2747,69 @@ def build_manifest(
     ) -> None:
         exp_lim = float(expert_swiglu_limits[L]) if L < len(expert_swiglu_limits) else 0.0
         sh_lim = float(share_swiglu_limits[L]) if L < len(share_swiglu_limits) else 0.0
+        sh_mode = policy.shared_mode_for_layer(L)
 
-        # Shared FP8 expert FIRST so it consumes L2-hot h_norm / pre-quantized `(fp8_aq, fp8_sa)`
+        # Shared expert FIRST so it consumes L2-hot h_norm / pre-quantized `(fp8_aq, fp8_sa)`
         # immediately after post_norm BEFORE mxfp4_gu evicts L2, and leaves mxfp4_down -> combine adjacent!
-        if rv == "tokens":
-            call(
-                calls,
-                f"{prefix}.sh_gu_act",
-                "fp8_sh_gu_swiglu_tokens",
-                [
-                    _b(norm_buf), _b(f"l{L}.moe.sh_gu_w"), _b(f"l{L}.moe.sh_gu_s"),
-                    _b("shared_gu"), _b("shared_act"), _b("fp8_aq"), _b("fp8_sa"),
-                    _v("tokens"), _i32(shared_inter), _i32(H), _f32(sh_lim),
-                ],
-            )
+        if sh_mode == "fp8":
+            sh_op = ensure_fp8_sh_gu_op(rv)
+            if rv == "tokens":
+                call(
+                    calls,
+                    f"{prefix}.sh_gu_act",
+                    sh_op,
+                    [
+                        _b(norm_buf), _b(f"l{L}.moe.sh_gu_w"), _b(f"l{L}.moe.sh_gu_s"),
+                        _b("shared_gu"), _b("shared_act"), _b("fp8_aq"), _b("fp8_sa"),
+                        _v("tokens"), _i32(shared_inter), _i32(H), _f32(sh_lim),
+                    ],
+                )
+            else:
+                call(
+                    calls,
+                    f"{prefix}.sh_gu_act",
+                    sh_op,
+                    [
+                        _b(norm_buf), _b(f"l{L}.moe.sh_gu_w"), _b(f"l{L}.moe.sh_gu_s"),
+                        _b("shared_act"), _v("seqs"), _i32(shared_inter), _i32(H), _f32(sh_lim),
+                    ],
+                )
         else:
-            call(
-                calls,
-                f"{prefix}.sh_gu_act",
-                "fp8_sh_gu_swiglu_seqs",
-                [
-                    _b(norm_buf), _b(f"l{L}.moe.sh_gu_w"), _b(f"l{L}.moe.sh_gu_s"),
-                    _b("shared_act"), _v("seqs"), _i32(shared_inter), _i32(H), _f32(sh_lim),
-                ],
-            )
-        emit_fp8_mm(calls, f"{prefix}.sh_down", rv, "shared_act", f"l{L}.moe.sh_down_w", f"l{L}.moe.sh_down_s", "mlp_out", H, shared_inter)
+            sh_op = ensure_lowbit_sh_gu_op(sh_mode, rv)
+            if rv == "tokens":
+                call(
+                    calls,
+                    f"{prefix}.sh_gu_act",
+                    sh_op,
+                    [
+                        _b(norm_buf), _b(f"l{L}.moe.sh_gu_w"), _b(f"l{L}.moe.sh_gu_s"),
+                        _b("shared_gu"), _b("shared_act"), _b("fp8_aq"), _b("fp8_sa"),
+                        _v("tokens"), _i32(shared_inter), _i32(H), _f32(sh_lim),
+                        _b(f"l{L}.moe.sh_gu_q_w"), _b(f"l{L}.moe.sh_gu_q_s"),
+                    ],
+                )
+            elif max_seqs <= policy.lowbit_max_m:
+                call(
+                    calls,
+                    f"{prefix}.sh_gu_act",
+                    sh_op,
+                    [
+                        _b(norm_buf), _b(f"l{L}.moe.sh_gu_q_w"), _b(f"l{L}.moe.sh_gu_q_s"),
+                        _b("shared_act"), _v("seqs"), _i32(shared_inter), _i32(H), _f32(sh_lim),
+                    ],
+                )
+            else:
+                call(
+                    calls,
+                    f"{prefix}.sh_gu_act",
+                    sh_op,
+                    [
+                        _b(norm_buf), _b(f"l{L}.moe.sh_gu_w"), _b(f"l{L}.moe.sh_gu_s"),
+                        _b("shared_act"), _v("seqs"), _i32(shared_inter), _i32(H), _f32(sh_lim),
+                        _b(f"l{L}.moe.sh_gu_q_w"), _b(f"l{L}.moe.sh_gu_q_s"),
+                    ],
+                )
+        emit_linear_proj(calls, f"{prefix}.sh_down", rv, "shared_act", f"l{L}.moe.sh_down", "mlp_out", H, shared_inter, sh_mode)
 
         # Router (FP32) + fused noaux_tc + bucket prep (PDL)
         call(calls, f"{prefix}.router_mm", f"gemm_bf16_f32_{rv}",
@@ -1989,7 +2851,7 @@ def build_manifest(
             is_mla = (L + 1) % layer_group_size == 0
             if not is_mla:
                 lk = kda_idx_map[L]
-                emit_fp8_mm(calls, f"{lp}.kda.qkvfg", "tokens", "h_norm", f"{lp}.kda.qkvfg_w", f"{lp}.kda.qkvfg_s", "kda_qkvfg", 20480, H)
+                emit_kda_qkvfg(calls, lp)
 
                 if mode == "prefill":
                     call(calls, f"{lp}.kda.b", "gemm_bf16_32x2560_tokens",
@@ -2009,14 +2871,14 @@ def build_manifest(
                           _b(f"{lp}.kda.o_norm_w"), _s("kda"), _b("kda_lines"), _b("kda_conv_raw_step"), _b("kda_replay_kvdb"),
                           _b("kda_o_normed"), _v("seqs"), _i32(verify_rows), _i32(lk), _i32(max_seqs), _f32(eps)])
 
-                emit_fp8_mm(
+                emit_linear_proj(
                     calls, f"{lp}.kda.o_proj", "tokens", "kda_o_normed",
-                    f"{lp}.kda.o_w", f"{lp}.kda.o_s", "attn_out", H, 4096,
+                    f"{lp}.kda.o", "attn_out", H, 4096, policy.kda_o_mode,
                     op_suffix="_kda" if mode == "prefill" else "",
                 )
             else:
                 lm = mla_idx_map[L]
-                emit_fp8_mm(calls, f"{lp}.mla.q_proj", "tokens", "h_norm", f"{lp}.mla.q_w", f"{lp}.mla.q_s", "mla_q_proj", 6144, H)
+                emit_linear_proj(calls, f"{lp}.mla.q_proj", "tokens", "h_norm", f"{lp}.mla.q", "mla_q_proj", 6144, H, policy.mla_q_mode)
                 call(calls, f"{lp}.mla.kv_a", "gemm_bf16",
                      [_b("h_norm"), _b(f"{lp}.mla.kv_a_w"), _b("mla_kv_a"), _v("tokens"), _i32(576), _i32(H)])
                 call(calls, f"{lp}.mla.g_proj", "gemm_bf16_32x2560_tokens",
@@ -2062,7 +2924,7 @@ def build_manifest(
                          [_b("mla_q_proj"), _s("kv"), _b("block_table"), _b("positions"),
                           _b(f"{lp}.mla.kv_b_w"), _b("mla_g_raw"), _b("mla_attn_h"),
                           _v("tokens"), _v("ctx"), _i32(lm), _i32(max_blocks)] + kv_chunk_args)
-                emit_fp8_mm(calls, f"{lp}.mla.dense", "tokens", "mla_attn_h", f"{lp}.mla.o_w", f"{lp}.mla.o_s", "attn_out", H, 4096)
+                emit_linear_proj(calls, f"{lp}.mla.dense", "tokens", "mla_attn_h", f"{lp}.mla.o", "attn_out", H, 4096, policy.mla_dense_mode)
 
             # Residual add + post_attention_layernorm (dual BF16 + FP8-SM120 output at tokens >= 512)
             call(calls, f"{lp}.post_norm", "add_rms_norm_fp8_tokens",
@@ -2070,10 +2932,10 @@ def build_manifest(
 
             # Dense MLP (L < 2) or MoE (L >= 2)
             if L < first_k_dense:
-                emit_fp8_mm(calls, f"{lp}.mlp.gu", "tokens", "h_norm", f"{lp}.mlp.gu_w", f"{lp}.mlp.gu_s", "dense_gu", 2 * dense_inter, H)
+                emit_linear_proj(calls, f"{lp}.mlp.gu", "tokens", "h_norm", f"{lp}.mlp.gu", "dense_gu", 2 * dense_inter, H, policy.dense_mlp_mode)
                 call(calls, f"{lp}.mlp.act", "silu_mul_dense_fp8_tokens",
                      [_b("dense_gu"), _b("dense_act"), _b("fp8_aq"), _b("fp8_sa"), _v("tokens"), _i32(dense_inter), _f32(0.0)])
-                emit_fp8_mm(calls, f"{lp}.mlp.down", "tokens", "dense_act", f"{lp}.mlp.down_w", f"{lp}.mlp.down_s", "mlp_out", H, dense_inter)
+                emit_linear_proj(calls, f"{lp}.mlp.down", "tokens", "dense_act", f"{lp}.mlp.down", "mlp_out", H, dense_inter, policy.dense_mlp_mode)
                 call(calls, f"{lp}.mlp.res", "add_h_tokens", [_b("hidden"), _b("mlp_out"), _v("tokens"), _i32(H)])
             else:
                 if L + 1 < num_layers:
@@ -2108,7 +2970,7 @@ def build_manifest(
              [_b("mtp_hidden"), _b("l42.in_norm"), _b("mtp_h_norm"), _v("seqs"), _i32(H), _f32(eps)])
 
         # Gated MLA (mla_idx = 7, rows_per_seq = 1)
-        emit_fp8_mm(calls, f"{pfx}.q_proj", "seqs", "mtp_h_norm", "l42.mla.q_w", "l42.mla.q_s", "mla_q_proj", 6144, H)
+        emit_linear_proj(calls, f"{pfx}.q_proj", "seqs", "mtp_h_norm", "l42.mla.q", "mla_q_proj", 6144, H, policy.mla_q_mode)
         call(calls, f"{pfx}.kv_a", "gemm_bf16",
              [_b("mtp_h_norm"), _b("l42.mla.kv_a_w"), _b("mla_kv_a"), _v("seqs"), _i32(576), _i32(H)])
         call(calls, f"{pfx}.g_proj", "gemm_bf16_32x2560_seqs",
@@ -2127,7 +2989,7 @@ def build_manifest(
               _v("seqs"), _i32(MLA_SPLITS)])
         call(calls, f"{pfx}.v_up_gate", "mla_v_up_gate_seqs",
              [_b("mla_o_lat"), _b("l42.mla.kv_b_w"), _b("mla_g_raw"), _b("mla_attn_h"), _v("seqs")])
-        emit_fp8_mm(calls, f"{pfx}.dense", "seqs", "mla_attn_h", "l42.mla.o_w", "l42.mla.o_s", "attn_out", H, 4096)
+        emit_linear_proj(calls, f"{pfx}.dense", "seqs", "mla_attn_h", "l42.mla.o", "attn_out", H, 4096, policy.mla_dense_mode)
 
         # Residual + post_norm + MoE (layer 42, no swiglu clamp; combine fused with l42.final_norm -> mtp_final)
         call(calls, f"{pfx}.post_norm", "add_rms_norm_seqs",
@@ -2141,12 +3003,21 @@ def build_manifest(
     # ------------------------------------------------------------------------
     # 8. Programs: derive, prefill, decode, round, round_k3
     # ------------------------------------------------------------------------
-    derive_calls: list[dict[str, Any]] = [
+    lm_head_target_derive = (
         {
+            "label": "derive.lm_head_int6",
+            "op": "lm_head_quant_int6_g128",
+            "args": [_b("lm_head"), _b("lm_head_int6"), _b("lm_head_int6_scale"), _i32(V), _i32(H), _i32(0)],
+        }
+        if policy.lm_head_int6
+        else {
             "label": "derive.lm_head_int8",
             "op": "lm_head_quant_int8",
             "args": [_b("lm_head"), _b("lm_head_int8"), _b("lm_head_scale"), _i32(V), _i32(H)],
-        },
+        }
+    )
+    derive_calls: list[dict[str, Any]] = [
+        lm_head_target_derive,
         {
             "label": "derive.lm_head_int4",
             "op": "lm_head_quant_int4_g128",
@@ -2160,13 +3031,69 @@ def build_manifest(
             {"label": f"derive.l{L}.moe.w2",  "op": "moe_repack_w2",  "args": [_b(f"l{L}.moe.w2_src"),  _b(f"l{L}.moe.w2")]},
             {"label": f"derive.l{L}.moe.s2",  "op": "moe_repack_s2",  "args": [_b(f"l{L}.moe.s2_src"),  _b(f"l{L}.moe.s2")]},
         ])
+    if policy.enabled:
+        def _append_uniform_derive(label: str, w_prefix: str, N_rows: int, K_cols: int, mode_name: str) -> None:
+            # Apply MSE clipping ONLY to W4 modes; 6-bit modes (FP6 E2M3 / INT6) always keep clip_mse=0.
+            eff_clip = policy.clip_mse if mode_name.startswith("w4") else 0
+            derive_calls.append({
+                "label": label,
+                "op": ensure_derive_uniform_op(mode_name),
+                "args": [
+                    _b(f"{w_prefix}_w"), _b(f"{w_prefix}_s"),
+                    _b(f"{w_prefix}_q_w"), _b(f"{w_prefix}_q_s"),
+                    _i32(N_rows), _i32(K_cols), _i32(eff_clip),
+                ],
+            })
+
+        qkv_kind = policy.kda_qkvfg_kind()
+        for L in range(num_layers + num_mtp):
+            is_mla = (L == num_layers) or ((L + 1) % layer_group_size == 0)
+            if not is_mla:
+                if qkv_kind == "mixed":
+                    w4_spec = LOWBIT_MODE_SPEC[policy.kda_w4_mode]
+                    w6_spec = LOWBIT_MODE_SPEC[policy.w6_mode]
+                    derive_calls.append({
+                        "label": f"derive.l{L}.kda.qkvfg",
+                        "op": ensure_derive_mixed_qkvfg_op(str(w4_spec["s_dtype"])),
+                        "args": [
+                            _b(f"l{L}.kda.qkvfg_w"), _b(f"l{L}.kda.qkvfg_s"),
+                            _b(f"l{L}.kda.qkvfg_w4"), _b(f"l{L}.kda.qkvfg_s4"),
+                            _b(f"l{L}.kda.qkvfg_w6"), _b(f"l{L}.kda.qkvfg_s6"),
+                            _i32(4096), _i32(H), _i32(policy.kda_w4_mask),
+                            _i32(int(w4_spec["w4_code"])), _i32(int(w6_spec["w6_code"])),
+                            _i32(policy.clip_mse),
+                        ],
+                    })
+                elif qkv_kind in ("uniform_w4", "uniform_w6"):
+                    _append_uniform_derive(f"derive.l{L}.kda.qkvfg", f"l{L}.kda.qkvfg", 20480, H, policy.kda_qkvfg_uniform_mode())
+                if policy.kda_o_mode != "fp8":
+                    _append_uniform_derive(f"derive.l{L}.kda.o", f"l{L}.kda.o", H, 4096, policy.kda_o_mode)
+            else:
+                if policy.mla_q_mode != "fp8":
+                    _append_uniform_derive(f"derive.l{L}.mla.q", f"l{L}.mla.q", 6144, H, policy.mla_q_mode)
+                if policy.mla_dense_mode != "fp8":
+                    _append_uniform_derive(f"derive.l{L}.mla.o", f"l{L}.mla.o", H, 4096, policy.mla_dense_mode)
+
+            if L < first_k_dense:
+                if policy.dense_mlp_mode != "fp8":
+                    _append_uniform_derive(f"derive.l{L}.mlp.gu", f"l{L}.mlp.gu", 2 * dense_inter, H, policy.dense_mlp_mode)
+                    _append_uniform_derive(f"derive.l{L}.mlp.down", f"l{L}.mlp.down", H, dense_inter, policy.dense_mlp_mode)
+            else:
+                sh_mode = policy.shared_mode_for_layer(L)
+                if sh_mode != "fp8":
+                    _append_uniform_derive(f"derive.l{L}.moe.sh_gu", f"l{L}.moe.sh_gu", 2 * shared_inter, H, sh_mode)
+                    _append_uniform_derive(f"derive.l{L}.moe.sh_down", f"l{L}.moe.sh_down", H, shared_inter, sh_mode)
     mb.program("derive", derive_calls, derive=True)
+
+    lm_head_op_prefix = "lm_head_int6" if policy.lm_head_int6 else "lm_head_int8"
+    lm_head_w_buf = "lm_head_int6" if policy.lm_head_int6 else "lm_head_int8"
+    lm_head_s_buf = "lm_head_int6_scale" if policy.lm_head_int6 else "lm_head_scale"
 
     # Program 1: prefill (groups = 1, rows = tokens)
     prefill_calls: list[dict[str, Any]] = []
     emit_target_backbone(prefill_calls, "prefill", "token_ids")
     call(prefill_calls, "last_row", "copy_last_row", [_b("h_final"), _b("last_h"), _v("tokens"), _i32(H)])
-    call(prefill_calls, "lm_head", "lm_head_int8_seqs", [_b("last_h"), _b("lm_head_int8"), _b("lm_head_scale"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
+    call(prefill_calls, "lm_head", f"{lm_head_op_prefix}_seqs", [_b("last_h"), _b(lm_head_w_buf), _b(lm_head_s_buf), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
     call(prefill_calls, "sample", "sample_seqs",
          [_b("logits"), _b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
           _b("next_token"), _v("seqs"), _i32(V)])
@@ -2182,7 +3109,7 @@ def build_manifest(
     # Program 2: decode (groups = max_seqs, rows = 1, CUDA Graph)
     decode_calls: list[dict[str, Any]] = []
     emit_target_backbone(decode_calls, "decode", "token_ids")
-    call(decode_calls, "lm_head", "lm_head_int8_seqs", [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
+    call(decode_calls, "lm_head", f"{lm_head_op_prefix}_seqs", [_b("h_final"), _b(lm_head_w_buf), _b(lm_head_s_buf), _b("logits"), _v("seqs"), _i32(V), _i32(H)])
     call(decode_calls, "sample", "sample_seqs",
          [_b("logits"), _b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
           _b("next_token"), _v("seqs"), _i32(V)])
@@ -2219,8 +3146,8 @@ def build_manifest(
         emit_target_backbone(rc, "verify", "verify_ids", verify_rows=spec_rows)
 
         # Step C: Exact target sampling on all spec_rows * seqs verify rows -> tok_out_buf [seqs, spec_rows]
-        call(rc, "verify.lm_head", "lm_head_int8_tokens",
-             [_b("h_final"), _b("lm_head_int8"), _b("lm_head_scale"), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
+        call(rc, "verify.lm_head", f"{lm_head_op_prefix}_tokens",
+             [_b("h_final"), _b(lm_head_w_buf), _b(lm_head_s_buf), _b("verify_scores"), _v("tokens"), _i32(V), _i32(H)])
         call(rc, "verify.expand_samp", "mtp_expand_sampling",
              [_b("temperature"), _b("top_k"), _b("top_p"), _b("min_p"), _b("seed"), _b("seq_lens"),
               _b("row_temperature"), _b("row_top_k"), _b("row_top_p"), _b("row_min_p"), _b("row_seed"), _b("row_seq_lens"),
@@ -2287,7 +3214,97 @@ def main() -> None:
     ap.add_argument("--write-kern-toml", action="store_true", help="Write local kern.toml for this target")
     ap.add_argument("--no-verify", action="store_true", help="Skip `kern verify` check")
     ap.add_argument("--kern-bin", default=os.environ.get("KERN_BIN", "kern"))
+    # Flexible mixed W4+W6 small-batch compression recipe & overrides
+    ap.add_argument(
+        "--compression-recipe",
+        default="hybrid_pareto",
+        choices=("hybrid_pareto", "hybrid_pareto_int6", "w6_uniform", "w4_max", "none"),
+        help="Small-batch low-bit weight compression recipe (default: hybrid_pareto)",
+    )
+    ap.add_argument(
+        "--kda-w4-mask",
+        type=lambda s: int(s, 0),
+        default=None,
+        help="5-bit bitmask (0x00..0x1F) for KDA qkvfg: bit=1 -> W4, bit=0 -> W6 (bit0=q,1=k,2=v,3=f,4=g)",
+    )
+    ap.add_argument(
+        "--w4-mode",
+        choices=("w4_g128s", "w4_g64a", "w4_g128a"),
+        default=None,
+        help="Override 4-bit quantization mode across W4 projections",
+    )
+    ap.add_argument(
+        "--w6-fmt",
+        choices=("fp6_e2m3", "int6"),
+        default=None,
+        help="Override 6-bit format across W6 projections",
+    )
+    ap.add_argument(
+        "--clip-mse",
+        type=int,
+        choices=(0, 1),
+        default=None,
+        help="Enable 16-point load-time MSE-optimal scale clipping for W4 projections (0 or 1; W6 & lm_head_int6 always use 0)",
+    )
+    ap.add_argument(
+        "--lowbit-max-m",
+        type=int,
+        choices=(8, 32),
+        default=32,
+        help="Max batch rows M dispatched to low-bit kernels before FP8 fallback (default: 32)",
+    )
+    ap.add_argument(
+        "--mla-q-mode",
+        choices=("w6", "w4", "fp8"),
+        default=None,
+        help="Override mla.q precision tier (w6, w4, or fp8)",
+    )
+    ap.add_argument(
+        "--kda-o-mode",
+        choices=("w4", "w6", "fp8"),
+        default=None,
+        help="Override kda.o precision tier (w4, w6, or fp8)",
+    )
+    ap.add_argument(
+        "--mla-dense-mode",
+        choices=("w4", "w6", "fp8"),
+        default=None,
+        help="Override mla.dense precision tier (w4, w6, or fp8)",
+    )
+    ap.add_argument(
+        "--shared-mode",
+        choices=("w4", "w6", "fp8"),
+        default=None,
+        help="Override shared_experts precision tier (w4, w6, or fp8)",
+    )
+    ap.add_argument(
+        "--w6-shared-layers",
+        default=None,
+        help="Comma-separated MoE layer indices (2..42) upgraded to W6 for shared_experts (e.g. '2,41' or '')",
+    )
+    ap.add_argument(
+        "--lm-head-int6",
+        type=int,
+        choices=(0, 1),
+        default=None,
+        help="Replace target per-row INT8 lm_head with Group-128 INT6 (0 or 1; defaults to recipe setting)",
+    )
     args = ap.parse_args()
+
+    policy = resolve_compression_policy(
+        recipe=args.compression_recipe,
+        kda_w4_mask=args.kda_w4_mask,
+        w4_mode=args.w4_mode,
+        w6_fmt=args.w6_fmt,
+        clip_mse=args.clip_mse,
+        lowbit_max_m=args.lowbit_max_m,
+        mla_q_mode=args.mla_q_mode,
+        kda_o_mode=args.kda_o_mode,
+        mla_dense_mode=args.mla_dense_mode,
+        shared_mode=args.shared_mode,
+        w6_shared_layers=args.w6_shared_layers,
+        lm_head_int6=None if args.lm_head_int6 is None else bool(args.lm_head_int6),
+    )
 
     model_cfg = tomllib.loads((ROOT / "model.toml").read_text())
     precision_cfg = tomllib.loads((ROOT / "precision.toml").read_text())
@@ -2305,7 +3322,9 @@ def main() -> None:
         if cfg_file.is_file():
             checkpoint_cfg = json.loads(cfg_file.read_text())
 
-    manifest = build_manifest(model_cfg, precision_cfg, build_index, args.profile, checkpoint_cfg)
+    manifest = build_manifest(
+        model_cfg, precision_cfg, build_index, args.profile, checkpoint_cfg, policy=policy
+    )
 
     out_path = (
         Path(args.out)
@@ -2314,7 +3333,7 @@ def main() -> None:
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB)")
+    print(f"wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB) | {policy.summary()}")
 
     if args.write_kern_toml:
         rel_manifest = os.path.relpath(out_path, ROOT)
