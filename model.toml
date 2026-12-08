@@ -11,10 +11,10 @@ default_arch = "sm_121a"
 supported_arches = ["sm_121a"]
 
 [profiles.serve]
-description = "Single-GPU GB10 personal workstation serving profile (128K context, chunk 4096, MTP k=1/k=3)"
+description = "Single-GPU GB10 personal workstation serving profile (256K native context, chunk 4096, MTP k=1/k=3)"
 topology = { }
 max_seqs = 8
 max_chunk = 4096
-max_context = 131072
+max_context = 262144
 workload = "workloads/serve.toml"
 guard = "workloads/guard.toml"
